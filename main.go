@@ -758,6 +758,9 @@ func main() {
 
 			authorized.GET("/marketing/outstanding-sj/:customer_id", handler.GetOutstandingSJ)
 			authorized.POST("/marketing/kembali-sj/add", handler.CreateKembaliSJAdd)
+			authorized.GET("/marketing/kembali-sj/detail/:id", handler.GetKembaliSJDetail)
+			authorized.PUT("/marketing/kembali-sj/:id", handler.UpdateKembaliSJ)
+			authorized.POST("/marketing/kembali-sj/send-email", handler.SendEmailKembaliSJ)
 
 			// 💵 MARKETING / KASIR: SETORAN PENJUALAN TUNAI
 			authorized.GET("/marketing/setoran-tunai", handler.GetSetoranTunaiList)

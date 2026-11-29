@@ -72,8 +72,14 @@ func GetParams(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "success", "data": params})
 }
 
-// 2. POST /api/config/params (CREATE PAKAI RAW SQL - BANTING RETURNING ID)
+// 2. POST /api/config/params (CREATE MENGGUNAKAN getConfigDB)
 func CreateParam(c *gin.Context) {
+	database := getConfigDB(c)
+	if database == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
 	var req models.ConfigParam
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
@@ -88,17 +94,39 @@ func CreateParam(c *gin.Context) {
 		username = "system"
 	}
 
+	varName := strings.TrimSpace(req.SetVarName)
+	varValue := strings.TrimSpace(req.SetVarValue)
+
+	// Cek apakah variabel sudah ada agar tidak duplikat
+	var count int64
+	database.Table("public.glb_m_param").Where("LOWER(TRIM(set_varname)) = LOWER(?)", varName).Count(&count)
+	if count > 0 {
+		c.JSON(http.StatusConflict, gin.H{
+			"status":  "error",
+			"message": fmt.Sprintf("Variabel '%s' sudah terdaftar, silakan gunakan tombol Edit.", varName),
+		})
+		return
+	}
+	// Sinkronkan sequence id otomatis agar tidak kena duplicate glb_m_param_pkey
+	database.Exec(`
+		SELECT setval(
+			pg_get_serial_sequence('public.glb_m_param', 'id'),
+			COALESCE((SELECT MAX(id) FROM public.glb_m_param), 0) + 1,
+			false
+		)
+	`)
+
 	query := `
-		INSERT INTO glb_m_param (set_cabid, set_varname, set_description, set_varvalue, set_vartype, set_updateid, set_updatetime)
+		INSERT INTO public.glb_m_param (set_cabid, set_varname, set_description, set_varvalue, set_vartype, set_updateid, set_updatetime)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`
 
-	err := db.DB.WithContext(c.Request.Context()).Exec(query,
+	err := database.WithContext(c.Request.Context()).Exec(query,
 		req.SetCabID,
-		req.SetVarName,
-		req.SetDescription,
-		req.SetVarValue,
-		req.SetVarType,
+		varName,
+		strings.TrimSpace(req.SetDescription),
+		varValue,
+		strings.TrimSpace(req.SetVarType),
 		username,
 		time.Now(),
 	).Error
@@ -203,12 +231,21 @@ func UpdateParam(c *gin.Context) {
 
 // 4. DELETE /api/config/params/:varname
 func DeleteParam(c *gin.Context) {
-	varName := c.Param("id")
+	database := getConfigDB(c)
+	if database == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	varName := strings.TrimSpace(c.Param("id"))
+	if varName == "" {
+		varName = strings.TrimSpace(c.Param("varname"))
+	}
 	cabID := getCabID(c)
 
-	query := `DELETE FROM glb_m_param WHERE set_varname = $1 AND (set_cabid = $2 OR set_cabid = '1')`
+	query := `DELETE FROM public.glb_m_param WHERE TRIM(set_varname) = $1 AND (set_cabid = $2 OR set_cabid = '1')`
 
-	err := db.DB.WithContext(c.Request.Context()).Exec(query, varName, cabID).Error
+	err := database.WithContext(c.Request.Context()).Exec(query, varName, cabID).Error
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",

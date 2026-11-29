@@ -1,8 +1,12 @@
 package handler
 
 import (
+	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
+	"net/smtp"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -397,4 +401,515 @@ func GetOutstandingSJ(c *gin.Context) {
 // POST /marketing/kembali-sj/add (Kompatibilitas route lama)
 func CreateKembaliSJAdd(c *gin.Context) {
 	CreateKembaliSJ(c)
+}
+
+// 5. GET DETAIL & DATA PRINT PENGEMBALIAN SURAT JALAN (SESUAI mkt_t_kembaliSJ_print.asp)
+func GetKembaliSJDetail(c *gin.Context) {
+	database := getDynamicDB(c)
+
+	idSJ := strings.TrimSpace(c.Param("id"))
+	if idSJ == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor Pengembalian wajib diisi"})
+		return
+	}
+
+	agenID := "001"
+	if authAgen, exists := c.Get("agen_id"); exists && authAgen != nil && fmt.Sprintf("%v", authAgen) != "" {
+		rawAgen := strings.TrimSpace(fmt.Sprintf("%v", authAgen))
+		if len(rawAgen) < 3 {
+			agenID = fmt.Sprintf("%03s", rawAgen)
+		} else {
+			agenID = rawAgen[:3]
+		}
+	}
+
+	// Info Cabang Header (GLB_M_Agen) - aman untuk variasi nama kolom telepon
+	var agen struct {
+		AgenNama   string `json:"agen_nama"`
+		AgenAlamat string `json:"agen_alamat"`
+		AgenKota   string `json:"agen_kota"`
+		AgenPhone1 string `json:"agen_phone1"`
+		AgenPhone2 string `json:"agen_phone2"`
+	}
+	database.Raw(`
+		SELECT 
+			COALESCE(to_jsonb(a)->>'agen_nama', 'DLI PUSAT') AS agen_nama,
+			COALESCE(to_jsonb(a)->>'agen_alamat', '') AS agen_alamat,
+			COALESCE(to_jsonb(a)->>'agen_kota', '') AS agen_kota,
+			COALESCE(
+				NULLIF(to_jsonb(a)->>'agen_phone1', ''),
+				NULLIF(to_jsonb(a)->>'agen_phone', ''),
+				NULLIF(to_jsonb(a)->>'agen_telp', ''),
+				''
+			) AS agen_phone1,
+			COALESCE(to_jsonb(a)->>'agen_phone2', '') AS agen_phone2
+		FROM public.glb_m_agen a
+		WHERE TRIM(agen_id::text) = ? OR TRIM(agen_id::text) = TRIM(LEADING '0' FROM ?)
+		LIMIT 1
+	`, agenID, agenID).Scan(&agen)
+
+	// Header Pengembalian SJ (Wajib pakai tag gorm:"column:..." agar GORM tidak salah baca nama kolom)
+	var header struct {
+		ID              string `json:"mkt_t_kembalisj_id" gorm:"column:mkt_t_kembalisj_id"`
+		CustID          string `json:"mkt_t_kembalisj_custid" gorm:"column:mkt_t_kembalisj_custid"`
+		CustName        string `json:"cust_name" gorm:"column:cust_name"`
+		CustEmail       string `json:"cust_email" gorm:"column:cust_email"`
+		Tanggal         string `json:"mkt_t_kembalisj_tanggal" gorm:"column:mkt_t_kembalisj_tanggal"`
+		Keterangan      string `json:"mkt_t_kembalisj_keterangan" gorm:"column:mkt_t_kembalisj_keterangan"`
+		InvYN           string `json:"inv_yn" gorm:"column:inv_yn"`
+		LampDO          string `json:"lamp_do" gorm:"column:lamp_do"`
+		UpdateID        string `json:"mkt_t_kembalisj_updateid" gorm:"column:mkt_t_kembalisj_updateid"`
+		DiterimaOleh    string `json:"mkt_t_kembalisj_diterima" gorm:"column:mkt_t_kembalisj_diterima"`
+		TanggalDiterima string `json:"mkt_t_kembalisj_tanggalditerima" gorm:"column:mkt_t_kembalisj_tanggalditerima"`
+		AktifYN         string `json:"mkt_t_kembalisj_aktifyn" gorm:"column:mkt_t_kembalisj_aktifyn"`
+	}
+
+	errH := database.Raw(`
+		SELECT 
+			TRIM(h.mkt_t_kembalisj_id) AS mkt_t_kembalisj_id,
+			TRIM(COALESCE(h.mkt_t_kembalisj_custid, '')) AS mkt_t_kembalisj_custid,
+			COALESCE(TRIM(c.cust_name), '-') AS cust_name,
+			COALESCE(TRIM(c.cust_email), '') AS cust_email,
+			COALESCE(TO_CHAR(h.mkt_t_kembalisj_tanggal, 'YYYY-MM-DD'), '') AS mkt_t_kembalisj_tanggal,
+			COALESCE(h.mkt_t_kembalisj_keterangan, '') AS mkt_t_kembalisj_keterangan,
+			COALESCE(to_jsonb(h)->>'mkt_t_kembalisj_invyn', to_jsonb(h)->>'inv_yesno', 'N') AS inv_yn,
+			COALESCE(to_jsonb(h)->>'mkt_t_kembalisj_lampdo', to_jsonb(h)->>'ketdoorig', '0') AS lamp_do,
+			COALESCE(h.mkt_t_kembalisj_updateid, '-') AS mkt_t_kembalisj_updateid,
+			COALESCE(h.mkt_t_kembalisj_diterima, '') AS mkt_t_kembalisj_diterima,
+			COALESCE(TO_CHAR(h.mkt_t_kembalisj_tanggalditerima, 'YYYY-MM-DD'), '') AS mkt_t_kembalisj_tanggalditerima,
+			COALESCE(h.mkt_t_kembalisj_aktifyn, 'Y') AS mkt_t_kembalisj_aktifyn
+		FROM public.mkt_t_kembalisj_h h
+		LEFT JOIN public.mkt_m_customer c ON TRIM(h.mkt_t_kembalisj_custid) = TRIM(c.cust_id)
+		WHERE TRIM(h.mkt_t_kembalisj_id) = ?
+		LIMIT 1
+	`, idSJ).Scan(&header).Error
+
+	if errH != nil || header.ID == "" {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data pengembalian tidak ditemukan"})
+		return
+	}
+
+	// Detail SJ (Sesuai query detail_cmd pada mkt_t_kembaliSJ_print.asp)
+	type DetailRow struct {
+		NoSJ         string  `json:"no_sj"`
+		NoBTT        string  `json:"no_btt"`
+		TujuanNama   string  `json:"tujuan_nama"`
+		Colly        int     `json:"colly"`
+		Berat        float64 `json:"berat"`
+		Volume       string  `json:"volume"`
+		BeratVol     float64 `json:"berat_vol"`
+		NamaPenerima string  `json:"nama_penerima"`
+		TglDiterima  string  `json:"tgl_diterima"`
+		TglKirim     string  `json:"tgl_kirim"`
+		CustomerName string  `json:"customer_name"`
+		Inv          string  `json:"inv"`
+		Grn          string  `json:"grn"`
+	}
+
+	var details []DetailRow
+	database.Raw(`
+		SELECT 
+			TRIM(d.mkt_t_kembalisj_nosj) AS no_sj,
+			COALESCE(NULLIF(TRIM(t.nomorbtt), ''), TRIM(d.mkt_t_kembalisj_btt), '') AS no_btt,
+			COALESCE(NULLIF(TRIM(e.bttt_tujuannama), ''), '-') AS tujuan_nama,
+			COALESCE(e.bttt_jmlunit, 1) AS colly,
+			COALESCE(e.bttt_berat, 0) AS berat,
+			COALESCE(NULLIF(TRIM(e.bttt_ukuran::text), ''), '0') AS volume,
+			COALESCE(e.bttt_beratvol, 0) AS berat_vol,
+			COALESCE(NULLIF(TRIM(t.nama_penerima), ''), '') AS nama_penerima,
+			COALESCE(NULLIF(SPLIT_PART(COALESCE(t.tanggal_diterima::text, ''), ' ', 1), ''), '') AS tgl_diterima,
+			COALESCE(TO_CHAR(e.bttt_tanggal, 'DD/MM/YYYY'), '') AS tgl_kirim,
+			COALESCE(TRIM(c.cust_name), '-') AS customer_name,
+			COALESCE(to_jsonb(t)->>'inv', 'N') AS inv,
+			COALESCE(to_jsonb(t)->>'grn', 'N') AS grn
+		FROM public.mkt_t_kembalisj_d d
+		LEFT JOIN public.opr_t_transportlspb t ON TRIM(t.dn_od_sj) = TRIM(d.mkt_t_kembalisj_nosj)
+		LEFT JOIN public.mkt_t_econote e ON UPPER(TRIM(e.bttt_id::text)) = UPPER(TRIM(COALESCE(NULLIF(t.nomorbtt, ''), d.mkt_t_kembalisj_btt, '')))
+		LEFT JOIN public.mkt_m_customer c ON TRIM(c.cust_id) = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))
+		WHERE TRIM(d.mkt_t_kembalisj_id_h) = ?
+		ORDER BY COALESCE(NULLIF(TRIM(t.nomorbtt), ''), TRIM(d.mkt_t_kembalisj_btt), '') ASC, TRIM(d.mkt_t_kembalisj_nosj) ASC
+	`, idSJ).Scan(&details)
+
+	configDB := getConfigDB(c)
+	var configTo, configCC string
+	configDB.Raw(`
+		SELECT COALESCE(set_varvalue, '') 
+		FROM public.glb_m_param 
+		WHERE LOWER(TRIM(set_varname)) = 'email_kembalisj_to' 
+		ORDER BY set_updatetime DESC NULLS LAST LIMIT 1
+	`).Scan(&configTo)
+
+	configDB.Raw(`
+		SELECT COALESCE(set_varvalue, '') 
+		FROM public.glb_m_param 
+		WHERE LOWER(TRIM(set_varname)) = 'email_kembalisj_cc' 
+		ORDER BY set_updatetime DESC NULLS LAST LIMIT 1
+	`).Scan(&configCC)
+
+	defaultEmailTo := strings.TrimSpace(configTo)
+	if defaultEmailTo == "" || strings.EqualFold(defaultEmailTo, "CUSTOMER") {
+		defaultEmailTo = header.CustEmail
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":           "success",
+		"agen":             agen,
+		"header":           header,
+		"details":          details,
+		"default_email_to": defaultEmailTo,
+		"default_email_cc": strings.TrimSpace(configCC),
+	})
+}
+
+// 6. UPDATE / EDIT PENGEMBALIAN SURAT JALAN
+func UpdateKembaliSJ(c *gin.Context) {
+	database := getDynamicDB(c)
+
+	idSJ := strings.TrimSpace(c.Param("id"))
+	if idSJ == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor Pengembalian wajib diisi"})
+		return
+	}
+
+	var req CreateKembaliSJReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Format data tidak valid: " + err.Error()})
+		return
+	}
+
+	if len(req.ListSJ) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Minimal harus ada 1 Nomor Surat Jalan"})
+		return
+	}
+
+	username := "SYSTEM"
+	if authUser, exists := c.Get("username"); exists && authUser != nil && fmt.Sprintf("%v", authUser) != "" {
+		username = strings.ToUpper(fmt.Sprintf("%v", authUser))
+	}
+
+	tglPengembalian, errTgl := time.Parse("2006-01-02", strings.TrimSpace(req.Tanggal))
+	if errTgl != nil {
+		tglPengembalian = time.Now()
+	}
+
+	invYN := strings.ToUpper(strings.TrimSpace(req.InvYN))
+	if invYN != "Y" {
+		invYN = "N"
+	}
+	lampDO := strings.TrimSpace(req.LampDO)
+	if lampDO == "" {
+		lampDO = "0"
+	}
+
+	tx := database.Begin()
+
+	// Update Header
+	errH := tx.Exec(`
+		UPDATE public.mkt_t_kembalisj_h
+		SET mkt_t_kembalisj_custid = ?,
+			mkt_t_kembalisj_tanggal = ?::timestamp,
+			mkt_t_kembalisj_keterangan = ?,
+			mkt_t_kembalisj_invyn = ?,
+			mkt_t_kembalisj_lampdo = ?,
+			mkt_t_kembalisj_updateid = ?,
+			mkt_t_kembalisj_updatetime = CURRENT_TIMESTAMP
+		WHERE TRIM(mkt_t_kembalisj_id) = ?
+	`, strings.TrimSpace(req.CustomerID), tglPengembalian.Format("2006-01-02")+" 00:00:00", strings.ToUpper(strings.TrimSpace(req.Keterangan)), invYN, lampDO, username, idSJ).Error
+
+	if errH != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update header: " + errH.Error()})
+		return
+	}
+
+	// Reset spb_id lama di LSPB & hapus detail lama
+	tx.Exec(`UPDATE public.opr_t_transportlspb SET spb_id = NULL, tanggal_dokumenkembali = NULL WHERE TRIM(spb_id) = ?`, idSJ)
+	tx.Exec(`DELETE FROM public.mkt_t_kembalisj_d WHERE TRIM(mkt_t_kembalisj_id_h) = ?`, idSJ)
+
+	// Insert ulang detail baru
+	for _, item := range req.ListSJ {
+		noSJ := strings.TrimSpace(item.NoSJ)
+		noBTT := strings.TrimSpace(item.NoBTT)
+		if noSJ == "" {
+			continue
+		}
+		if noBTT == "" {
+			tx.Table("public.opr_t_transportlspb").
+				Select("TRIM(COALESCE(nomorbtt, ''))").
+				Where("TRIM(dn_od_sj) = ?", noSJ).
+				Limit(1).
+				Scan(&noBTT)
+		}
+
+		tx.Exec(`DELETE FROM public.mkt_t_kembalisj_d WHERE TRIM(mkt_t_kembalisj_nosj) = ?`, noSJ)
+		if errD := tx.Exec(`
+			INSERT INTO public.mkt_t_kembalisj_d (mkt_t_kembalisj_id_h, mkt_t_kembalisj_nosj, mkt_t_kembalisj_btt)
+			VALUES (?, ?, ?)
+		`, idSJ, noSJ, noBTT).Error; errD != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update detail SJ: " + errD.Error()})
+			return
+		}
+
+		tx.Exec(`
+			UPDATE public.opr_t_transportlspb 
+			SET spb_id = ?, tanggal_dokumenkembali = ?::timestamp 
+			WHERE TRIM(dn_od_sj) = ?
+		`, idSJ, tglPengembalian.Format("2006-01-02")+" 00:00:00", noSJ)
+	}
+
+	tx.Commit()
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"message": fmt.Sprintf("Data Pengembalian Surat Jalan %s berhasil diperbarui!", idSJ),
+	})
+}
+
+// 7. SEND EMAIL PENGEMBALIAN SURAT JALAN KE CUSTOMER (DENGAN CONFIG glb_m_param & SMTP)
+func SendEmailKembaliSJ(c *gin.Context) {
+	database := getDynamicDB(c)
+
+	var req struct {
+		ID      string `json:"id" binding:"required"`
+		ToEmail string `json:"to_email"`
+		CCEmail string `json:"cc_email"`
+		Subject string `json:"subject"`
+	}
+
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "ID Pengembalian wajib diisi"})
+		return
+	}
+
+	// <--- GANTI BLOK DI BAWAH INI --->
+	configDB := getConfigDB(c)
+	getParam := func(varName, envFallback string) string {
+		var val string
+		configDB.Raw(`
+			SELECT COALESCE(set_varvalue, '') 
+			FROM public.glb_m_param 
+			WHERE LOWER(TRIM(set_varname)) = LOWER(TRIM(?))
+			ORDER BY set_updatetime DESC NULLS LAST LIMIT 1
+		`, varName).Scan(&val)
+		val = strings.TrimSpace(val)
+		if val != "" {
+			return val
+		}
+		return strings.TrimSpace(os.Getenv(envFallback))
+	}
+
+	var header struct {
+		ID         string `gorm:"column:id"`
+		CustName   string `gorm:"column:cust_name"`
+		CustEmail  string `gorm:"column:cust_email"`
+		Tanggal    string `gorm:"column:tanggal"`
+		Keterangan string `gorm:"column:keterangan"`
+		UpdateID   string `gorm:"column:update_id"`
+	}
+
+	database.Raw(`
+		SELECT 
+			TRIM(h.mkt_t_kembalisj_id) AS id,
+			COALESCE(TRIM(c.cust_name), '-') AS cust_name,
+			COALESCE(TRIM(c.cust_email), '') AS cust_email,
+			COALESCE(TO_CHAR(h.mkt_t_kembalisj_tanggal, 'DD/MM/YYYY'), '-') AS tanggal,
+			COALESCE(h.mkt_t_kembalisj_keterangan, '-') AS keterangan,
+			COALESCE(h.mkt_t_kembalisj_updateid, '-') AS update_id
+		FROM public.mkt_t_kembalisj_h h
+		LEFT JOIN public.mkt_m_customer c ON TRIM(h.mkt_t_kembalisj_custid) = TRIM(c.cust_id)
+		WHERE TRIM(h.mkt_t_kembalisj_id) = ?
+		LIMIT 1
+	`, strings.TrimSpace(req.ID)).Scan(&header)
+
+	toEmail := strings.TrimSpace(req.ToEmail)
+	if toEmail == "" {
+		cfgTo := getParam("Email_KembaliSJ_To", "")
+		if cfgTo != "" && !strings.EqualFold(cfgTo, "CUSTOMER") {
+			toEmail = cfgTo
+		} else {
+			toEmail = header.CustEmail
+		}
+	}
+	if toEmail == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Alamat email tujuan (TO) kosong. Isi manual atau atur 'Email_KembaliSJ_To' di Manajemen Konfigurasi."})
+		return
+	}
+
+	ccEmail := strings.TrimSpace(req.CCEmail)
+	if ccEmail == "" {
+		ccEmail = getParam("Email_KembaliSJ_CC", "")
+	}
+
+	type EmailDetailRow struct {
+		NoSJ         string
+		NoBTT        string
+		TujuanNama   string
+		Colly        int
+		Berat        float64
+		NamaPenerima string
+		TglDiterima  string
+	}
+	var rows []EmailDetailRow
+	database.Raw(`
+		SELECT 
+			TRIM(d.mkt_t_kembalisj_nosj) AS no_sj,
+			COALESCE(NULLIF(TRIM(t.nomorbtt), ''), TRIM(d.mkt_t_kembalisj_btt), '-') AS no_btt,
+			COALESCE(NULLIF(TRIM(e.bttt_tujuannama), ''), '-') AS tujuan_nama,
+			COALESCE(e.bttt_jmlunit, 1) AS colly,
+			COALESCE(e.bttt_berat, 0) AS berat,
+			COALESCE(NULLIF(TRIM(t.nama_penerima), ''), '-') AS nama_penerima,
+			COALESCE(NULLIF(SPLIT_PART(COALESCE(t.tanggal_diterima::text, ''), ' ', 1), ''), '-') AS tgl_diterima
+		FROM public.mkt_t_kembalisj_d d
+		LEFT JOIN public.opr_t_transportlspb t ON TRIM(t.dn_od_sj) = TRIM(d.mkt_t_kembalisj_nosj)
+		LEFT JOIN public.mkt_t_econote e ON UPPER(TRIM(e.bttt_id::text)) = UPPER(TRIM(COALESCE(NULLIF(t.nomorbtt, ''), d.mkt_t_kembalisj_btt, '')))
+		WHERE TRIM(d.mkt_t_kembalisj_id_h) = ?
+		ORDER BY no_btt ASC, no_sj ASC
+	`, strings.TrimSpace(req.ID)).Scan(&rows)
+
+	subject := strings.TrimSpace(req.Subject)
+	if subject == "" {
+		subject = fmt.Sprintf("Pengembalian Surat Jalan Customer - %s (%s)", header.ID, header.CustName)
+	}
+
+	// Susun tabel HTML dokumen Pengembalian Surat Jalan
+	var trHTML strings.Builder
+	for i, r := range rows {
+		trHTML.WriteString(fmt.Sprintf(`
+			<tr>
+				<td style="border:1px solid #cbd5e1;padding:6px;text-align:center;">%d</td>
+				<td style="border:1px solid #cbd5e1;padding:6px;font-family:monospace;">%s</td>
+				<td style="border:1px solid #cbd5e1;padding:6px;font-family:monospace;">%s</td>
+				<td style="border:1px solid #cbd5e1;padding:6px;">%s</td>
+				<td style="border:1px solid #cbd5e1;padding:6px;text-align:center;">%d</td>
+				<td style="border:1px solid #cbd5e1;padding:6px;text-align:right;">%.2f</td>
+				<td style="border:1px solid #cbd5e1;padding:6px;">%s (%s)</td>
+			</tr>
+		`, i+1, r.NoSJ, r.NoBTT, r.TujuanNama, r.Colly, r.Berat, r.NamaPenerima, r.TglDiterima))
+	}
+
+	htmlBody := fmt.Sprintf(`
+		<div style="font-family:Arial,sans-serif;font-size:13px;color:#1e293b;">
+			<h2 style="color:#0f172a;margin-bottom:4px;">PENGEMBALIAN SURAT JALAN CUSTOMER</h2>
+			<p style="margin-top:0;color:#64748b;">PT. Dakota Lintas Buana / Dakota Logistik Indonesia</p>
+			<table style="margin-bottom:14px;font-size:13px;">
+				<tr><td><b>No. Pengembalian</b></td><td>: %s</td></tr>
+				<tr><td><b>Tanggal</b></td><td>: %s</td></tr>
+				<tr><td><b>Customer</b></td><td>: %s</td></tr>
+				<tr><td><b>Keterangan</b></td><td>: %s</td></tr>
+			</table>
+			<table style="width:100%%;border-collapse:collapse;font-size:12px;">
+				<thead>
+					<tr style="background:#1e293b;color:#fff;">
+						<th style="border:1px solid #1e293b;padding:7px;">No</th>
+						<th style="border:1px solid #1e293b;padding:7px;">No. Surat Jalan</th>
+						<th style="border:1px solid #1e293b;padding:7px;">No. BTT</th>
+						<th style="border:1px solid #1e293b;padding:7px;">Tujuan Kepada</th>
+						<th style="border:1px solid #1e293b;padding:7px;">Colly</th>
+						<th style="border:1px solid #1e293b;padding:7px;">Berat</th>
+						<th style="border:1px solid #1e293b;padding:7px;">Diterima Oleh</th>
+					</tr>
+				</thead>
+				<tbody>%s</tbody>
+			</table>
+			<p style="margin-top:16px;font-size:12px;color:#475569;">Dibuat oleh: <b>%s</b></p>
+		</div>
+	`, header.ID, header.Tanggal, header.CustName, header.Keterangan, trHTML.String(), header.UpdateID)
+
+	smtpHost := getParam("SMTP_Host", "SMTP_HOST")
+	smtpPort := getParam("SMTP_Port", "SMTP_PORT")
+	smtpUser := getParam("SMTP_User", "SMTP_USER")
+	smtpPass := getParam("SMTP_Pass", "SMTP_PASS")
+
+	if smtpHost == "" || smtpUser == "" || smtpPass == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": "Konfigurasi SMTP belum lengkap. Silakan atur SMTP_Host, SMTP_Port, SMTP_User, dan SMTP_Pass di menu Settings -> Manajemen Konfigurasi.",
+		})
+		return
+	}
+	if smtpPort == "" {
+		smtpPort = "587"
+	}
+
+	var recipients []string
+	for _, addr := range strings.Split(toEmail, ",") {
+		if clean := strings.TrimSpace(addr); clean != "" {
+			recipients = append(recipients, clean)
+		}
+	}
+	if ccEmail != "" {
+		for _, addr := range strings.Split(ccEmail, ",") {
+			if clean := strings.TrimSpace(addr); clean != "" {
+				recipients = append(recipients, clean)
+			}
+		}
+	}
+
+	headers := fmt.Sprintf("From: %s\r\nTo: %s\r\n", smtpUser, toEmail)
+	if ccEmail != "" {
+		headers += fmt.Sprintf("Cc: %s\r\n", ccEmail)
+	}
+	headers += fmt.Sprintf("Subject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=\"UTF-8\"\r\n\r\n", subject)
+
+	auth := smtp.PlainAuth("", smtpUser, smtpPass, smtpHost)
+	addr := smtpHost + ":" + smtpPort
+	msgBytes := []byte(headers + htmlBody)
+
+	var sendErr error
+	if smtpPort == "465" {
+		tlsConfig := &tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         smtpHost,
+		}
+		dialer := &net.Dialer{Timeout: 15 * time.Second}
+		conn, errDial := tls.DialWithDialer(dialer, "tcp", addr, tlsConfig)
+		if errDial != nil {
+			sendErr = fmt.Errorf("koneksi ke %s gagal/timeout (15s): %w", addr, errDial)
+		} else {
+			client, errClient := smtp.NewClient(conn, smtpHost)
+			if errClient != nil {
+				sendErr = errClient
+			} else {
+				defer client.Close()
+				if errAuth := client.Auth(auth); errAuth != nil {
+					sendErr = errAuth
+				} else if errMail := client.Mail(smtpUser); errMail != nil {
+					sendErr = errMail
+				} else {
+					for _, rcpt := range recipients {
+						if errRcpt := client.Rcpt(rcpt); errRcpt != nil {
+							sendErr = errRcpt
+							break
+						}
+					}
+					if sendErr == nil {
+						w, errData := client.Data()
+						if errData != nil {
+							sendErr = errData
+						} else {
+							_, sendErr = w.Write(msgBytes)
+							w.Close()
+						}
+					}
+				}
+				client.Quit()
+			}
+		}
+	} else {
+		// STARTTLS untuk port 587
+		sendErr = smtp.SendMail(addr, auth, smtpUser, recipients, msgBytes)
+	}
+
+	if sendErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"status":  "error",
+			"message": "Gagal mengirim email via SMTP: " + sendErr.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"message": fmt.Sprintf("Email Pengembalian Surat Jalan %s berhasil terkirim ke %s!", header.ID, toEmail),
+	})
 }
