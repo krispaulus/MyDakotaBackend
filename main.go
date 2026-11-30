@@ -81,7 +81,7 @@ func main() {
 		api.GET("/users/check/:username", handler.CheckUsername)
 		api.GET("/btt/generate-custid-umum", handler.GenerateCustIDUmumHandler)
 		api.GET("/sp/list", handler.GetSuratPengantarFetch)
-		api.POST("/integration/merck-wims/test-uat", handler.TestMerckSFTPUAT)
+		//api.POST("/integration/merck-wims/test-uat", handler.TestMerckSFTPUAT)
 		// api.POST("/sp/add", handler.CreateSuratPengantar)
 
 		// Group ini butuh token JWT
