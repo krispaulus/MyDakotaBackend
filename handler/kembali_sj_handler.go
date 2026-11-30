@@ -150,12 +150,12 @@ func GetAvailableSJ(c *gin.Context) {
 	}
 
 	if mode == "btt" {
-		query = query.Order("t.nomorbtt ASC, t.dn_od_sj ASC")
+		query = query.Order("t.nomorbtt DESC, t.dn_od_sj ASC")
 	} else {
-		query = query.Order("t.dn_od_sj ASC, t.nomorbtt ASC")
+		query = query.Order("t.dn_od_sj DESC, t.nomorbtt DESC")
 	}
 
-	if err := query.Limit(300).Scan(&list).Error; err != nil {
+	if err := query.Scan(&list).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
 		return
 	}
