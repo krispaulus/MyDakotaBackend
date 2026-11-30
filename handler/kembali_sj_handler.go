@@ -26,6 +26,47 @@ func GetKembaliSJList(c *gin.Context) {
 	docID := strings.TrimSpace(c.Query("document_id"))
 	noSJ := strings.TrimSpace(c.Query("no_sj"))
 
+	// Ambil agen_id dari query frontend terlebih dahulu, fallback ke token JWT
+	agenID := strings.TrimSpace(c.Query("agen_id"))
+	if agenID == "" {
+		if authAgen, exists := c.Get("agen_id"); exists && authAgen != nil {
+			agenID = strings.TrimSpace(fmt.Sprintf("%v", authAgen))
+		}
+	}
+
+	// Cek ke master public.glb_m_agen apakah cabang ini Pusat/Holding atau Cabang Operasional (tanpa hardcode)
+	isPusat := agenID == "" || strings.EqualFold(agenID, "ALL")
+	kodeCabang3 := ""
+	if !isPusat {
+		var agenInfo struct {
+			Kode3   string `gorm:"column:kode3"`
+			IsPusat string `gorm:"column:is_pusat"`
+		}
+		database.Raw(`
+			SELECT 
+				LPAD(TRIM(COALESCE(NULLIF(TRIM(a.agen_kode), ''), a.agen_id::varchar)), 3, '0') AS kode3,
+				CASE 
+					WHEN UPPER(TRIM(COALESCE(to_jsonb(a)->>'agen_pusatyn', ''))) = 'Y' THEN 'Y'
+					WHEN UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%PUSAT%' 
+					     OR UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%HOLDING%' THEN 'Y'
+					ELSE 'N'
+				END AS is_pusat
+			FROM public.glb_m_agen a
+			WHERE TRIM(a.agen_id::varchar) = TRIM(?)
+			   OR TRIM(a.agen_kode::varchar) = TRIM(?)
+			   OR UPPER(TRIM(a.agen_nama)) = UPPER(TRIM(?))
+			LIMIT 1
+		`, agenID, agenID, agenID).Scan(&agenInfo)
+
+		if agenInfo.IsPusat == "Y" {
+			isPusat = true
+		} else if agenInfo.Kode3 != "" {
+			kodeCabang3 = agenInfo.Kode3
+		} else if len(agenID) <= 3 {
+			kodeCabang3 = fmt.Sprintf("%03s", agenID)
+		}
+	}
+
 	var results []models.KembaliSJResponse
 
 	query := database.Table("public.mkt_t_kembalisj_h h").
@@ -42,6 +83,11 @@ func GetKembaliSJList(c *gin.Context) {
 		`).
 		Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(h.mkt_t_kembalisj_custid) = TRIM(c.cust_id)").
 		Where("h.mkt_t_kembalisj_aktifyn = ?", "Y")
+
+	// Filter per cabang jika bukan Pusat/Holding (berdasarkan 3 digit prefix nomor dokumen pengembalian SJ)
+	if !isPusat && kodeCabang3 != "" {
+		query = query.Where("LEFT(TRIM(h.mkt_t_kembalisj_id), 3) = ?", kodeCabang3)
+	}
 
 	if tglAwal != "" && tglAkhir != "" {
 		query = query.Where("h.mkt_t_kembalisj_tanggal BETWEEN ? AND ?", tglAwal+" 00:00:00", tglAkhir+" 23:59:59")
@@ -149,10 +195,21 @@ func GetAvailableSJ(c *gin.Context) {
 		}
 	}
 
+	tglKirimExpr := `COALESCE(
+		e.bttt_tanggal::date,
+		CASE 
+			WHEN t.tanggal_handover::text LIKE '%/%/%' 
+				THEN TO_DATE(SPLIT_PART(t.tanggal_handover::text, ' ', 1), 'MM/DD/YYYY')
+			WHEN NULLIF(SPLIT_PART(COALESCE(t.tanggal_handover::text, ''), ' ', 1), '') IS NOT NULL 
+				THEN SPLIT_PART(t.tanggal_handover::text, ' ', 1)::date
+			ELSE NULL
+		END
+	)`
+
 	if mode == "btt" {
-		query = query.Order("t.nomorbtt DESC, t.dn_od_sj ASC")
+		query = query.Order(tglKirimExpr + " ASC NULLS LAST, t.nomorbtt ASC, t.dn_od_sj ASC")
 	} else {
-		query = query.Order("t.dn_od_sj DESC, t.nomorbtt DESC")
+		query = query.Order(tglKirimExpr + " ASC NULLS LAST, t.dn_od_sj ASC, t.nomorbtt ASC")
 	}
 
 	if err := query.Scan(&list).Error; err != nil {

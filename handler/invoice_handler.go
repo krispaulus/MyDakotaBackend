@@ -243,7 +243,7 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 		}
 	}
 
-	// 1. Query Header Invoice Fleksibel (Map Anti-Truncate GORM)
+	// 1. Query Header Invoice Fleksibel (Prioritas Exact Match artih_id)
 	var header map[string]interface{}
 	err := database.Table("public.art_t_invoiceh h").
 		Select(`
@@ -251,18 +251,24 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 			h.artih_tanggal,
 			h.artih_tgltempo,
 			h.artih_custid,
-			COALESCE(c.cust_name, h.artih_custname, '') AS cust_name,
+			CASE 
+				WHEN UPPER(TRIM(COALESCE(h.artih_custname, ''))) = 'UMUM' THEN 'UMUM'
+				ELSE COALESCE(NULLIF(TRIM(h.artih_custname), ''), c.cust_name, '')
+			END AS cust_name,
 			COALESCE(h.artih_custname, c.cust_name, '') AS artih_custname,
-			COALESCE(
-				NULLIF(TRIM(COALESCE(
-					to_jsonb(c)->>'cust_npwpnama',
-					to_jsonb(c)->>'cust_namanpwp',
-					to_jsonb(c)->>'cust_npwp_name',
-					to_jsonb(c)->>'cust_namapt',
+			CASE 
+				WHEN UPPER(TRIM(COALESCE(h.artih_custname, ''))) = 'UMUM' THEN ''
+				ELSE COALESCE(
+					NULLIF(TRIM(COALESCE(
+						to_jsonb(c)->>'cust_npwpnama',
+						to_jsonb(c)->>'cust_namanpwp',
+						to_jsonb(c)->>'cust_npwp_name',
+						to_jsonb(c)->>'cust_namapt',
+						''
+					)), ''),
 					''
-				)), ''),
-				''
-			) AS cust_npwp_name,
+				)
+			END AS cust_npwp_name,
 			COALESCE(c.cust_alamat1, '') AS cust_alamat,
 			COALESCE(c.cust_alamat1, '') AS cust_alamat1,
 			COALESCE(c.cust_alamat2, '') AS cust_alamat2,
@@ -289,8 +295,9 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 		Joins("LEFT JOIN public.mkt_m_customer_nopo po ON TRIM(LOWER(po.cust_id)) = TRIM(LOWER(h.artih_custid))").
 		Joins("LEFT JOIN public.mkt_m_customer_nopo po2 ON TRIM(LOWER(po2.cust_id)) = TRIM(LOWER(c.cust_id))").
 		Joins("LEFT JOIN public.glb_m_agen a ON a.agen_id::varchar = LPAD(LEFT(h.artih_id, 3), 3, '0')").
-		Where("TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) OR TRIM(LOWER(h.artih_nokw)) = TRIM(LOWER(?)) OR h.artih_id ILIKE ?",
-			invoiceID, invoiceID, "%"+cleanSearchID+"%").
+		Where("TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) OR TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) OR TRIM(LOWER(h.artih_nokw)) = TRIM(LOWER(?))",
+			invoiceID, cleanSearchID, invoiceID).
+		Order(gorm.Expr("CASE WHEN TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) THEN 1 WHEN TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) THEN 2 ELSE 3 END", invoiceID, cleanSearchID)).
 		Take(&header).Error
 
 	if err != nil {

@@ -2,12 +2,16 @@ package handler
 
 import (
 	"bytes"
+	"crypto/tls"
 	"dakotagroup/business-insight-be/db"
+	"encoding/base64"
 	"encoding/csv"
 	"fmt"
 	"log"
 	"net/http"
+	"net/smtp"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -259,4 +263,124 @@ func TriggerMerckWimsSync(c *gin.Context) {
 		"status":  "ok",
 		"message": msg,
 	})
+}
+
+// Helper kirim laporan & lampiran recuring_data.csv via SMTP (Mendukung SSL Port 465 & STARTTLS Port 587)
+func sendMerckWimsEmail(rowCount int, remotePath string, csvBytes []byte) error {
+	smtpHost := os.Getenv("SMTP_HOST")
+	smtpPort := os.Getenv("SMTP_PORT")
+	smtpUser := os.Getenv("SMTP_USER")
+	smtpPass := os.Getenv("SMTP_PASS")
+	fromName := os.Getenv("SMTP_FROM_NAME")
+	if fromName == "" {
+		fromName = "Dakota WIMS Sync"
+	}
+
+	rawTo := os.Getenv("MERCK_EMAIL_TO")
+	var recipients []string
+	for _, addr := range strings.Split(rawTo, ",") {
+		if trimmed := strings.TrimSpace(addr); trimmed != "" {
+			recipients = append(recipients, trimmed)
+		}
+	}
+	if len(recipients) == 0 {
+		return nil
+	}
+
+	waktuKirim := time.Now().Format("02-01-2006 15:04:05 WIB")
+	subject := fmt.Sprintf("[WIMS MERCK] Sync SFTP Sukses - %d Data (%s)", rowCount, time.Now().Format("02/01/2006"))
+	bodyText := fmt.Sprintf(
+		"Halo Tim,\r\n\r\n"+
+			"Pengiriman data recurring LSPB Merck ke server SFTP telah berhasil dilakukan.\r\n\r\n"+
+			"- Waktu Kirim : %s\r\n"+
+			"- Jumlah Data : %d baris (30 hari terakhir)\r\n"+
+			"- Tujuan SFTP : %s\r\n"+
+			"- Ukuran File : %d bytes\r\n\r\n"+
+			"Terlampir salinan file recuring_data.csv yang dikirimkan.\r\n\r\n"+
+			"Terima kasih,\r\nSistem Otomatis Dakota Cargo",
+		waktuKirim, rowCount, remotePath, len(csvBytes),
+	)
+
+	// Susun email MIME Multipart (Body Teks + Lampiran CSV)
+	boundary := "MERCK_WIMS_BOUNDARY_2026"
+	var mailBuf bytes.Buffer
+
+	mailBuf.WriteString(fmt.Sprintf("From: %s <%s>\r\n", fromName, smtpUser))
+	mailBuf.WriteString(fmt.Sprintf("To: %s\r\n", strings.Join(recipients, ", ")))
+	mailBuf.WriteString(fmt.Sprintf("Subject: %s\r\n", subject))
+	mailBuf.WriteString("MIME-Version: 1.0\r\n")
+	mailBuf.WriteString(fmt.Sprintf("Content-Type: multipart/mixed; boundary=%s\r\n\r\n", boundary))
+
+	// Bagian 1: Isi Email
+	mailBuf.WriteString(fmt.Sprintf("--%s\r\n", boundary))
+	mailBuf.WriteString("Content-Type: text/plain; charset=utf-8\r\n\r\n")
+	mailBuf.WriteString(bodyText + "\r\n\r\n")
+
+	// Bagian 2: Attachment recuring_data.csv
+	mailBuf.WriteString(fmt.Sprintf("--%s\r\n", boundary))
+	mailBuf.WriteString("Content-Type: text/csv; name=\"recuring_data.csv\"\r\n")
+	mailBuf.WriteString("Content-Transfer-Encoding: base64\r\n")
+	mailBuf.WriteString("Content-Disposition: attachment; filename=\"recuring_data.csv\"\r\n\r\n")
+
+	encodedCSV := base64.StdEncoding.EncodeToString(csvBytes)
+	for i := 0; i < len(encodedCSV); i += 76 {
+		end := i + 76
+		if end > len(encodedCSV) {
+			end = len(encodedCSV)
+		}
+		mailBuf.WriteString(encodedCSV[i:end] + "\r\n")
+	}
+
+	mailBuf.WriteString(fmt.Sprintf("--%s--\r\n", boundary))
+
+	auth := smtp.PlainAuth("", smtpUser, smtpPass, smtpHost)
+	addr := fmt.Sprintf("%s:%s", smtpHost, smtpPort)
+
+	// Jika menggunakan port 465 (Implicit SSL/TLS seperti mail.dakotacargo.co.id)
+	if smtpPort == "465" {
+		tlsConfig := &tls.Config{
+			InsecureSkipVerify: true, // Aman untuk mail server internal/self-signed cert
+			ServerName:         smtpHost,
+		}
+
+		conn, err := tls.Dial("tcp", addr, tlsConfig)
+		if err != nil {
+			return fmt.Errorf("gagal koneksi TLS ke %s: %w", addr, err)
+		}
+		defer conn.Close()
+
+		client, err := smtp.NewClient(conn, smtpHost)
+		if err != nil {
+			return fmt.Errorf("gagal buat SMTP client: %w", err)
+		}
+		defer client.Close()
+
+		if err := client.Auth(auth); err != nil {
+			return fmt.Errorf("gagal autentikasi SMTP: %w", err)
+		}
+		if err := client.Mail(smtpUser); err != nil {
+			return fmt.Errorf("gagal set sender SMTP: %w", err)
+		}
+		for _, rcpt := range recipients {
+			if err := client.Rcpt(rcpt); err != nil {
+				return fmt.Errorf("gagal set recipient %s: %w", rcpt, err)
+			}
+		}
+
+		w, err := client.Data()
+		if err != nil {
+			return fmt.Errorf("gagal buka stream data SMTP: %w", err)
+		}
+		if _, err := w.Write(mailBuf.Bytes()); err != nil {
+			return fmt.Errorf("gagal tulis body email: %w", err)
+		}
+		if err := w.Close(); err != nil {
+			return fmt.Errorf("gagal tutup stream data SMTP: %w", err)
+		}
+
+		return client.Quit()
+	}
+
+	// Fallback jika suatu saat diganti ke port 587 (STARTTLS)
+	return smtp.SendMail(addr, auth, smtpUser, recipients, mailBuf.Bytes())
 }
