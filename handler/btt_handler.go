@@ -66,11 +66,13 @@ func UpdateBTT(c *gin.Context) {
 	}
 
 	var existingBtt struct {
-		BtttTanggal time.Time `gorm:"column:bttt_tanggal"`
-		BtttKet     string    `gorm:"column:bttt_ket"`
+		BtttTanggal      time.Time `gorm:"column:bttt_tanggal"`
+		BtttKet          string    `gorm:"column:bttt_ket"`
+		BtttNoSuratJalan string    `gorm:"column:bttt_nosuratjalan"`
 	}
+
 	database.Table("public.mkt_t_econote").
-		Select("bttt_tanggal, COALESCE(bttt_ket, '') AS bttt_ket").
+		Select("bttt_tanggal, COALESCE(bttt_ket, '') AS bttt_ket, COALESCE(bttt_nosuratjalan, '') AS bttt_nosuratjalan").
 		Where("TRIM(bttt_id) = ?", bttID).
 		Scan(&existingBtt)
 
@@ -138,7 +140,12 @@ func UpdateBTT(c *gin.Context) {
 	}
 
 	if v := cleanStringVal(payload["bttt_nosuratjalan"]); v != "" {
-		updates["bttt_nosuratjalan"] = v
+		existingSJ := strings.TrimSpace(existingBtt.BtttNoSuratJalan)
+		isManifestCode := regexp.MustCompile(`^\d{3}(JC|SP|LSPB)\d+`).MatchString(strings.ToUpper(v))
+		// Jangan timpa daftar nomor DO customer dengan kode manifest JC/SP
+		if !(isManifestCode && existingSJ != "" && !regexp.MustCompile(`^\d{3}(JC|SP|LSPB)\d+`).MatchString(strings.ToUpper(existingSJ))) {
+			updates["bttt_nosuratjalan"] = v
+		}
 	}
 
 	// 2. Jaga keterangan asli: jangan timpa dengan default "SURAT JALAN KEMBALI"

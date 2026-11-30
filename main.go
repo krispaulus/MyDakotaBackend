@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
+	"github.com/robfig/cron/v3"
 )
 
 func infoHandler(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +48,27 @@ func main() {
 
 	r.Static("/uploads", "./uploads")
 
+	//==============start
+	c := cron.New()
+	cronSchedule := os.Getenv("MERCK_CRON_SCHEDULE")
+	if cronSchedule == "" {
+		cronSchedule = "0 8 * * *" // Default jam 08:00 pagi setiap hari
+	}
+
+	_, err := c.AddFunc(cronSchedule, func() {
+		log.Println("[CRON] Memulai sinkronisasi WIMS Merck...")
+		if _, err := handler.RunMerckWimsSync(); err != nil {
+			log.Println("[CRON ERROR] Gagal sinkronisasi WIMS Merck:", err)
+		}
+	})
+	if err != nil {
+		log.Println("Gagal setup cron Merck:", err)
+	}
+	c.Start()
+	defer c.Stop()
+
+	//=============end
+
 	// Grouping API
 	api := r.Group("/api")
 	{
@@ -59,6 +81,7 @@ func main() {
 		api.GET("/users/check/:username", handler.CheckUsername)
 		api.GET("/btt/generate-custid-umum", handler.GenerateCustIDUmumHandler)
 		api.GET("/sp/list", handler.GetSuratPengantarFetch)
+		api.POST("/integration/merck-wims/test-uat", handler.TestMerckSFTPUAT)
 		// api.POST("/sp/add", handler.CreateSuratPengantar)
 
 		// Group ini butuh token JWT
@@ -71,6 +94,8 @@ func main() {
 			authorized.GET("/users/access/:username", handler.GetUserAccess)
 			authorized.POST("/user-dli/create", handler.CreateUserDLI)
 			authorized.GET("/user-dli/list", handler.GetUserDLIList)
+
+			authorized.POST("/integration/merck-wims/sync", handler.TriggerMerckWimsSync)
 
 			//authorized.GET("/agens", handler.GetAgens)
 			authorized.GET("/agens", handler.GetAgenList)
