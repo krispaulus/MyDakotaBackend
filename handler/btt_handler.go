@@ -568,9 +568,10 @@ func GetBTT(c *gin.Context) {
 		query = query.Where("e.bttt_jenisharga = ?", jenisBTT)
 	}
 
-	// 4. Filter Customer / Pengirim
+	// 4. Filter Customer / Pengirim (Mencakup nama di master customer c.cust_name maupun bttt_asalname)
 	if customer != "" {
-		query = query.Where("(e.bttt_asalname ILIKE ? OR e.bttt_asalcustid ILIKE ?)", "%"+customer+"%", "%"+customer+"%")
+		query = query.Where("(c.cust_name ILIKE ? OR e.bttt_asalname ILIKE ? OR e.bttt_asalcustid ILIKE ?)",
+			"%"+customer+"%", "%"+customer+"%", "%"+customer+"%")
 	}
 
 	// 5. Filter Nomor Resi BTT
