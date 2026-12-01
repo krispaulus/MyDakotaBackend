@@ -279,9 +279,32 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 	yearMonth := tglParsed.Format("200601")
 
 	// Generate format nomor receipt: 001/REC/YYYYMM/0001
+	var agenPrefix string
+	if strings.TrimSpace(input.Cabang) != "" {
+		database.Table("public.glb_m_agen").
+			Select("LPAD(TRIM(agen_id::varchar), 3, '0')").
+			Where("UPPER(TRIM(agen_nama)) = UPPER(TRIM(?)) OR TRIM(agen_id::varchar) = TRIM(?) OR agen_nama ILIKE ?",
+				input.Cabang, input.Cabang, "%"+strings.TrimSpace(input.Cabang)+"%").
+			Limit(1).
+			Scan(&agenPrefix)
+	}
+	if agenPrefix == "" {
+		if ctxAgen, exists := c.Get("agen_id"); exists && fmt.Sprintf("%v", ctxAgen) != "" {
+			agenPrefix = fmt.Sprintf("%03s", strings.TrimSpace(fmt.Sprintf("%v", ctxAgen)))
+		}
+	}
+	if agenPrefix == "" {
+		database.Table("public.glb_m_agen").
+			Select("LPAD(TRIM(agen_id::varchar), 3, '0')").
+			Where("COALESCE(agen_pusatyn, 'N') = 'Y' OR agen_nama ILIKE '%PUSAT%'").
+			Order("agen_id ASC").
+			Limit(1).
+			Scan(&agenPrefix)
+	}
+
 	var count int64
-	database.Table("public.art_t_receipth").Where("trecth_no LIKE ?", "%/REC/"+yearMonth+"/%").Count(&count)
-	newReceiptNo := fmt.Sprintf("001/REC/%s/%04d", yearMonth, count+1)
+	database.Table("public.art_t_receipth").Where("trecth_no LIKE ?", agenPrefix+"/REC/"+yearMonth+"/%").Count(&count)
+	newReceiptNo := fmt.Sprintf("%s/REC/%s/%04d", agenPrefix, yearMonth, count+1)
 
 	// Format datetime yang aman dan presisi (Contoh: "2026-10-20 15:20:34")
 	waktuLengkap := fmt.Sprintf("%s %s", tglParsed.Format("2006-01-02"), time.Now().Format("15:04:05"))
@@ -525,19 +548,25 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 			COALESCE(TRIM(artih_nokw), '') AS no_kwitansi,
 			COALESCE(TRIM(artih_id), TRIM(artih_nokw)) AS no_invoice,
 			artih_tanggal AS tanggal,
-			COALESCE(artih_total, 0) AS dpp,
-			0 AS ppn,
+			COALESCE(artih_dpp, artih_total, 0) AS dpp,
+			COALESCE(artih_ppn, 0) AS ppn,
 			CASE 
 				WHEN COALESCE(artih_sisabayar, 0) > 0 THEN artih_sisabayar
 				ELSE COALESCE(artih_total, 0)
 			END AS jumlah_tagihan
 		FROM public.art_t_invoiceh
-		WHERE TRIM(artih_custid) = TRIM(?)
+		WHERE (
+			TRIM(LOWER(artih_custid)) = TRIM(LOWER(?))
+			OR TRIM(UPPER(artih_custname)) = (
+				SELECT TRIM(UPPER(cust_name)) FROM public.mkt_m_customer WHERE TRIM(LOWER(cust_id)) = TRIM(LOWER(?)) LIMIT 1
+			)
+		)
+		  AND COALESCE(artih_delete, 'N') <> 'Y'
 		  AND COALESCE(artih_terbayar, 'N') <> 'Y'
 		  AND (COALESCE(artih_sisabayar, 0) > 0 OR COALESCE(artih_total, 0) > 0)
 	`
 	var args []interface{}
-	args = append(args, custID)
+	args = append(args, custID, custID)
 
 	// Filter radio tipe dokumen
 	if tipe != "" && tipe != "ALL" && tipe != "SEMUA" {
@@ -591,11 +620,19 @@ func PostingPenerimaanPembayaranKreditHandler(c *gin.Context) {
 
 	noReceipt := strings.TrimSpace(req.NoReceipt)
 
-	// Buat nomor jurnal otomatis berformat: YYMM + 001 + T + urut (Contoh: 2610001T00033)
-	thnBln := time.Now().Format("0601") // 2610
+	//======start
+
+	cabangKode := "001"
+	if len(noReceipt) >= 3 {
+		cabangKode = noReceipt[:3]
+	}
+	thnBln := time.Now().Format("0601")
+	prefixJur := thnBln + cabangKode + "T"
 	var count int64
-	database.Table("public.gl_t_jurnalh").Where("tjurh_no LIKE ?", thnBln+"001T%").Count(&count)
-	noJurnal := fmt.Sprintf("%s001T%05d", thnBln, count+1)
+	database.Table("public.gl_t_jurnalh").Where("tjurh_no LIKE ?", prefixJur+"%").Count(&count)
+	noJurnal := fmt.Sprintf("%s%05d", prefixJur, count+1)
+
+	//======end
 
 	tx := database.Begin()
 
@@ -872,4 +909,49 @@ func GetRekapitulasiTipe2Handler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "data": results})
+}
+
+// GET /api/piutang/penerimaan-pembayaran-kredit/customers
+func GetCustomersByCabangReceiptHandler(c *gin.Context) {
+	database := getJurnalDB(c)
+	if database == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database corporate tidak terhubung"})
+		return
+	}
+
+	cabang := strings.TrimSpace(c.Query("cabang"))
+	agenID := strings.TrimSpace(c.Query("agen_id"))
+
+	type CustOpt struct {
+		CustID   string `json:"cust_id" gorm:"column:cust_id"`
+		CustName string `json:"cust_name" gorm:"column:cust_name"`
+	}
+
+	query := database.Table("public.mkt_m_customer c").
+		Select("DISTINCT TRIM(c.cust_id) AS cust_id, TRIM(c.cust_name) AS cust_name").
+		Joins("LEFT JOIN public.glb_m_agen a ON TRIM(a.agen_id::varchar) = TRIM(c.cust_agenid::varchar) OR LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(c.cust_agenid::varchar), 3, '0')").
+		Where("COALESCE(TRIM(c.cust_aktifyn), 'Y') = 'Y'")
+
+	//====start
+	if cabang != "" && strings.ToUpper(cabang) != "ALL" {
+		query = query.Where(`(
+			UPPER(TRIM(COALESCE(a.agen_nama, ''))) = UPPER(TRIM(?))
+			OR a.agen_nama ILIKE ?
+			OR (? <> '' AND LPAD(TRIM(c.cust_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0'))
+			OR LPAD(LEFT(TRIM(c.cust_id), 3), 3, '0') IN (
+				SELECT LPAD(TRIM(agen_id::varchar), 3, '0')
+				FROM public.glb_m_agen
+				WHERE UPPER(TRIM(agen_nama)) = UPPER(TRIM(?)) OR agen_nama ILIKE ?
+			)
+		)`, cabang, "%"+cabang+"%", agenID, agenID, cabang, "%"+cabang+"%")
+	}
+	//====end
+
+	var list []CustOpt
+	if err := query.Order("cust_name ASC").Scan(&list).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
 }

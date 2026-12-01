@@ -645,6 +645,7 @@ func main() {
 			authorized.GET("/piutang/penerimaan-pembayaran-kredit/detail", handler.GetPenerimaanPembayaranKreditDetailHandler)
 			authorized.POST("/piutang/penerimaan-pembayaran-kredit", handler.CreatePenerimaanPembayaranKreditHandler)
 			authorized.PUT("/piutang/penerimaan-pembayaran-kredit/batal", handler.CancelPenerimaanPembayaranKreditHandler)
+			authorized.GET("/piutang/penerimaan-pembayaran-kredit/customers", handler.GetCustomersByCabangReceiptHandler)
 			authorized.GET("/akun/kas-bank-dropdown", handler.GetKasBankAccountsHandler)
 
 			// Alias / Fallback Endpoint
