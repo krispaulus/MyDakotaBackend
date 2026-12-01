@@ -242,7 +242,13 @@ func RunMerckWimsSync() (string, error) {
 		return "", fmt.Errorf("gagal menulis data ke SFTP: %w", err)
 	}
 
-	msg := fmt.Sprintf("Sukses kirim %d baris (%d bytes) ke %s", len(rows), len(csvBytes), remoteFilePath)
+	// Kirim notifikasi & lampiran recuring_data.csv ke email tujuan
+	if errMail := sendMerckWimsEmail(len(rows), remoteFilePath, csvBytes); errMail != nil {
+		log.Printf("[MERCK-WIMS EMAIL ERROR] File SFTP terkirim, namun email gagal: %v", errMail)
+		return fmt.Sprintf("Sukses kirim %d baris ke %s (Peringatan: email gagal terkirim: %v)", len(rows), remoteFilePath, errMail), nil
+	}
+
+	msg := fmt.Sprintf("Sukses kirim %d baris (%d bytes) ke %s & laporan email terkirim!", len(rows), len(csvBytes), remoteFilePath)
 	log.Println("[MERCK-WIMS]", msg)
 	return msg, nil
 }
