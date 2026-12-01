@@ -434,6 +434,8 @@ func GetBTT(c *gin.Context) {
 		BtttCharterJnsKend string  `json:"bttt_charterjnskend" gorm:"column:bttt_charterjnskend"`
 		StorageCode        string  `json:"storagecode" gorm:"column:storagecode"`
 		KetDOKembali       string  `json:"ket_do_kembali" gorm:"column:ket_do_kembali"`
+		AktifYN            string  `json:"aktif_yn" gorm:"column:aktif_yn"`
+		Status             string  `json:"status" gorm:"column:status_label"`
 	}
 
 	query := database.Table("public.mkt_t_econote e").
@@ -531,14 +533,18 @@ func GetBTT(c *gin.Context) {
 			COALESCE(e.bttt_asalagenid, '') AS asal_agen_id,
 			TRIM(COALESCE(e.bttt_servid::varchar, '')) AS bttt_servid,
 			UPPER(TRIM(COALESCE(s.serv_name, ''))) AS bttt_via,
-			COALESCE(e.bttt_tujuanagenid, '') AS tujuan_agen_id
+			COALESCE(e.bttt_tujuanagenid, '') AS tujuan_agen_id,
+			UPPER(TRIM(COALESCE(e.bttt_aktifyn, 'Y'))) AS aktif_yn,
+			CASE 
+				WHEN UPPER(TRIM(COALESCE(e.bttt_aktifyn, 'Y'))) = 'N' THEN 'NON ACTIVE'
+				ELSE 'ACTIVE'
+			END AS status_label
 		`).
 		Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(c.cust_id::varchar) = TRIM(e.bttt_asalcustid::varchar)").
 		Joins("LEFT JOIN public.glb_m_agen a ON TRIM(a.agen_id::varchar) = TRIM(e.bttt_asalagenid::varchar)").
 		Joins("LEFT JOIN public.glb_m_agen a2 ON TRIM(a2.agen_id::varchar) = TRIM(e.bttt_tujuanagenid::varchar)").
 		Joins("LEFT JOIN public.pck_t_packing p ON TRIM(p.pck_id::varchar) = TRIM(e.bttt_packingid::varchar)").
-		Joins("LEFT JOIN public.mkt_m_service s ON TRIM(s.serv_id::varchar) = TRIM(e.bttt_servid::varchar)").
-		Where("COALESCE(e.bttt_aktifyn, 'Y') = 'Y'")
+		Joins("LEFT JOIN public.mkt_m_service s ON TRIM(s.serv_id::varchar) = TRIM(e.bttt_servid::varchar)")
 
 	// 1. Filter Tanggal
 	if !bypassTanggal && startDate != "" && endDate != "" {
@@ -918,10 +924,25 @@ func CreateBTT(c *gin.Context) {
 	loc, _ := time.LoadLocation("Asia/Jakarta")
 	now := time.Now().In(loc)
 
+	// ✅ GUNAKAN TANGGAL PENGIRIMAN YANG DIPILIH DI FORM (BUKAN TANGGAL CREATE HARI INI)
+	tglPengiriman := now
+	if rawTgl := cleanStringVal(rawPayload["bttt_tanggal"]); rawTgl != "" {
+		// Tangkap format YYYY-MM-DD (10 karakter pertama)
+		if len(rawTgl) >= 10 {
+			if parsedTgl, errTgl := time.ParseInLocation("2006-01-02", rawTgl[:10], loc); errTgl == nil {
+				// Gabungkan tanggal pilihan user dengan jam saat ini agar urutan waktu tetap rapi
+				tglPengiriman = time.Date(
+					parsedTgl.Year(), parsedTgl.Month(), parsedTgl.Day(),
+					now.Hour(), now.Minute(), now.Second(), 0, loc,
+				)
+			}
+		}
+	}
+
 	userAgenID, _ := c.Get("agen_id")
 
-	// Generate nomor BTT dinamis
-	bttIDStr, errBttID := getUniqueBttID(database, rawPayload, ptID, userAgenID, now)
+	// Generate nomor BTT dinamis berdasarkan tglPengiriman (sehingga bulan/tahun di resi ikut tanggal pilihan)
+	bttIDStr, errBttID := getUniqueBttID(database, rawPayload, ptID, userAgenID, tglPengiriman)
 	if errBttID != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"status": "error",
@@ -1128,7 +1149,7 @@ func CreateBTT(c *gin.Context) {
 
 	dbRow := map[string]interface{}{
 		"bttt_id":              cleanStringVal(bttIDStr),
-		"bttt_tanggal":         now,
+		"bttt_tanggal":         tglPengiriman,
 		"bttt_nosuratjalan":    cleanStringVal(rawPayload["bttt_nosuratjalan"]),
 		"bttt_ket":             cleanStringVal(keteranganAsli),
 		"bttt_nobttmanual":     cleanStringVal(rawPayload["bttt_nobttmanual"]),
