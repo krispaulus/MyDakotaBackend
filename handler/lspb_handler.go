@@ -179,7 +179,12 @@ func GetLSPBReportList(c *gin.Context) {
 					ELSE 0
 				END AS is_gagal,
 
-				COALESCE(NULLIF(TRIM(t.keterangan), ''), v."Keterangan", '') AS keterangan,
+				CASE 
+					WHEN COALESCE(to_jsonb(t)->>'keterangan_edited_yn', 'N') = 'Y' 
+						THEN COALESCE(NULLIF(TRIM(t.keterangan), ''), '')
+					ELSE ''
+				END AS keterangan,
+
 				CASE 
 					WHEN NULLIF(SPLIT_PART(COALESCE(t.tanggal_dokumenkembali::text, v."TB_TglKembali"::text, ''), ' ', 1), '') IS NOT NULL 
 					THEN SPLIT_PART(COALESCE(t.tanggal_dokumenkembali::text, v."TB_TglKembali"::text), ' ', 1)::date
@@ -539,12 +544,19 @@ func SaveLSPB(c *gin.Context) {
 	database.Exec(`ALTER TABLE public.opr_t_transportlspb ADD COLUMN IF NOT EXISTS grn VARCHAR(5) DEFAULT 'N'`)
 	database.Exec(`ALTER TABLE public.opr_t_transportlspb ADD COLUMN IF NOT EXISTS fp VARCHAR(5) DEFAULT 'N'`)
 	database.Exec(`ALTER TABLE public.opr_t_transportlspb ADD COLUMN IF NOT EXISTS dll VARCHAR(5) DEFAULT 'N'`)
+	database.Exec(`ALTER TABLE public.opr_t_transportlspb ADD COLUMN IF NOT EXISTS keterangan_edited_yn VARCHAR(5) DEFAULT 'N'`)
+
+	keteranganEditedYN := "N"
+	if keterangan != "" {
+		keteranganEditedYN = "Y"
+	}
 
 	updates := map[string]interface{}{
 		"dn_od_sj":               noDO,
 		"nomorbtt":               noBTT,
 		"pickupfrom":             pickupFrom,
 		"keterangan":             keterangan,
+		"keterangan_edited_yn":   keteranganEditedYN,
 		"tanggal_handover":       tglHandover,
 		"tanggal_berangkat":      tglBerangkat,
 		"tanggal_kendaraan_tiba": tglKendTiba,
@@ -557,6 +569,7 @@ func SaveLSPB(c *gin.Context) {
 		"fp":                     fpYN,
 		"dll":                    dllYN,
 	}
+
 	if custID != "" {
 		updates["customerid"] = custID
 	}

@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"bytes"
 	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/http"
@@ -722,7 +724,7 @@ func UpdateKembaliSJ(c *gin.Context) {
 	})
 }
 
-// 7. SEND EMAIL PENGEMBALIAN SURAT JALAN KE CUSTOMER (DENGAN CONFIG glb_m_param & SMTP)
+// 7. SEND EMAIL PENGEMBALIAN SURAT JALAN KE CUSTOMER (DENGAN ATTACHMENT EXCEL + HTML BODY)
 func SendEmailKembaliSJ(c *gin.Context) {
 	database := getDynamicDB(c)
 
@@ -738,7 +740,6 @@ func SendEmailKembaliSJ(c *gin.Context) {
 		return
 	}
 
-	// <--- GANTI BLOK DI BAWAH INI --->
 	configDB := getConfigDB(c)
 	getParam := func(varName, envFallback string) string {
 		var val string
@@ -828,10 +829,27 @@ func SendEmailKembaliSJ(c *gin.Context) {
 		subject = fmt.Sprintf("Pengembalian Surat Jalan Customer - %s (%s)", header.ID, header.CustName)
 	}
 
-	// Susun tabel HTML dokumen Pengembalian Surat Jalan
-	var trHTML strings.Builder
+	// 1. Susun baris tabel untuk Body Email & Attachment Excel
+	var trEmailHTML strings.Builder
+	var trExcelHTML strings.Builder
+	totalColly := 0
+	totalBerat := 0.0
+
 	for i, r := range rows {
-		trHTML.WriteString(fmt.Sprintf(`
+		totalColly += r.Colly
+		totalBerat += r.Berat
+
+		diterimaStr := "-"
+		if r.NamaPenerima != "" && r.NamaPenerima != "-" {
+			if r.TglDiterima != "" && r.TglDiterima != "-" {
+				diterimaStr = fmt.Sprintf("%s (%s)", r.NamaPenerima, r.TglDiterima)
+			} else {
+				diterimaStr = r.NamaPenerima
+			}
+		}
+
+		// Baris untuk Body Email
+		trEmailHTML.WriteString(fmt.Sprintf(`
 			<tr>
 				<td style="border:1px solid #cbd5e1;padding:6px;text-align:center;">%d</td>
 				<td style="border:1px solid #cbd5e1;padding:6px;font-family:monospace;">%s</td>
@@ -839,11 +857,26 @@ func SendEmailKembaliSJ(c *gin.Context) {
 				<td style="border:1px solid #cbd5e1;padding:6px;">%s</td>
 				<td style="border:1px solid #cbd5e1;padding:6px;text-align:center;">%d</td>
 				<td style="border:1px solid #cbd5e1;padding:6px;text-align:right;">%.2f</td>
-				<td style="border:1px solid #cbd5e1;padding:6px;">%s (%s)</td>
+				<td style="border:1px solid #cbd5e1;padding:6px;">%s</td>
 			</tr>
-		`, i+1, r.NoSJ, r.NoBTT, r.TujuanNama, r.Colly, r.Berat, r.NamaPenerima, r.TglDiterima))
+		`, i+1, r.NoSJ, r.NoBTT, r.TujuanNama, r.Colly, r.Berat, diterimaStr))
+
+		// Baris untuk File Attachment Excel (mso-number-format:'\@' menjaga angka 0 di depan tetap utuh)
+		trExcelHTML.WriteString(fmt.Sprintf(`
+			<tr>
+				<td style="border:1px solid #94a3b8;padding:5px;text-align:center;">%d</td>
+				<td style="border:1px solid #94a3b8;padding:5px;mso-number-format:'\@';font-weight:bold;">%s</td>
+				<td style="border:1px solid #94a3b8;padding:5px;mso-number-format:'\@';">%s</td>
+				<td style="border:1px solid #94a3b8;padding:5px;">%s</td>
+				<td style="border:1px solid #94a3b8;padding:5px;text-align:right;">%d</td>
+				<td style="border:1px solid #94a3b8;padding:5px;text-align:right;">%.2f</td>
+				<td style="border:1px solid #94a3b8;padding:5px;">%s</td>
+				<td style="border:1px solid #94a3b8;padding:5px;"></td>
+			</tr>
+		`, i+1, r.NoSJ, r.NoBTT, r.TujuanNama, r.Colly, r.Berat, diterimaStr))
 	}
 
+	// 2. HTML Body Email
 	htmlBody := fmt.Sprintf(`
 		<div style="font-family:Arial,sans-serif;font-size:13px;color:#1e293b;">
 			<h2 style="color:#0f172a;margin-bottom:4px;">PENGEMBALIAN SURAT JALAN CUSTOMER</h2>
@@ -868,9 +901,63 @@ func SendEmailKembaliSJ(c *gin.Context) {
 				</thead>
 				<tbody>%s</tbody>
 			</table>
-			<p style="margin-top:16px;font-size:12px;color:#475569;">Dibuat oleh: <b>%s</b></p>
+			<p style="margin-top:14px;font-size:12px;color:#0f172a;">
+				<i>* Lampiran file Excel (<b>PENGEMBALIAN_SJ_%s.xls</b>) telah disertakan pada email ini.</i>
+			</p>
+			<p style="margin-top:10px;font-size:12px;color:#475569;">Dibuat oleh: <b>%s</b></p>
 		</div>
-	`, header.ID, header.Tanggal, header.CustName, header.Keterangan, trHTML.String(), header.UpdateID)
+	`, header.ID, header.Tanggal, header.CustName, header.Keterangan, trEmailHTML.String(), header.ID, header.UpdateID)
+
+	// 3. Konten File Excel (.xls) untuk Attachment
+	excelContent := fmt.Sprintf("\ufeff"+`
+		<html xmlns:o="urn:schemas-microsoft-com:office:office"
+		      xmlns:x="urn:schemas-microsoft-com:office:excel"
+		      xmlns="http://www.w3.org/TR/REC-html40">
+		<head>
+			<meta charset="UTF-8" />
+			<style>
+				table { border-collapse: collapse; font-family: Arial, sans-serif; font-size: 11px; }
+				th { background-color: #1e293b; color: #ffffff; font-weight: bold; border: 1px solid #334155; padding: 6px; }
+				td { padding: 5px; }
+			</style>
+		</head>
+		<body>
+			<table>
+				<tr><td colspan="8" style="font-size:14px;font-weight:bold;">PENGEMBALIAN SURAT JALAN CUSTOMER</td></tr>
+				<tr><td colspan="8" style="font-size:11px;">PT. Dakota Lintas Buana / Dakota Logistik Indonesia</td></tr>
+				<tr><td colspan="8"></td></tr>
+				<tr><td><b>No. Pengembalian</b></td><td colspan="7" style="mso-number-format:'\@';">: %s</td></tr>
+				<tr><td><b>Tanggal</b></td><td colspan="7" style="mso-number-format:'\@';">: %s</td></tr>
+				<tr><td><b>Customer</b></td><td colspan="7">: %s</td></tr>
+				<tr><td><b>Keterangan</b></td><td colspan="7">: %s</td></tr>
+				<tr><td colspan="8"></td></tr>
+				<thead>
+					<tr>
+						<th>No</th>
+						<th>No. Surat Jalan</th>
+						<th>No. BTT</th>
+						<th>Tujuan Kepada</th>
+						<th>Colly</th>
+						<th>Berat (Kg)</th>
+						<th>Diterima Oleh</th>
+						<th>Remarks</th>
+					</tr>
+				</thead>
+				<tbody>
+					%s
+				</tbody>
+				<tfoot>
+					<tr style="background-color:#f1f5f9;font-weight:bold;">
+						<td colspan="4" style="border:1px solid #94a3b8;padding:6px;text-align:center;">TOTAL (%d DOKUMEN)</td>
+						<td style="border:1px solid #94a3b8;padding:6px;text-align:right;">%d</td>
+						<td style="border:1px solid #94a3b8;padding:6px;text-align:right;">%.2f</td>
+						<td colspan="2" style="border:1px solid #94a3b8;padding:6px;"></td>
+					</tr>
+				</tfoot>
+			</table>
+		</body>
+		</html>
+	`, header.ID, header.Tanggal, header.CustName, header.Keterangan, trExcelHTML.String(), len(rows), totalColly, totalBerat)
 
 	smtpHost := getParam("SMTP_Host", "SMTP_HOST")
 	smtpPort := getParam("SMTP_Port", "SMTP_PORT")
@@ -902,15 +989,45 @@ func SendEmailKembaliSJ(c *gin.Context) {
 		}
 	}
 
-	headers := fmt.Sprintf("From: %s\r\nTo: %s\r\n", smtpUser, toEmail)
+	// 4. Susun MIME Multipart (HTML Body + Attachment Excel)
+	boundary := fmt.Sprintf("DLI_BOUNDARY_%d", time.Now().UnixNano())
+	fileName := fmt.Sprintf("PENGEMBALIAN_SJ_%s.xls", header.ID)
+
+	var msgBuf bytes.Buffer
+	msgBuf.WriteString(fmt.Sprintf("From: %s\r\n", smtpUser))
+	msgBuf.WriteString(fmt.Sprintf("To: %s\r\n", toEmail))
 	if ccEmail != "" {
-		headers += fmt.Sprintf("Cc: %s\r\n", ccEmail)
+		msgBuf.WriteString(fmt.Sprintf("Cc: %s\r\n", ccEmail))
 	}
-	headers += fmt.Sprintf("Subject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=\"UTF-8\"\r\n\r\n", subject)
+	msgBuf.WriteString(fmt.Sprintf("Subject: %s\r\n", subject))
+	msgBuf.WriteString("MIME-Version: 1.0\r\n")
+	msgBuf.WriteString(fmt.Sprintf("Content-Type: multipart/mixed; boundary=\"%s\"\r\n\r\n", boundary))
+
+	// Part 1: Body HTML
+	msgBuf.WriteString(fmt.Sprintf("--%s\r\n", boundary))
+	msgBuf.WriteString("Content-Type: text/html; charset=\"UTF-8\"\r\n")
+	msgBuf.WriteString("Content-Transfer-Encoding: 8bit\r\n\r\n")
+	msgBuf.WriteString(htmlBody + "\r\n\r\n")
+
+	// Part 2: Attachment Excel (Base64 terlipat rapi per 76 karakter sesuai standar RFC 2045)
+	msgBuf.WriteString(fmt.Sprintf("--%s\r\n", boundary))
+	msgBuf.WriteString(fmt.Sprintf("Content-Type: application/vnd.ms-excel; name=\"%s\"\r\n", fileName))
+	msgBuf.WriteString("Content-Transfer-Encoding: base64\r\n")
+	msgBuf.WriteString(fmt.Sprintf("Content-Disposition: attachment; filename=\"%s\"\r\n\r\n", fileName))
+
+	encodedExcel := base64.StdEncoding.EncodeToString([]byte(excelContent))
+	for i := 0; i < len(encodedExcel); i += 76 {
+		end := i + 76
+		if end > len(encodedExcel) {
+			end = len(encodedExcel)
+		}
+		msgBuf.WriteString(encodedExcel[i:end] + "\r\n")
+	}
+	msgBuf.WriteString(fmt.Sprintf("\r\n--%s--\r\n", boundary))
 
 	auth := smtp.PlainAuth("", smtpUser, smtpPass, smtpHost)
 	addr := smtpHost + ":" + smtpPort
-	msgBytes := []byte(headers + htmlBody)
+	msgBytes := msgBuf.Bytes()
 
 	var sendErr error
 	if smtpPort == "465" {
@@ -967,6 +1084,6 @@ func SendEmailKembaliSJ(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
-		"message": fmt.Sprintf("Email Pengembalian Surat Jalan %s berhasil terkirim ke %s!", header.ID, toEmail),
+		"message": fmt.Sprintf("Email Pengembalian Surat Jalan %s beserta lampiran Excel (%s) berhasil terkirim ke %s!", header.ID, fileName, toEmail),
 	})
 }
