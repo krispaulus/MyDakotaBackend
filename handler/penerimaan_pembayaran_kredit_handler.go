@@ -252,6 +252,7 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 	}
 
 	var input struct {
+		NoReceipt   string              `json:"no_receipt"`
 		Tanggal     string              `json:"tanggal"`
 		Cabang      string              `json:"cabang"`
 		CustID      string              `json:"cust_id"`
@@ -277,69 +278,106 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 		tglParsed = time.Now()
 	}
 	yearMonth := tglParsed.Format("200601")
+	waktuLengkap := fmt.Sprintf("%s %s", tglParsed.Format("2006-01-02"), time.Now().Format("15:04:05"))
 
-	// Generate format nomor receipt: 001/REC/YYYYMM/0001
-	var agenPrefix string
-	if strings.TrimSpace(input.Cabang) != "" {
-		database.Table("public.glb_m_agen").
-			Select("LPAD(TRIM(agen_id::varchar), 3, '0')").
-			Where("UPPER(TRIM(agen_nama)) = UPPER(TRIM(?)) OR TRIM(agen_id::varchar) = TRIM(?) OR agen_nama ILIKE ?",
-				input.Cabang, input.Cabang, "%"+strings.TrimSpace(input.Cabang)+"%").
-			Limit(1).
-			Scan(&agenPrefix)
-	}
-	if agenPrefix == "" {
-		if ctxAgen, exists := c.Get("agen_id"); exists && fmt.Sprintf("%v", ctxAgen) != "" {
-			agenPrefix = fmt.Sprintf("%03s", strings.TrimSpace(fmt.Sprintf("%v", ctxAgen)))
+	existingReceipt := cleanUTF8BOM(input.NoReceipt)
+	isUpdateDraft := existingReceipt != "" && !strings.Contains(strings.ToUpper(existingReceipt), "OTOMATIS")
+
+	var newReceiptNo string
+	if isUpdateDraft {
+		newReceiptNo = existingReceipt
+	} else {
+		var agenPrefix string
+		if strings.TrimSpace(input.Cabang) != "" {
+			database.Table("public.glb_m_agen").
+				Select("LPAD(TRIM(agen_id::varchar), 3, '0')").
+				Where("UPPER(TRIM(agen_nama)) = UPPER(TRIM(?)) OR TRIM(agen_id::varchar) = TRIM(?) OR agen_nama ILIKE ?",
+					input.Cabang, input.Cabang, "%"+strings.TrimSpace(input.Cabang)+"%").
+				Limit(1).
+				Scan(&agenPrefix)
+		}
+		if agenPrefix == "" {
+			if ctxAgen, exists := c.Get("agen_id"); exists && fmt.Sprintf("%v", ctxAgen) != "" {
+				agenPrefix = fmt.Sprintf("%03s", strings.TrimSpace(fmt.Sprintf("%v", ctxAgen)))
+			}
+		}
+		if agenPrefix == "" {
+			database.Table("public.glb_m_agen").
+				Select("LPAD(TRIM(agen_id::varchar), 3, '0')").
+				Where("COALESCE(agen_pusatyn, 'N') = 'Y' OR agen_nama ILIKE '%PUSAT%'").
+				Order("agen_id ASC").
+				Limit(1).
+				Scan(&agenPrefix)
+		}
+
+		var maxUrut int
+		database.Raw(`
+			SELECT COALESCE(MAX(RIGHT(TRIM(trecth_no), 4)::int), 0)
+			FROM public.art_t_receipth
+			WHERE TRIM(trecth_no) LIKE ?
+			  AND RIGHT(TRIM(trecth_no), 4) ~ '^[0-9]+$'
+		`, agenPrefix+"/REC/"+yearMonth+"/%").Scan(&maxUrut)
+
+		urut := maxUrut + 1
+		newReceiptNo = fmt.Sprintf("%s/REC/%s/%04d", agenPrefix, yearMonth, urut)
+
+		for {
+			var existCnt int64
+			database.Table("public.art_t_receipth").Where("TRIM(trecth_no) = TRIM(?)", newReceiptNo).Count(&existCnt)
+			if existCnt == 0 {
+				break
+			}
+			urut++
+			newReceiptNo = fmt.Sprintf("%s/REC/%s/%04d", agenPrefix, yearMonth, urut)
 		}
 	}
-	if agenPrefix == "" {
-		database.Table("public.glb_m_agen").
-			Select("LPAD(TRIM(agen_id::varchar), 3, '0')").
-			Where("COALESCE(agen_pusatyn, 'N') = 'Y' OR agen_nama ILIKE '%PUSAT%'").
-			Order("agen_id ASC").
-			Limit(1).
-			Scan(&agenPrefix)
-	}
-
-	var count int64
-	database.Table("public.art_t_receipth").Where("trecth_no LIKE ?", agenPrefix+"/REC/"+yearMonth+"/%").Count(&count)
-	newReceiptNo := fmt.Sprintf("%s/REC/%s/%04d", agenPrefix, yearMonth, count+1)
-
-	// Format datetime yang aman dan presisi (Contoh: "2026-10-20 15:20:34")
-	waktuLengkap := fmt.Sprintf("%s %s", tglParsed.Format("2006-01-02"), time.Now().Format("15:04:05"))
 
 	tx := database.Begin()
 
-	// 1. Simpan Header dengan datetime valid
-	headerQuery := `
-		INSERT INTO public.art_t_receipth (
-			trecth_no, trecth_tanggal, trecth_custid, trecth_custname, 
-			trecth_total, trecth_keterangan, trecth_postingyn, trecth_deleteyn, 
-			trecth_tjurhno, trecth_updateid, trecth_updatetime
-		) VALUES (?, ?, ?, ?, ?, ?, 'N', 'N', '', 'USER', NOW())
-	`
-	if err := tx.Exec(headerQuery,
-		newReceiptNo,
-		waktuLengkap,
-		cleanUTF8BOM(input.CustID),
-		cleanUTF8BOM(input.CustName),
-		totalBayar,
-		cleanUTF8BOM(input.Keterangan),
-	).Error; err != nil {
-		tx.Rollback()
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan bukti pembayaran: " + err.Error()})
-		return
+	if isUpdateDraft {
+		// Update Header Draft yang sudah ada
+		if err := tx.Exec(`
+			UPDATE public.art_t_receipth
+			SET trecth_tanggal = ?,
+			    trecth_custid = ?,
+			    trecth_custname = ?,
+			    trecth_total = ?,
+			    trecth_keterangan = ?,
+			    trecth_updatetime = NOW()
+			WHERE TRIM(trecth_no) = TRIM(?)
+		`, waktuLengkap, cleanUTF8BOM(input.CustID), cleanUTF8BOM(input.CustName), totalBayar, cleanUTF8BOM(input.Keterangan), newReceiptNo).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update draft receipt: " + err.Error()})
+			return
+		}
+	} else {
+		// Insert Header Baru
+		if err := tx.Exec(`
+			INSERT INTO public.art_t_receipth (
+				trecth_no, trecth_tanggal, trecth_custid, trecth_custname, 
+				trecth_total, trecth_keterangan, trecth_postingyn, trecth_deleteyn, 
+				trecth_tjurhno, trecth_updateid, trecth_updatetime
+			) VALUES (?, ?, ?, ?, ?, ?, 'N', 'N', '', 'USER', NOW())
+		`, newReceiptNo, waktuLengkap, cleanUTF8BOM(input.CustID), cleanUTF8BOM(input.CustName), totalBayar, cleanUTF8BOM(input.Keterangan)).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan bukti pembayaran: " + err.Error()})
+			return
+		}
 	}
 
-	// 2. Simpan Pembayaran Customer (art_t_receiptd) Sesuai Kolom Database Asli
+	// Bersihkan rincian lama milik nomor receipt ini agar tidak pernah bentrok primary key
+	tx.Exec("DELETE FROM public.art_t_receiptd WHERE TRIM(trectd_trecthno) = TRIM(?)", newReceiptNo)
+	tx.Exec("DELETE FROM public.art_t_receiptdd WHERE TRIM(trectdd_trectdtrecthno) = TRIM(?)", newReceiptNo)
+	tx.Exec("DELETE FROM public.art_t_hubrectd WHERE TRIM(thrd_trecthno) = TRIM(?)", newReceiptNo)
+
+	// 2. Simpan Pembayaran Customer (art_t_receiptd)
 	pQuery := `
 		INSERT INTO public.art_t_receiptd (
 			trectd_trecthno, trectd_type, trectd_nobg, trectd_nmbank, trectd_tanggaljt, trectd_nilai
 		) VALUES (?, ?, ?, ?, ?, ?)
 	`
 	for _, p := range input.Payments {
-		tipeCode := "0" // 0 = Cash, 1 = Giro, 2 = Transfer
+		tipeCode := "0"
 		tStr := strings.ToUpper(strings.TrimSpace(p.Tipe))
 		if tStr == "GIRO" || tStr == "1" {
 			tipeCode = "1"
@@ -364,7 +402,6 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 			return
 		}
 
-		// Jika tipe Giro, sisipkan ke tabel art_t_giro
 		if tipeCode == "1" {
 			tx.Exec(`
 				INSERT INTO public.art_t_giro (
@@ -376,28 +413,56 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 	}
 
 	// 3. Simpan Alokasi Invoice (art_t_receiptdd)
-	invQuery := `
-		INSERT INTO public.art_t_receiptdd (
-			trectdd_trectdtrecthno, trectdd_nofpum, trectdd_tgljt, trectdd_jumlah
-		) VALUES (?, ?, ?, ?)
-	`
 	for _, inv := range input.Invoices {
-		if strings.TrimSpace(inv.NoFPUM) == "" {
+		noFP := cleanUTF8BOM(inv.NoFPUM)
+		if noFP == "" {
 			continue
 		}
-		if err := tx.Exec(invQuery, newReceiptNo, cleanUTF8BOM(inv.NoFPUM), tglParsed.Format("2006-01-02"), inv.Jumlah).Error; err != nil {
-			tx.Rollback()
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan alokasi invoice: " + err.Error()})
-			return
-		}
 
-		// Update pelunasan invoice
+		// Hapus baris alokasi lama yang berasal dari receipt batal atau receipt yang sama
 		tx.Exec(`
-			UPDATE public.art_t_invoiceh 
-			SET artih_dibayar = COALESCE(artih_dibayar, 0) + ?,
-				artih_sisabayar = GREATEST(0, COALESCE(artih_total, 0) - (COALESCE(artih_dibayar, 0) + ?))
-			WHERE TRIM(artih_id) = TRIM(?) OR TRIM(artih_nokw) = TRIM(?)
-		`, inv.Jumlah, inv.Jumlah, inv.NoFPUM, inv.NoFPUM)
+			DELETE FROM public.art_t_receiptdd
+			WHERE TRIM(trectdd_nofpum) = TRIM(?)
+			  AND (
+				  TRIM(trectdd_trectdtrecthno) = TRIM(?)
+				  OR NOT EXISTS (
+					  SELECT 1 FROM public.art_t_receipth h
+					  WHERE TRIM(h.trecth_no) = TRIM(trectdd_trectdtrecthno)
+					    AND COALESCE(h.trecth_deleteyn, 'N') <> 'Y'
+				  )
+			  )
+		`, noFP, newReceiptNo)
+
+		// Cek apakah tabel punya kolom ID/urut tambahan atau langsung insert
+		var hasIDCol int
+		tx.Raw(`
+			SELECT COUNT(1) FROM information_schema.columns
+			WHERE table_schema = 'public' AND table_name = 'art_t_receiptdd' AND column_name = 'trectdd_id'
+		`).Scan(&hasIDCol)
+
+		if hasIDCol > 0 {
+			var nextID int
+			tx.Raw(`SELECT COALESCE(MAX(trectdd_id), 0) + 1 FROM public.art_t_receiptdd`).Scan(&nextID)
+			if err := tx.Exec(`
+				INSERT INTO public.art_t_receiptdd (
+					trectdd_id, trectdd_trectdtrecthno, trectdd_nofpum, trectdd_tgljt, trectdd_jumlah
+				) VALUES (?, ?, ?, ?, ?)
+			`, nextID, newReceiptNo, noFP, tglParsed.Format("2006-01-02"), inv.Jumlah).Error; err != nil {
+				tx.Rollback()
+				c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan alokasi invoice: " + err.Error()})
+				return
+			}
+		} else {
+			if err := tx.Exec(`
+				INSERT INTO public.art_t_receiptdd (
+					trectdd_trectdtrecthno, trectdd_nofpum, trectdd_tgljt, trectdd_jumlah
+				) VALUES (?, ?, ?, ?)
+			`, newReceiptNo, noFP, tglParsed.Format("2006-01-02"), inv.Jumlah).Error; err != nil {
+				tx.Rollback()
+				c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan alokasi invoice: " + err.Error()})
+				return
+			}
+		}
 	}
 
 	// 4. Simpan Kurang / Lebih Bayar (art_t_hubrectd)
@@ -416,13 +481,11 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 		if kodelk == "K" {
 			pengali = -1.0
 		}
-		caClean := cleanUTF8BOM(h.CAID)
-
 		tx.Exec(hubQuery,
 			newReceiptNo,
 			cleanUTF8BOM(input.CustID),
 			cleanUTF8BOM(input.CustName),
-			caClean,
+			cleanUTF8BOM(h.CAID),
 			h.Jumlah,
 			cleanUTF8BOM(h.Keterangan),
 			pengali,
@@ -548,8 +611,14 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 			COALESCE(TRIM(artih_nokw), '') AS no_kwitansi,
 			COALESCE(TRIM(artih_id), TRIM(artih_nokw)) AS no_invoice,
 			artih_tanggal AS tanggal,
-			COALESCE(artih_dpp, artih_total, 0) AS dpp,
-			COALESCE(artih_ppn, 0) AS ppn,
+			CASE 
+				WHEN COALESCE(artih_dpp, 0) > 0 THEN artih_dpp
+				ELSE ROUND(COALESCE(artih_total, 0) / 1.011, 2)
+			END AS dpp,
+			CASE 
+				WHEN COALESCE(artih_ppn, 0) > 0 THEN artih_ppn
+				ELSE ROUND(COALESCE(artih_total, 0) - (COALESCE(artih_total, 0) / 1.011), 2)
+			END AS ppn,
 			CASE 
 				WHEN COALESCE(artih_sisabayar, 0) > 0 THEN artih_sisabayar
 				ELSE COALESCE(artih_total, 0)
@@ -602,7 +671,6 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 }
 
 // 2. POST /api/piutang/penerimaan-pembayaran-kredit/posting
-// Memposting transaksi ke Jurnal Umum & menerbitkan No. Jurnal (Gambar 7, 8, 9)
 func PostingPenerimaanPembayaranKreditHandler(c *gin.Context) {
 	database := getJurnalDB(c)
 	if database == nil {
@@ -619,48 +687,254 @@ func PostingPenerimaanPembayaranKreditHandler(c *gin.Context) {
 	}
 
 	noReceipt := strings.TrimSpace(req.NoReceipt)
+	username := c.GetString("username")
+	if username == "" {
+		username = "SYSTEM"
+	}
 
-	//======start
+	// 1. Ambil Header Penerimaan
+	var head struct {
+		No         string    `gorm:"column:trecth_no"`
+		Tanggal    time.Time `gorm:"column:trecth_tanggal"`
+		CustID     string    `gorm:"column:trecth_custid"`
+		CustName   string    `gorm:"column:trecth_custname"`
+		Keterangan string    `gorm:"column:trecth_keterangan"`
+		PostingYN  string    `gorm:"column:trecth_postingyn"`
+		ExistingJ  string    `gorm:"column:trecth_tjurhno"`
+	}
+	if err := database.Table("public.art_t_receipth").
+		Select("TRIM(trecth_no) AS trecth_no, trecth_tanggal, COALESCE(TRIM(trecth_custid), '') AS trecth_custid, COALESCE(TRIM(trecth_custname), '') AS trecth_custname, COALESCE(TRIM(trecth_keterangan), '') AS trecth_keterangan, COALESCE(TRIM(trecth_postingyn), 'N') AS trecth_postingyn, COALESCE(TRIM(trecth_tjurhno), '') AS trecth_tjurhno").
+		Where("TRIM(trecth_no) = TRIM(?)", noReceipt).
+		Take(&head).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Dokumen penerimaan tidak ditemukan"})
+		return
+	}
 
+	if head.PostingYN == "Y" && head.ExistingJ != "" && head.ExistingJ != "-" {
+		c.JSON(http.StatusOK, gin.H{
+			"status":    "success",
+			"message":   "Transaksi sudah diposting sebelumnya",
+			"no_jurnal": head.ExistingJ,
+		})
+		return
+	}
+
+	// 2. Ambil Rincian Pembayaran Customer (Kas/Bank/Giro)
+	var pays []struct {
+		Type   string  `gorm:"column:trectd_type"`
+		NoBG   string  `gorm:"column:trectd_nobg"`
+		NmBank string  `gorm:"column:trectd_nmbank"`
+		Nilai  float64 `gorm:"column:trectd_nilai"`
+	}
+	database.Table("public.art_t_receiptd").
+		Select("COALESCE(TRIM(trectd_type), '0') AS trectd_type, COALESCE(TRIM(trectd_nobg), '') AS trectd_nobg, COALESCE(TRIM(trectd_nmbank), '') AS trectd_nmbank, COALESCE(trectd_nilai, 0) AS trectd_nilai").
+		Where("TRIM(trectd_trecthno) = TRIM(?)", noReceipt).
+		Scan(&pays)
+
+	// 3. Ambil Rincian Pelunasan Faktur
+	var invs []struct {
+		NoFPUM string  `gorm:"column:trectdd_nofpum"`
+		Jumlah float64 `gorm:"column:trectdd_jumlah"`
+	}
+	database.Table("public.art_t_receiptdd").
+		Select("TRIM(trectdd_nofpum) AS trectdd_nofpum, COALESCE(trectdd_jumlah, 0) AS trectdd_jumlah").
+		Where("TRIM(trectdd_trectdtrecthno) = TRIM(?)", noReceipt).
+		Scan(&invs)
+
+	// 4. Ambil Rincian Kurang / Lebih Bayar
+	var hubs []struct {
+		CAID       string  `gorm:"column:thrd_caid"`
+		Jumlah     float64 `gorm:"column:thrd_jumlah"`
+		Keterangan string  `gorm:"column:thrd_keterangan"`
+		KodeLK     string  `gorm:"column:thrd_kodelk"`
+	}
+	database.Table("public.art_t_hubrectd").
+		Select("TRIM(thrd_caid) AS thrd_caid, COALESCE(thrd_jumlah, 0) AS thrd_jumlah, COALESCE(TRIM(thrd_keterangan), '') AS thrd_keterangan, COALESCE(TRIM(thrd_kodelk), 'L') AS thrd_kodelk").
+		Where("TRIM(thrd_trecthno) = TRIM(?)", noReceipt).
+		Scan(&hubs)
+
+	// 5. Tentukan Kode Cabang & Nomor Jurnal (YYMM + KODE_CABANG + T + URUT_5DIGIT)
 	cabangKode := "001"
 	if len(noReceipt) >= 3 {
 		cabangKode = noReceipt[:3]
 	}
-	thnBln := time.Now().Format("0601")
-	prefixJur := thnBln + cabangKode + "T"
-	var count int64
-	database.Table("public.gl_t_jurnalh").Where("tjurh_no LIKE ?", prefixJur+"%").Count(&count)
-	noJurnal := fmt.Sprintf("%s%05d", prefixJur, count+1)
+	tglTrans := head.Tanggal
+	if tglTrans.IsZero() {
+		tglTrans = time.Now()
+	}
 
-	//======end
+	thnBln := tglTrans.Format("0601")
+	prefixJur := thnBln + cabangKode + "T"
+	var maxUrut int
+	database.Raw(`
+		SELECT COALESCE(MAX(RIGHT(TRIM(tjurh_no), 5)::int), 0)
+		FROM public.gl_t_jurnalh
+		WHERE TRIM(tjurh_no) LIKE ?
+		  AND RIGHT(TRIM(tjurh_no), 5) ~ '^[0-9]+$'
+	`, prefixJur+"%").Scan(&maxUrut)
+	noJurnal := fmt.Sprintf("%s%05d", prefixJur, maxUrut+1)
+
+	ketHeader := strings.TrimSpace(fmt.Sprintf("PENERIMAAN PIUTANG %s - %s (%s)", noReceipt, head.CustName, head.Keterangan))
+	if head.Keterangan == "" {
+		ketHeader = fmt.Sprintf("PENERIMAAN PIUTANG %s - %s", noReceipt, head.CustName)
+	}
+
+	// Lookup COA Default Kas/Bank & Piutang Usaha dari Master gl_m_chartaccount
+	var coaPiutang string
+	database.Table("public.gl_m_chartaccount").
+		Select("TRIM(ca_id)").
+		Where("COALESCE(ca_aktifyn, 'Y') = 'Y' AND (TRIM(ca_id) = 'A102010100' OR UPPER(ca_name) LIKE '%PIUTANG USAHA%')").
+		Order("ca_id ASC").
+		Limit(1).
+		Scan(&coaPiutang)
+	if coaPiutang == "" {
+		coaPiutang = "A102010100"
+	}
+
+	var coaKasDefault string
+	database.Table("public.gl_m_chartaccount").
+		Select("TRIM(ca_id)").
+		Where("COALESCE(ca_aktifyn, 'Y') = 'Y' AND (TRIM(ca_id) LIKE 'A101%' OR UPPER(ca_name) LIKE '%KAS%' OR UPPER(ca_name) LIKE '%BANK%')").
+		Order("ca_id ASC").
+		Limit(1).
+		Scan(&coaKasDefault)
+	if coaKasDefault == "" {
+		coaKasDefault = "A101010100"
+	}
 
 	tx := database.Begin()
 
-	// Update status di header receipt
-	err := tx.Exec(`
+	// Sinkronkan sequence kolom id agar tidak pernah bentrok setelah migrasi data
+	tx.Exec(`
+		SELECT setval(
+			pg_get_serial_sequence('public.art_t_receiptdd', 'id'),
+			COALESCE((SELECT MAX(id) FROM public.art_t_receiptdd), 0) + 1,
+			false
+		)
+	`)
+
+	// 6. Insert Header Jurnal ke gl_t_jurnalh (agar tampil di General Ledger -> Jurnal)
+	if err := tx.Table("public.gl_t_jurnalh").Create(map[string]interface{}{
+		"tjurh_no":         noJurnal,
+		"tjurh_tanggal":    tglTrans,
+		"tjurh_type":       "T",
+		"tjurh_keterangan": ketHeader,
+		"tjurh_deleteyn":   "N",
+		"tjurh_postyn":     "Y",
+		"tjurh_updateid":   username,
+		"tjurh_updatetime": time.Now(),
+	}).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal membuat header jurnal GL: " + err.Error()})
+		return
+	}
+
+	// 7. Insert Detail DEBET: Pembayaran Customer (Kas / Bank / Giro)
+	for _, p := range pays {
+		if p.Nilai <= 0 {
+			continue
+		}
+		accCode := coaKasDefault
+		if strings.TrimSpace(p.NmBank) != "" {
+			var bankAcc string
+			database.Table("public.gl_m_bank").
+				Select("TRIM(bank_acccode)").
+				Where("UPPER(TRIM(bank_name)) ILIKE ?", "%"+strings.ToUpper(strings.TrimSpace(p.NmBank))+"%").
+				Limit(1).
+				Scan(&bankAcc)
+			if bankAcc != "" {
+				accCode = bankAcc
+			}
+		}
+
+		ketPay := fmt.Sprintf("TERIMA PEMBAYARAN %s (%s %s)", head.CustName, p.NmBank, p.NoBG)
+		if err := tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+			"tjurd_tjurhno":    noJurnal,
+			"tjurd_acccode":    accCode,
+			"tjurd_agenid":     cabangKode,
+			"tjurd_keterangan": strings.TrimSpace(ketPay),
+			"tjurd_debet":      p.Nilai,
+			"tjurd_kredit":     0,
+		}).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan detail jurnal pembayaran: " + err.Error()})
+			return
+		}
+	}
+
+	// 8. Insert Detail Kurang / Lebih Bayar
+	for _, h := range hubs {
+		if h.Jumlah <= 0 || strings.TrimSpace(h.CAID) == "" {
+			continue
+		}
+		isLebih := strings.ToUpper(strings.TrimSpace(h.KodeLK)) == "L"
+		var debetVal, kreditVal float64
+		if isLebih {
+			kreditVal = h.Jumlah
+		} else {
+			debetVal = h.Jumlah
+		}
+		ketHub := h.Keterangan
+		if ketHub == "" {
+			ketHub = fmt.Sprintf("SELISIH PEMBAYARAN %s (%s)", head.CustName, noReceipt)
+		}
+
+		if err := tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+			"tjurd_tjurhno":    noJurnal,
+			"tjurd_acccode":    strings.TrimSpace(h.CAID),
+			"tjurd_agenid":     cabangKode,
+			"tjurd_keterangan": ketHub,
+			"tjurd_debet":      debetVal,
+			"tjurd_kredit":     kreditVal,
+		}).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan detail jurnal selisih: " + err.Error()})
+			return
+		}
+	}
+
+	// 9. Insert Detail KREDIT: Pelunasan Piutang Usaha per Faktur
+	for _, inv := range invs {
+		if inv.Jumlah <= 0 {
+			continue
+		}
+		ketInv := fmt.Sprintf("PELUNASAN FAKTUR %s - %s", inv.NoFPUM, head.CustName)
+		if err := tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+			"tjurd_tjurhno":    noJurnal,
+			"tjurd_acccode":    coaPiutang,
+			"tjurd_agenid":     cabangKode,
+			"tjurd_keterangan": ketInv,
+			"tjurd_debet":      0,
+			"tjurd_kredit":     inv.Jumlah,
+		}).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan detail jurnal piutang: " + err.Error()})
+			return
+		}
+	}
+
+	// 10. Update status posting & nomor jurnal pada art_t_receipth
+	if err := tx.Exec(`
 		UPDATE public.art_t_receipth 
 		SET trecth_postingyn = 'Y',
 		    trecth_tjurhno = ?,
 		    trecth_updatetime = NOW()
 		WHERE TRIM(trecth_no) = TRIM(?)
-	`, noJurnal, noReceipt).Error
-
-	if err != nil {
+	`, noJurnal, noReceipt).Error; err != nil {
 		tx.Rollback()
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal posting transaksi: " + err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update status receipt: " + err.Error()})
 		return
 	}
 
 	tx.Commit()
 	c.JSON(http.StatusOK, gin.H{
 		"status":    "success",
-		"message":   "Transaksi berhasil diposting",
+		"message":   "Transaksi berhasil diposting ke General Ledger",
 		"no_jurnal": noJurnal,
 	})
 }
 
 // 3. POST /api/piutang/penerimaan-pembayaran-kredit/unposting
-// Membatalkan posting / unposting (Gambar 8)
 func UnpostingPenerimaanPembayaranKreditHandler(c *gin.Context) {
 	database := getJurnalDB(c)
 	if database == nil {
@@ -678,22 +952,35 @@ func UnpostingPenerimaanPembayaranKreditHandler(c *gin.Context) {
 
 	noReceipt := strings.TrimSpace(req.NoReceipt)
 
-	err := database.Exec(`
+	var oldJurnal string
+	database.Table("public.art_t_receipth").
+		Select("COALESCE(TRIM(trecth_tjurhno), '')").
+		Where("TRIM(trecth_no) = TRIM(?)", noReceipt).
+		Scan(&oldJurnal)
+
+	tx := database.Begin()
+
+	if oldJurnal != "" && oldJurnal != "-" {
+		tx.Exec("DELETE FROM public.gl_t_jurnald WHERE TRIM(tjurd_tjurhno) = TRIM(?)", oldJurnal)
+		tx.Exec("DELETE FROM public.gl_t_jurnalh WHERE TRIM(tjurh_no) = TRIM(?)", oldJurnal)
+	}
+
+	if err := tx.Exec(`
 		UPDATE public.art_t_receipth 
 		SET trecth_postingyn = 'N',
 		    trecth_tjurhno = '',
 		    trecth_updatetime = NOW()
 		WHERE TRIM(trecth_no) = TRIM(?)
-	`, noReceipt).Error
-
-	if err != nil {
+	`, noReceipt).Error; err != nil {
+		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal unposting transaksi: " + err.Error()})
 		return
 	}
 
+	tx.Commit()
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
-		"message": "Transaksi berhasil di-unposting menjadi Draft",
+		"message": "Transaksi berhasil di-unposting dan jurnal dihapus dari General Ledger",
 	})
 }
 
