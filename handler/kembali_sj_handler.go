@@ -78,12 +78,13 @@ func GetKembaliSJList(c *gin.Context) {
 			h.mkt_t_kembalisj_custid, 
 			c.cust_name, 
 			h.mkt_t_kembalisj_keterangan, 
-			COALESCE(h.mkt_t_kembalisj_updateid, '-') AS mkt_t_kembalisj_updateid,
+			COALESCE(NULLIF(TRIM(u.realname), ''), NULLIF(TRIM(h.mkt_t_kembalisj_updateid), ''), '-') AS mkt_t_kembalisj_updateid,
 			COALESCE(h.mkt_t_kembalisj_diterima, '-') AS mkt_t_kembalisj_diterima, 
 			h.mkt_t_kembalisj_tanggalditerima, 
 			h.mkt_t_kembalisj_aktifyn
 		`).
 		Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(h.mkt_t_kembalisj_custid) = TRIM(c.cust_id)").
+		Joins("LEFT JOIN public.weblogin u ON LOWER(TRIM(u.username)) = LOWER(TRIM(h.mkt_t_kembalisj_updateid))").
 		Where("h.mkt_t_kembalisj_aktifyn = ?", "Y")
 
 	// Filter per cabang jika bukan Pusat/Holding (berdasarkan 3 digit prefix nomor dokumen pengembalian SJ)
@@ -281,9 +282,23 @@ func CreateKembaliSJ(c *gin.Context) {
 		}
 	}
 
-	username := "SYSTEM"
-	if authUser, exists := c.Get("username"); exists && authUser != nil && fmt.Sprintf("%v", authUser) != "" {
-		username = strings.ToUpper(fmt.Sprintf("%v", authUser))
+	pembuatName := "SYSTEM"
+	if authRealName, exists := c.Get("realname"); exists && authRealName != nil && strings.TrimSpace(fmt.Sprintf("%v", authRealName)) != "" {
+		pembuatName = strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", authRealName)))
+	} else if authUser, exists := c.Get("username"); exists && authUser != nil && strings.TrimSpace(fmt.Sprintf("%v", authUser)) != "" {
+		rawUser := strings.TrimSpace(fmt.Sprintf("%v", authUser))
+		var dbRealName string
+		database.Table("public.weblogin").
+			Select("TRIM(COALESCE(realname, ''))").
+			Where("LOWER(TRIM(username)) = LOWER(?)", rawUser).
+			Limit(1).
+			Scan(&dbRealName)
+
+		if dbRealName != "" {
+			pembuatName = strings.ToUpper(dbRealName)
+		} else {
+			pembuatName = strings.ToUpper(rawUser)
+		}
 	}
 
 	// Parse tanggal pengembalian (format YYYY-MM-DD) untuk membentuk ekor MMYY + "SJ"
@@ -333,7 +348,7 @@ func CreateKembaliSJ(c *gin.Context) {
 		VALUES 
 			(?, ?, ?::timestamp, ?, ?, ?, ?, CURRENT_TIMESTAMP, 'Y')
 	`
-	if err := tx.Exec(insertH, keID, strings.TrimSpace(req.CustomerID), tglPengembalian.Format("2006-01-02")+" 00:00:00", strings.ToUpper(strings.TrimSpace(req.Keterangan)), invYN, lampDO, username).Error; err != nil {
+	if err := tx.Exec(insertH, keID, strings.TrimSpace(req.CustomerID), tglPengembalian.Format("2006-01-02")+" 00:00:00", strings.ToUpper(strings.TrimSpace(req.Keterangan)), invYN, lampDO, pembuatName).Error; err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan header: " + err.Error()})
 		return
@@ -533,12 +548,13 @@ func GetKembaliSJDetail(c *gin.Context) {
 			COALESCE(h.mkt_t_kembalisj_keterangan, '') AS mkt_t_kembalisj_keterangan,
 			COALESCE(to_jsonb(h)->>'mkt_t_kembalisj_invyn', to_jsonb(h)->>'inv_yesno', 'N') AS inv_yn,
 			COALESCE(to_jsonb(h)->>'mkt_t_kembalisj_lampdo', to_jsonb(h)->>'ketdoorig', '0') AS lamp_do,
-			COALESCE(h.mkt_t_kembalisj_updateid, '-') AS mkt_t_kembalisj_updateid,
+			COALESCE(NULLIF(TRIM(u.realname), ''), NULLIF(TRIM(h.mkt_t_kembalisj_updateid), ''), '-') AS mkt_t_kembalisj_updateid,
 			COALESCE(h.mkt_t_kembalisj_diterima, '') AS mkt_t_kembalisj_diterima,
 			COALESCE(TO_CHAR(h.mkt_t_kembalisj_tanggalditerima, 'YYYY-MM-DD'), '') AS mkt_t_kembalisj_tanggalditerima,
 			COALESCE(h.mkt_t_kembalisj_aktifyn, 'Y') AS mkt_t_kembalisj_aktifyn
 		FROM public.mkt_t_kembalisj_h h
 		LEFT JOIN public.mkt_m_customer c ON TRIM(h.mkt_t_kembalisj_custid) = TRIM(c.cust_id)
+		LEFT JOIN public.weblogin u ON LOWER(TRIM(u.username)) = LOWER(TRIM(h.mkt_t_kembalisj_updateid))
 		WHERE TRIM(h.mkt_t_kembalisj_id) = ?
 		LIMIT 1
 	`, idSJ).Scan(&header).Error
@@ -641,9 +657,23 @@ func UpdateKembaliSJ(c *gin.Context) {
 		return
 	}
 
-	username := "SYSTEM"
-	if authUser, exists := c.Get("username"); exists && authUser != nil && fmt.Sprintf("%v", authUser) != "" {
-		username = strings.ToUpper(fmt.Sprintf("%v", authUser))
+	pembuatName := "SYSTEM"
+	if authRealName, exists := c.Get("realname"); exists && authRealName != nil && strings.TrimSpace(fmt.Sprintf("%v", authRealName)) != "" {
+		pembuatName = strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", authRealName)))
+	} else if authUser, exists := c.Get("username"); exists && authUser != nil && strings.TrimSpace(fmt.Sprintf("%v", authUser)) != "" {
+		rawUser := strings.TrimSpace(fmt.Sprintf("%v", authUser))
+		var dbRealName string
+		database.Table("public.weblogin").
+			Select("TRIM(COALESCE(realname, ''))").
+			Where("LOWER(TRIM(username)) = LOWER(?)", rawUser).
+			Limit(1).
+			Scan(&dbRealName)
+
+		if dbRealName != "" {
+			pembuatName = strings.ToUpper(dbRealName)
+		} else {
+			pembuatName = strings.ToUpper(rawUser)
+		}
 	}
 
 	tglPengembalian, errTgl := time.Parse("2006-01-02", strings.TrimSpace(req.Tanggal))
@@ -673,7 +703,7 @@ func UpdateKembaliSJ(c *gin.Context) {
 			mkt_t_kembalisj_updateid = ?,
 			mkt_t_kembalisj_updatetime = CURRENT_TIMESTAMP
 		WHERE TRIM(mkt_t_kembalisj_id) = ?
-	`, strings.TrimSpace(req.CustomerID), tglPengembalian.Format("2006-01-02")+" 00:00:00", strings.ToUpper(strings.TrimSpace(req.Keterangan)), invYN, lampDO, username, idSJ).Error
+	`, strings.TrimSpace(req.CustomerID), tglPengembalian.Format("2006-01-02")+" 00:00:00", strings.ToUpper(strings.TrimSpace(req.Keterangan)), invYN, lampDO, pembuatName, idSJ).Error
 
 	if errH != nil {
 		tx.Rollback()
@@ -772,9 +802,10 @@ func SendEmailKembaliSJ(c *gin.Context) {
 			COALESCE(TRIM(c.cust_email), '') AS cust_email,
 			COALESCE(TO_CHAR(h.mkt_t_kembalisj_tanggal, 'DD/MM/YYYY'), '-') AS tanggal,
 			COALESCE(h.mkt_t_kembalisj_keterangan, '-') AS keterangan,
-			COALESCE(h.mkt_t_kembalisj_updateid, '-') AS update_id
+			COALESCE(NULLIF(TRIM(u.realname), ''), NULLIF(TRIM(h.mkt_t_kembalisj_updateid), ''), '-') AS update_id
 		FROM public.mkt_t_kembalisj_h h
 		LEFT JOIN public.mkt_m_customer c ON TRIM(h.mkt_t_kembalisj_custid) = TRIM(c.cust_id)
+		LEFT JOIN public.weblogin u ON LOWER(TRIM(u.username)) = LOWER(TRIM(h.mkt_t_kembalisj_updateid))
 		WHERE TRIM(h.mkt_t_kembalisj_id) = ?
 		LIMIT 1
 	`, strings.TrimSpace(req.ID)).Scan(&header)
