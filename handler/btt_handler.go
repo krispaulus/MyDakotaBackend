@@ -149,13 +149,9 @@ func UpdateBTT(c *gin.Context) {
 	}
 
 	// 2. Jaga keterangan asli: jangan timpa dengan default "SURAT JALAN KEMBALI"
+	// Update keterangan murni sesuai input form edit
 	if v := cleanStringVal(payload["bttt_ket"]); v != "" {
-		isDefaultReset := strings.EqualFold(v, "SURAT JALAN KEMBALI") &&
-			strings.TrimSpace(existingBtt.BtttKet) != "" &&
-			!strings.EqualFold(strings.TrimSpace(existingBtt.BtttKet), "SURAT JALAN KEMBALI")
-		if !isDefaultReset {
-			updates["bttt_ket"] = v
-		}
+		updates["bttt_ket"] = v
 	}
 
 	if v := cleanStringVal(payload["bttt_tujuannama"]); v != "" {
@@ -163,9 +159,8 @@ func UpdateBTT(c *gin.Context) {
 	}
 	if v := cleanStringVal(payload["bttt_up_penerima"]); v != "" {
 		updates["bttt_up"] = v
-	} else if v := cleanStringVal(payload["bttt_up"]); v != "" {
-		updates["bttt_up"] = v
 	}
+
 	if v := cleanStringVal(payload["bttt_tujuanalamat"]); v != "" {
 		updates["bttt_tujuanalamat"] = v
 	}
@@ -473,7 +468,7 @@ func GetBTT(c *gin.Context) {
 			COALESCE(e.bttt_tujuankodepos, '') AS tujuan_kodepos,
 			COALESCE(e.bttt_tujuanpulau, '') AS tujuan_propinsi,
 			COALESCE(e.bttt_tujuantelp, '') AS tujuan_telp,
-			COALESCE(NULLIF(e.bttt_up, ''), c.cust_name, e.bttt_asalname, '') AS up,
+			COALESCE(NULLIF(TRIM(e.bttt_up), ''), '') AS up,
 			COALESCE(e.bttt_paketyn, 'Y') AS bttt_paketyn,
 			COALESCE(e.bttt_charterjnskend, '') AS bttt_charterjnskend,
 
@@ -924,13 +919,11 @@ func CreateBTT(c *gin.Context) {
 	loc, _ := time.LoadLocation("Asia/Jakarta")
 	now := time.Now().In(loc)
 
-	// ✅ GUNAKAN TANGGAL PENGIRIMAN YANG DIPILIH DI FORM (BUKAN TANGGAL CREATE HARI INI)
+	// Gunakan tanggal pengiriman pilihan user di form
 	tglPengiriman := now
 	if rawTgl := cleanStringVal(rawPayload["bttt_tanggal"]); rawTgl != "" {
-		// Tangkap format YYYY-MM-DD (10 karakter pertama)
 		if len(rawTgl) >= 10 {
 			if parsedTgl, errTgl := time.ParseInLocation("2006-01-02", rawTgl[:10], loc); errTgl == nil {
-				// Gabungkan tanggal pilihan user dengan jam saat ini agar urutan waktu tetap rapi
 				tglPengiriman = time.Date(
 					parsedTgl.Year(), parsedTgl.Month(), parsedTgl.Day(),
 					now.Hour(), now.Minute(), now.Second(), 0, loc,
@@ -941,7 +934,7 @@ func CreateBTT(c *gin.Context) {
 
 	userAgenID, _ := c.Get("agen_id")
 
-	// Generate nomor BTT dinamis berdasarkan tglPengiriman (sehingga bulan/tahun di resi ikut tanggal pilihan)
+	// Generate nomor BTT dinamis berdasarkan tglPengiriman
 	bttIDStr, errBttID := getUniqueBttID(database, rawPayload, ptID, userAgenID, tglPengiriman)
 	if errBttID != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -952,7 +945,7 @@ func CreateBTT(c *gin.Context) {
 	}
 
 	// =========================================================================
-	// 🎯 1. RESOLVE ASAL AGEN ID DINAMIS (STRING / VARCHAR)
+	// 1. RESOLVE ASAL AGEN ID DINAMIS
 	// =========================================================================
 	rawAgenCreate := ""
 	if rawPayload["bttt_asalagenid"] != nil {
@@ -970,7 +963,7 @@ func CreateBTT(c *gin.Context) {
 	asalAgenIDFinal := resolveAgenKode3Digit(database, rawAgenCreate)
 
 	// =========================================================================
-	// 🎯 2. RESOLVE TUJUAN AGEN ID DINAMIS (STRING / VARCHAR)
+	// 2. RESOLVE TUJUAN AGEN ID DINAMIS
 	// =========================================================================
 	var tujuanAgenIDFinal string = "0"
 	if rawPayload["bttt_tujuanagenid"] != nil {
@@ -1015,7 +1008,7 @@ func CreateBTT(c *gin.Context) {
 	}
 
 	// =========================================================================
-	// 🎯 3. RESOLVE SERVID (LAYANAN) SEBAGAI STRING / VARCHAR
+	// 3. RESOLVE SERVID, ISI KIRIMAN, KOLI & ALAMAT TUJUAN
 	// =========================================================================
 	servIDFinal := "REGULER"
 	if fmt.Sprintf("%v", rawPayload["bttt_paketyn"]) == "N" {
@@ -1028,81 +1021,22 @@ func CreateBTT(c *gin.Context) {
 		}
 	}
 
-	isiKirimanRaw := fmt.Sprintf("%v", rawPayload["bttt_isikiriman"])
-	if isiKirimanRaw == "<nil>" || strings.TrimSpace(isiKirimanRaw) == "" {
+	isiKirimanRaw := cleanStringVal(rawPayload["bttt_isikiriman"])
+	if isiKirimanRaw == "" {
 		isiKirimanRaw = "BARANG"
 	}
 
-	jmlKoliRaw := fmt.Sprintf("%v", rawPayload["bttt_jmlkoli"])
-	if jmlKoliRaw == "<nil>" || strings.TrimSpace(jmlKoliRaw) == "" {
+	jmlKoliRaw := cleanStringVal(rawPayload["bttt_jmlkoli"])
+	if jmlKoliRaw == "" {
 		jmlKoliRaw = "1"
 	}
-	jmlKoliInt, errKoli := strconv.Atoi(strings.TrimSpace(jmlKoliRaw))
+	jmlKoliInt, errKoli := strconv.Atoi(jmlKoliRaw)
 	if errKoli != nil || jmlKoliInt < 1 {
 		jmlKoliInt = 1
 	}
 
-	kodeCabangRaw := fmt.Sprintf("%v", rawPayload["bttt_kodecabangagen"])
-	if kodeCabangRaw == "<nil>" || strings.TrimSpace(kodeCabangRaw) == "" {
-		kodeCabangRaw = "DK-GENERAL"
-	}
-
-	biayaPackingRaw := rawPayload["bttt_biayapacking"]
-	biayaPenerusRaw := rawPayload["bttt_biayatambahan"]
-	keteranganAsli := fmt.Sprintf("%v", rawPayload["bttt_ket"])
-	if keteranganAsli == "<nil>" || strings.TrimSpace(keteranganAsli) == "" {
-		keteranganAsli = "SURAT JALAN KEMBALI"
-	}
-
-	var nominalPacking float64 = 0
-	if biayaPackingRaw != nil {
-		if val, ok := biayaPackingRaw.(float64); ok {
-			nominalPacking = val
-		}
-	}
-
-	var nominalPenerus float64 = 0
-	if biayaPenerusRaw != nil {
-		if val, ok := biayaPenerusRaw.(float64); ok {
-			nominalPenerus = val
-		}
-	}
-
-	pilihCarterRaw := ""
-	if rawPayload["bttt_pilihcarter"] != nil {
-		pilihCarterRaw = strings.TrimSpace(fmt.Sprintf("%v", rawPayload["bttt_pilihcarter"]))
-		if pilihCarterRaw == "<nil>" {
-			pilihCarterRaw = ""
-		}
-	}
-
-	carterSuffix := ""
-	if pilihCarterRaw != "" {
-		carterSuffix = fmt.Sprintf(" - CARTER: %s", pilihCarterRaw)
-	}
-
-	keteranganAsli = fmt.Sprintf(
-		"%s (%s KOLI) - CABANG: %s%s\n%s [B.PACKING: Rp %.0f, B.PENERUS: Rp %.0f]",
-		strings.ToUpper(isiKirimanRaw),
-		jmlKoliRaw,
-		strings.ToUpper(kodeCabangRaw),
-		carterSuffix,
-		keteranganAsli,
-		nominalPacking,
-		nominalPenerus,
-	)
-
-	tujuanAlamatRaw := fmt.Sprintf("%v", rawPayload["bttt_tujuanalamat"])
-	if tujuanAlamatRaw == "<nil>" {
-		tujuanAlamatRaw = ""
-	}
-	tujuanPropinsiRaw := ""
-	if rawPayload["bttt_tujuanpropinsi"] != nil {
-		tujuanPropinsiRaw = strings.TrimSpace(fmt.Sprintf("%v", rawPayload["bttt_tujuanpropinsi"]))
-		if tujuanPropinsiRaw == "<nil>" {
-			tujuanPropinsiRaw = ""
-		}
-	}
+	tujuanAlamatRaw := cleanStringVal(rawPayload["bttt_tujuanalamat"])
+	tujuanPropinsiRaw := cleanStringVal(rawPayload["bttt_tujuanpropinsi"])
 	if tujuanPropinsiRaw != "" {
 		if tujuanAlamatRaw != "" {
 			tujuanAlamatRaw = tujuanAlamatRaw + ", " + tujuanPropinsiRaw
@@ -1112,9 +1046,8 @@ func CreateBTT(c *gin.Context) {
 	}
 
 	// =========================================================================
-	// 4. MAP INSERT KE DATABASE (bttt_updateid tersimpan di sini)
+	// 4. PARSING NOMINAL, UP PENERIMA & KETERANGAN MURNI
 	// =========================================================================
-
 	parseDecimal := func(v interface{}) float64 {
 		if v == nil {
 			return 0
@@ -1133,7 +1066,6 @@ func CreateBTT(c *gin.Context) {
 			if s == "" || s == "<nil>" {
 				return 0
 			}
-			// Jika format Indonesia "1.250,50", hapus titik ribuan lalu ubah koma ke titik
 			if strings.Contains(s, ",") && strings.Contains(s, ".") {
 				s = strings.ReplaceAll(s, ".", "")
 				s = strings.ReplaceAll(s, ",", ".")
@@ -1147,11 +1079,30 @@ func CreateBTT(c *gin.Context) {
 		}
 	}
 
+	// UP Penerima (prioritaskan bttt_up_penerima)
+	upPenerimaFinal := cleanStringVal(rawPayload["bttt_up_penerima"])
+	if upPenerimaFinal == "" {
+		upPenerimaFinal = cleanStringVal(rawPayload["bttt_up"])
+	}
+
+	// Keterangan murni sesuai input form
+	keteranganMurni := cleanStringVal(rawPayload["bttt_ket"])
+
+	// Biaya Packing & Biaya Penerus
+	nominalPacking := parseDecimal(rawPayload["bttt_biayapacking"])
+	nominalPenerus := parseDecimal(rawPayload["bttt_biayapenerus"])
+	if nominalPenerus == 0 {
+		nominalPenerus = parseDecimal(rawPayload["bttt_biayatambahan"])
+	}
+
+	// =========================================================================
+	// 5. MAP INSERT KE DATABASE
+	// =========================================================================
 	dbRow := map[string]interface{}{
 		"bttt_id":              cleanStringVal(bttIDStr),
 		"bttt_tanggal":         tglPengiriman,
 		"bttt_nosuratjalan":    cleanStringVal(rawPayload["bttt_nosuratjalan"]),
-		"bttt_ket":             cleanStringVal(keteranganAsli),
+		"bttt_ket":             keteranganMurni,
 		"bttt_nobttmanual":     cleanStringVal(rawPayload["bttt_nobttmanual"]),
 		"bttt_dliexpryn":       cleanStringVal(rawPayload["bttt_dliexpryn"]),
 		"bttt_promoid":         cleanStringVal(rawPayload["bttt_promoid"]),
@@ -1161,7 +1112,7 @@ func CreateBTT(c *gin.Context) {
 		"bttt_asalkota":        cleanStringVal(rawPayload["bttt_asalkota"]),
 		"bttt_asaltelp":        cleanStringVal(rawPayload["bttt_asaltelp"]),
 		"bttt_tujuannama":      cleanStringVal(rawPayload["bttt_tujuannama"]),
-		"bttt_up":              cleanStringVal(rawPayload["bttt_up"]),
+		"bttt_up":              upPenerimaFinal,
 		"bttt_tujuanalamat":    cleanStringVal(tujuanAlamatRaw),
 		"bttt_tujuankota":      cleanStringVal(rawPayload["bttt_tujuankota"]),
 		"bttt_tujuankelurahan": cleanStringVal(rawPayload["bttt_tujuankelurahan"]),
@@ -1179,6 +1130,8 @@ func CreateBTT(c *gin.Context) {
 		"bttt_beratvol":        parseDecimal(rawPayload["bttt_beratvol"]),
 		"bttt_ukuran":          fmt.Sprintf("%.3f", parseDecimal(rawPayload["bttt_ukuran"])),
 		"bttt_harga":           parseDecimal(rawPayload["bttt_harga"]),
+		"bttt_biayapenerus":    nominalPenerus,
+		"bttt_biayapacking":    nominalPacking,
 		"bttt_spyn":            "Y",
 		"bttt_aktifyn":         "Y",
 		"bttt_servid":          cleanStringVal(servIDFinal),
