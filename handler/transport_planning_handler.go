@@ -1361,7 +1361,7 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 			"bttt_tujuankelurahan": r.Kelurahan,
 			"bttt_tujuankodepos":   r.Kodepos,
 			"bttt_tujuantelp":      r.Telp,
-			"bttt_up":              namaUP,
+			"bttt_up":              strings.TrimSpace(r.Up),
 			"bttt_jmlunit":         r.TotalColly,
 			"bttt_berat":           r.TotalWeight,
 			"bttt_beratvol":        r.TotalVolume,
@@ -1405,18 +1405,33 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 				}
 
 				// A. Simpan ke public.opr_t_transportlspb (Bersihkan dulu jika ada DN lama)
-				tx.Exec(`DELETE FROM public.opr_t_transportlspb WHERE TRIM(dn_od_sj) = ?`, cleanDN)
-				tx.Exec(`
+				if errDel := tx.Exec(`DELETE FROM public.opr_t_transportlspb WHERE TRIM(dn_od_sj) = ?`, cleanDN).Error; errDel != nil {
+					tx.Rollback()
+					c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal bersihkan LSPB lama: " + errDel.Error()})
+					return
+				}
+				if errIns := tx.Exec(`
 					INSERT INTO public.opr_t_transportlspb (dn_od_sj, customerid, tanggal_handover, nomorbtt)
 					VALUES (?, ?, ?, ?)
-				`, cleanDN, cleanCustID, tglTrans, newBTTNo)
+				`, cleanDN, cleanCustID, tglTrans, newBTTNo).Error; errIns != nil {
+					tx.Rollback()
+					c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal insert LSPB: " + errIns.Error()})
+					return
+				}
 
-				// 🌟 B. Sinkronkan ke opr_t_transportlspbwithcarinoutanddatetime
-				tx.Exec(`DELETE FROM public.opr_t_transportlspbwithcarinoutanddatetime WHERE TRIM(nodo) = ?`, cleanDN)
-				tx.Exec(`
+				// B. Upsert aman ke opr_t_transportlspbwithcarinoutanddatetime (anti duplicate key 23505)
+				if errUpsert := tx.Exec(`
 					INSERT INTO public.opr_t_transportlspbwithcarinoutanddatetime (nodo, noskb, kategori, created_at, updated_at)
 					VALUES (?, ?, 'LUAR_KOTA', ?, ?)
-				`, cleanDN, newBTTNo, now, now)
+					ON CONFLICT (nodo) DO UPDATE SET
+						noskb = EXCLUDED.noskb,
+						kategori = EXCLUDED.kategori,
+						updated_at = EXCLUDED.updated_at
+				`, cleanDN, newBTTNo, now, now).Error; errUpsert != nil {
+					tx.Rollback()
+					c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal sinkronisasi jadwal LSPB: " + errUpsert.Error()})
+					return
+				}
 			}
 		}
 		savedCount++
