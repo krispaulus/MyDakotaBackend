@@ -1257,6 +1257,7 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 	// 🌟 Pastikan kolom pendukung tersedia di database aktif (22.7 / 22.8 / multi-PT)
 	database.Exec(`ALTER TABLE public.mkt_t_econote ADD COLUMN IF NOT EXISTS bttt_isikiriman TEXT`)
 	database.Exec(`ALTER TABLE public.mkt_t_econote ADD COLUMN IF NOT EXISTS bttt_biayapacking NUMERIC(18,2)`)
+	database.Exec(`ALTER TABLE public.mkt_t_econote ADD COLUMN IF NOT EXISTS ket_do_kembali TEXT`)
 
 	tx := database.Begin()
 	defer func() {
@@ -1394,7 +1395,7 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 			"bttt_ket":             strings.TrimSpace(r.Keterangan),
 			"ket_do_kembali":       strings.TrimSpace(r.KetDOKembali),
 			"bttt_isikiriman":      isiKirimanFinal,
-			"bttt_namabarang":      "PRODUK FARMASI / KESEHATAN",
+			"bttt_namabarang":      isiKirimanFinal,
 			"bttt_paketyn":         paketYN,
 			"bttt_jenisharga":      "2",
 			"bttt_pembayaran":      "KREDIT",
