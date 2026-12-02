@@ -45,6 +45,9 @@ type TransportPlanningGroupedRow struct {
 	KodeGroupCarter string  `json:"kode_group_carter"`
 	DNList          string  `json:"dn_list"`
 
+	IsiKiriman string `json:"isi_kiriman"`
+	NamaBarang string `json:"nama_barang"`
+
 	StorageCode  string `json:"storage_code"`
 	KetDOKembali string `json:"ket_do_kembali"`
 
@@ -376,6 +379,11 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 			kodeGroupCarter = strings.TrimSpace(record[25])
 		}
 
+		isiKiriman := ""
+		if len(record) > 26 {
+			isiKiriman = strings.ToUpper(strings.TrimSpace(record[26]))
+		}
+
 		// Validasi consignee...
 		upperConsignee := strings.ToUpper(consignee)
 		normConsignee := normalizeConsigneeName(consignee)
@@ -574,6 +582,7 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 				KetDOKembali:    ketDOKembaliAtas,
 				KodeGroupCarter: kodeGroupCarter,
 				DNList:          dn,
+				IsiKiriman:      isiKiriman,
 			}
 
 			groupMap[groupKey] = newItem
@@ -652,10 +661,12 @@ func CalculatePreview2(c *gin.Context) {
 			SELECT COALESCE(dn_od_sj, '') AS dn_od_sj, COALESCE(nomorbtt, '') AS nomorbtt 
 			FROM public.opr_t_transportlspb 
 			WHERE TRIM(dn_od_sj) IN (?)
-			  AND nomorbtt IS NOT NULL 
-			  AND TRIM(nomorbtt) <> '' 
-			  AND TRIM(nomorbtt) <> '-'
-		`, allDNs).Scan(&existingDNs)
+			  AND nomorbtt IS NOT NULL AND TRIM(nomorbtt) <> '' AND TRIM(nomorbtt) <> '-'
+			UNION
+			SELECT COALESCE(nodo, '') AS dn_od_sj, COALESCE(NULLIF(TRIM(noskb), ''), 'SUDAH TERDAFTAR') AS nomorbtt 
+			FROM public.opr_t_transportlspbwithcarinoutanddatetime 
+			WHERE TRIM(nodo) IN (?)
+		`, allDNs, allDNs).Scan(&existingDNs)
 
 		for _, item := range existingDNs {
 			for _, d := range strings.Split(item.DN, ",") {
@@ -1342,6 +1353,14 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 			paketYN = "N" // N = Carter
 		}
 
+		isiKirimanFinal := strings.ToUpper(strings.TrimSpace(r.IsiKiriman))
+		if isiKirimanFinal == "" {
+			isiKirimanFinal = strings.ToUpper(strings.TrimSpace(r.NamaBarang))
+		}
+		if isiKirimanFinal == "" {
+			isiKirimanFinal = "BARANG"
+		}
+
 		// 🌟 5. Simpan Transaksi BTT ke Tabel Master BTT (public.mkt_t_econote)
 		bttRecord := map[string]interface{}{
 			"bttt_id":              newBTTNo,
@@ -1372,8 +1391,9 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 			"bttt_biayapacking":    r.BiayaPacking,
 			"bttt_biayapenerus":    0,
 			"bttt_nosuratjalan":    cleanDNList,
-			"bttt_ket":             r.KetDOKembali,
-			"bttt_isikiriman":      r.Keterangan,
+			"bttt_ket":             strings.TrimSpace(r.Keterangan),
+			"ket_do_kembali":       strings.TrimSpace(r.KetDOKembali),
+			"bttt_isikiriman":      isiKirimanFinal,
 			"bttt_namabarang":      "PRODUK FARMASI / KESEHATAN",
 			"bttt_paketyn":         paketYN,
 			"bttt_jenisharga":      "2",
@@ -1404,32 +1424,47 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 					continue
 				}
 
-				// A. Simpan ke public.opr_t_transportlspb (Bersihkan dulu jika ada DN lama)
-				if errDel := tx.Exec(`DELETE FROM public.opr_t_transportlspb WHERE TRIM(dn_od_sj) = ?`, cleanDN).Error; errDel != nil {
+				// Cek apakah DN sudah pernah digunakan di DB (baik di opr_t_transportlspb maupun opr_t_transportlspbwithcarinoutanddatetime)
+				// Cek apakah DN sudah pernah digunakan di DB
+				var existingBttNo string
+				tx.Raw(`
+					SELECT COALESCE(
+						(SELECT TRIM(nomorbtt) FROM public.opr_t_transportlspb WHERE TRIM(dn_od_sj) = ? AND TRIM(COALESCE(nomorbtt, '')) <> '' LIMIT 1),
+						(SELECT COALESCE(NULLIF(TRIM(noskb), ''), 'LSPB') FROM public.opr_t_transportlspbwithcarinoutanddatetime WHERE TRIM(nodo) = ? LIMIT 1),
+						''
+					)
+				`, cleanDN, cleanDN).Scan(&existingBttNo)
+
+				if existingBttNo != "" {
 					tx.Rollback()
-					c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal bersihkan LSPB lama: " + errDel.Error()})
-					return
-				}
-				if errIns := tx.Exec(`
-					INSERT INTO public.opr_t_transportlspb (dn_od_sj, customerid, tanggal_handover, nomorbtt)
-					VALUES (?, ?, ?, ?)
-				`, cleanDN, cleanCustID, tglTrans, newBTTNo).Error; errIns != nil {
-					tx.Rollback()
-					c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal insert LSPB: " + errIns.Error()})
+					c.JSON(http.StatusConflict, gin.H{
+						"status":  "error",
+						"message": fmt.Sprintf("DN %s sudah pernah digunakan (%s)!", cleanDN, existingBttNo),
+					})
 					return
 				}
 
-				// B. Upsert aman ke opr_t_transportlspbwithcarinoutanddatetime (anti duplicate key 23505)
-				if errUpsert := tx.Exec(`
+				if errIns1 := tx.Exec(`
+					INSERT INTO public.opr_t_transportlspb (dn_od_sj, customerid, tanggal_handover, nomorbtt)
+					VALUES (?, ?, ?, ?)
+				`, cleanDN, cleanCustID, tglTrans, newBTTNo).Error; errIns1 != nil {
+					tx.Rollback()
+					c.JSON(http.StatusInternalServerError, gin.H{
+						"status":  "error",
+						"message": fmt.Sprintf("Gagal simpan LSPB (DN %s): %s", cleanDN, errIns1.Error()),
+					})
+					return
+				}
+
+				if errIns2 := tx.Exec(`
 					INSERT INTO public.opr_t_transportlspbwithcarinoutanddatetime (nodo, noskb, kategori, created_at, updated_at)
 					VALUES (?, ?, 'LUAR_KOTA', ?, ?)
-					ON CONFLICT (nodo) DO UPDATE SET
-						noskb = EXCLUDED.noskb,
-						kategori = EXCLUDED.kategori,
-						updated_at = EXCLUDED.updated_at
-				`, cleanDN, newBTTNo, now, now).Error; errUpsert != nil {
+				`, cleanDN, newBTTNo, now, now).Error; errIns2 != nil {
 					tx.Rollback()
-					c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal sinkronisasi jadwal LSPB: " + errUpsert.Error()})
+					c.JSON(http.StatusInternalServerError, gin.H{
+						"status":  "error",
+						"message": fmt.Sprintf("Gagal simpan jadwal LSPB (DN %s): %s", cleanDN, errIns2.Error()),
+					})
 					return
 				}
 			}
