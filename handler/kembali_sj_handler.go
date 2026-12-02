@@ -861,15 +861,11 @@ func SendEmailKembaliSJ(c *gin.Context) {
 	}
 
 	// 1. Susun baris tabel untuk Body Email & Attachment Excel
+	// 1. Susun baris tabel untuk Body Email & Attachment Excel (Tanpa Colly & Berat)
 	var trEmailHTML strings.Builder
 	var trExcelHTML strings.Builder
-	totalColly := 0
-	totalBerat := 0.0
 
 	for i, r := range rows {
-		totalColly += r.Colly
-		totalBerat += r.Berat
-
 		diterimaStr := "-"
 		if r.NamaPenerima != "" && r.NamaPenerima != "-" {
 			if r.TglDiterima != "" && r.TglDiterima != "-" {
@@ -879,32 +875,28 @@ func SendEmailKembaliSJ(c *gin.Context) {
 			}
 		}
 
-		// Baris untuk Body Email
+		// Baris untuk Body Email (5 Kolom: No, No. Surat Jalan, No. BTT, Tujuan Kepada, Diterima Oleh)
 		trEmailHTML.WriteString(fmt.Sprintf(`
 			<tr>
 				<td style="border:1px solid #cbd5e1;padding:6px;text-align:center;">%d</td>
 				<td style="border:1px solid #cbd5e1;padding:6px;font-family:monospace;">%s</td>
 				<td style="border:1px solid #cbd5e1;padding:6px;font-family:monospace;">%s</td>
 				<td style="border:1px solid #cbd5e1;padding:6px;">%s</td>
-				<td style="border:1px solid #cbd5e1;padding:6px;text-align:center;">%d</td>
-				<td style="border:1px solid #cbd5e1;padding:6px;text-align:right;">%.2f</td>
 				<td style="border:1px solid #cbd5e1;padding:6px;">%s</td>
 			</tr>
-		`, i+1, r.NoSJ, r.NoBTT, r.TujuanNama, r.Colly, r.Berat, diterimaStr))
+		`, i+1, r.NoSJ, r.NoBTT, r.TujuanNama, diterimaStr))
 
-		// Baris untuk File Attachment Excel (mso-number-format:'\@' menjaga angka 0 di depan tetap utuh)
+		// Baris untuk File Attachment Excel (6 Kolom: No, No. Surat Jalan, No. BTT, Tujuan Kepada, Diterima Oleh, Remarks)
 		trExcelHTML.WriteString(fmt.Sprintf(`
 			<tr>
 				<td style="border:1px solid #94a3b8;padding:5px;text-align:center;">%d</td>
 				<td style="border:1px solid #94a3b8;padding:5px;mso-number-format:'\@';font-weight:bold;">%s</td>
 				<td style="border:1px solid #94a3b8;padding:5px;mso-number-format:'\@';">%s</td>
 				<td style="border:1px solid #94a3b8;padding:5px;">%s</td>
-				<td style="border:1px solid #94a3b8;padding:5px;text-align:right;">%d</td>
-				<td style="border:1px solid #94a3b8;padding:5px;text-align:right;">%.2f</td>
 				<td style="border:1px solid #94a3b8;padding:5px;">%s</td>
 				<td style="border:1px solid #94a3b8;padding:5px;"></td>
 			</tr>
-		`, i+1, r.NoSJ, r.NoBTT, r.TujuanNama, r.Colly, r.Berat, diterimaStr))
+		`, i+1, r.NoSJ, r.NoBTT, r.TujuanNama, diterimaStr))
 	}
 
 	// 2. HTML Body Email
@@ -925,8 +917,6 @@ func SendEmailKembaliSJ(c *gin.Context) {
 						<th style="border:1px solid #1e293b;padding:7px;">No. Surat Jalan</th>
 						<th style="border:1px solid #1e293b;padding:7px;">No. BTT</th>
 						<th style="border:1px solid #1e293b;padding:7px;">Tujuan Kepada</th>
-						<th style="border:1px solid #1e293b;padding:7px;">Colly</th>
-						<th style="border:1px solid #1e293b;padding:7px;">Berat</th>
 						<th style="border:1px solid #1e293b;padding:7px;">Diterima Oleh</th>
 					</tr>
 				</thead>
@@ -954,22 +944,20 @@ func SendEmailKembaliSJ(c *gin.Context) {
 		</head>
 		<body>
 			<table>
-				<tr><td colspan="8" style="font-size:14px;font-weight:bold;">PENGEMBALIAN SURAT JALAN CUSTOMER</td></tr>
-				<tr><td colspan="8" style="font-size:11px;">PT. Dakota Lintas Buana / Dakota Logistik Indonesia</td></tr>
-				<tr><td colspan="8"></td></tr>
-				<tr><td><b>No. Pengembalian</b></td><td colspan="7" style="mso-number-format:'\@';">: %s</td></tr>
-				<tr><td><b>Tanggal</b></td><td colspan="7" style="mso-number-format:'\@';">: %s</td></tr>
-				<tr><td><b>Customer</b></td><td colspan="7">: %s</td></tr>
-				<tr><td><b>Keterangan</b></td><td colspan="7">: %s</td></tr>
-				<tr><td colspan="8"></td></tr>
+				<tr><td colspan="6" style="font-size:14px;font-weight:bold;">PENGEMBALIAN SURAT JALAN CUSTOMER</td></tr>
+				<tr><td colspan="6" style="font-size:11px;">PT. Dakota Lintas Buana / Dakota Logistik Indonesia</td></tr>
+				<tr><td colspan="6"></td></tr>
+				<tr><td><b>No. Pengembalian</b></td><td colspan="5" style="mso-number-format:'\@';">: %s</td></tr>
+				<tr><td><b>Tanggal</b></td><td colspan="5" style="mso-number-format:'\@';">: %s</td></tr>
+				<tr><td><b>Customer</b></td><td colspan="5">: %s</td></tr>
+				<tr><td><b>Keterangan</b></td><td colspan="5">: %s</td></tr>
+				<tr><td colspan="6"></td></tr>
 				<thead>
 					<tr>
 						<th>No</th>
 						<th>No. Surat Jalan</th>
 						<th>No. BTT</th>
 						<th>Tujuan Kepada</th>
-						<th>Colly</th>
-						<th>Berat (Kg)</th>
 						<th>Diterima Oleh</th>
 						<th>Remarks</th>
 					</tr>
@@ -979,16 +967,13 @@ func SendEmailKembaliSJ(c *gin.Context) {
 				</tbody>
 				<tfoot>
 					<tr style="background-color:#f1f5f9;font-weight:bold;">
-						<td colspan="4" style="border:1px solid #94a3b8;padding:6px;text-align:center;">TOTAL (%d DOKUMEN)</td>
-						<td style="border:1px solid #94a3b8;padding:6px;text-align:right;">%d</td>
-						<td style="border:1px solid #94a3b8;padding:6px;text-align:right;">%.2f</td>
-						<td colspan="2" style="border:1px solid #94a3b8;padding:6px;"></td>
+						<td colspan="6" style="border:1px solid #94a3b8;padding:6px;text-align:center;">TOTAL: %d DOKUMEN</td>
 					</tr>
 				</tfoot>
 			</table>
 		</body>
 		</html>
-	`, header.ID, header.Tanggal, header.CustName, header.Keterangan, trExcelHTML.String(), len(rows), totalColly, totalBerat)
+	`, header.ID, header.Tanggal, header.CustName, header.Keterangan, trExcelHTML.String(), len(rows))
 
 	smtpHost := getParam("SMTP_Host", "SMTP_HOST")
 	smtpPort := getParam("SMTP_Port", "SMTP_PORT")
