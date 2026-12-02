@@ -891,13 +891,14 @@ func GetBPLKDetailHandler(c *gin.Context) {
 		SELECT 
 			TO_CHAR(cb.cb_tanggal, 'MM/DD/YYYY') AS cb_tanggal,
 			COALESCE(ag.agen_nama, 'DLI PUSAT') AS agen_nama,
-			cb.cb_id,
-			COALESCE(cb.cb_nojurnal, '-') AS cb_nojurnal,
+			TRIM(cb.cb_id) AS cb_id,
+			COALESCE(NULLIF(TRIM(cb.cb_nojurnal), ''), '-') AS cb_nojurnal,
 			COALESCE(cb.cb_total, 0) AS nominal
 		FROM public.opr_t_esuratjalancashbank sjc
-		JOIN public.gl_t_cashbank cb ON cb.cb_id = sjc.sjc_cbid
-		LEFT JOIN public.glb_m_agen ag ON ag.agen_id = cb.cb_agenid
-		WHERE sjc.sjc_sjhid = ?
+		JOIN public.gl_t_cashbank cb ON TRIM(cb.cb_id) = TRIM(sjc.sjc_cbid)
+		LEFT JOIN public.glb_m_agen ag ON TRIM(ag.agen_id::varchar) = TRIM(cb.cb_agenid::varchar)
+		WHERE UPPER(TRIM(sjc.sjc_sjhid)) = UPPER(TRIM(?))
+		  AND COALESCE(cb.cb_aktifyn, 'Y') = 'Y'
 		ORDER BY cb.cb_tanggal ASC
 	`, rh.SJHID).Scan(&kasKeluarList)
 
@@ -1052,13 +1053,36 @@ func ProsesUangMukaBPLKHandler(c *gin.Context) {
 	}
 
 	// 5. Simpan Relasi Surat Jalan ke Kas (opr_t_esuratjalancashbank)
-	sjcRow := map[string]interface{}{
-		"sjc_sjhid":   req.SJHID,
-		"sjc_cbid":    newCBID,
-		"sjc_jenis":   "1", // 1 = Uang Muka
-		"sjc_primary": "Y",
+	// Jika sudah ada relasi untuk Surat Jalan & Jenis ini, perbarui sjc_cbid ke nomor kas yang baru
+	cleanSJHID := strings.TrimSpace(req.SJHID)
+	var existingSJC int64
+	tx.Table("public.opr_t_esuratjalancashbank").
+		Where("TRIM(sjc_sjhid) = ? AND TRIM(sjc_jenis) = '1'", cleanSJHID).
+		Count(&existingSJC)
+
+	if existingSJC > 0 {
+		if err := tx.Exec(`
+			UPDATE public.opr_t_esuratjalancashbank
+			SET sjc_cbid = ?, sjc_primary = 'Y'
+			WHERE TRIM(sjc_sjhid) = ? AND TRIM(sjc_jenis) = '1'
+		`, newCBID, cleanSJHID).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update relasi ST-Kas: " + err.Error()})
+			return
+		}
+	} else {
+		sjcRow := map[string]interface{}{
+			"sjc_sjhid":   cleanSJHID,
+			"sjc_cbid":    newCBID,
+			"sjc_jenis":   "1",
+			"sjc_primary": "Y",
+		}
+		if err := tx.Table("public.opr_t_esuratjalancashbank").Create(&sjcRow).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan relasi ST-Kas: " + err.Error()})
+			return
+		}
 	}
-	tx.Table("public.opr_t_esuratjalancashbank").Create(&sjcRow)
 
 	// 6. Simpan Header Jurnal Memorial (gl_t_jurnalh)
 	jhRow := map[string]interface{}{
@@ -1071,10 +1095,13 @@ func ProsesUangMukaBPLKHandler(c *gin.Context) {
 		"tjurh_updateid":   userStr,
 		"tjurh_updatetime": time.Now(),
 	}
-	tx.Table("public.gl_t_jurnalh").Create(&jhRow)
+	if err := tx.Table("public.gl_t_jurnalh").Create(&jhRow).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan header jurnal: " + err.Error()})
+		return
+	}
 
-	// 7. Simpan Detail Jurnal (gl_t_jurnald) Sesuai Gambar 8:
-	// A. Akun Debet: A104010200 Uang Muka Perjalanan Dinas
+	// 7. Simpan Detail Jurnal (gl_t_jurnald)
 	jdDebet := map[string]interface{}{
 		"tjurd_tjurhno":    newNoJurnal,
 		"tjurd_acccode":    "A104010200",
@@ -1083,9 +1110,12 @@ func ProsesUangMukaBPLKHandler(c *gin.Context) {
 		"tjurd_debet":      totalKredit,
 		"tjurd_kredit":     0,
 	}
-	tx.Table("public.gl_t_jurnald").Create(&jdDebet)
+	if err := tx.Table("public.gl_t_jurnald").Create(&jdDebet).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan jurnal debet: " + err.Error()})
+		return
+	}
 
-	// B. Akun Kredit: Sesuai rekening yang dipilih user (contoh: A101020001 Giro BCA)
 	for _, k := range req.KreditList {
 		if k.Nominal > 0 {
 			jdKredit := map[string]interface{}{
@@ -1096,11 +1126,50 @@ func ProsesUangMukaBPLKHandler(c *gin.Context) {
 				"tjurd_debet":      0,
 				"tjurd_kredit":     k.Nominal,
 			}
-			tx.Table("public.gl_t_jurnald").Create(&jdKredit)
+			if err := tx.Table("public.gl_t_jurnald").Create(&jdKredit).Error; err != nil {
+				tx.Rollback()
+				c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan jurnal kredit: " + err.Error()})
+				return
+			}
 		}
 	}
 
-	tx.Commit()
+	// 8. Auto-insert / update template anggaran di opr_t_esuratjalanrealisasi
+	for _, d := range req.DebetList {
+		var existCnt int64
+		tx.Table("public.opr_t_esuratjalanrealisasi").
+			Where("TRIM(sjr_sjhid) = TRIM(?) AND TRIM(sjr_bplkid) = TRIM(?)", req.SJHID, d.ItemID).
+			Count(&existCnt)
+
+		if existCnt > 0 {
+			if err := tx.Exec(`
+				UPDATE public.opr_t_esuratjalanrealisasi
+				SET sjr_nominalum = COALESCE(sjr_nominalum, 0) + ?
+				WHERE TRIM(sjr_sjhid) = TRIM(?) AND TRIM(sjr_bplkid) = TRIM(?)
+			`, d.Nominal, req.SJHID, d.ItemID).Error; err != nil {
+				tx.Rollback()
+				c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update template realisasi: " + err.Error()})
+				return
+			}
+		} else {
+			if err := tx.Table("public.opr_t_esuratjalanrealisasi").Create(map[string]interface{}{
+				"sjr_sjhid":     strings.TrimSpace(req.SJHID),
+				"sjr_bplkid":    d.ItemID,
+				"sjr_bplkidum":  d.ItemID,
+				"sjr_nominalum": d.Nominal,
+				"sjr_nominal":   d.Nominal,
+			}).Error; err != nil {
+				tx.Rollback()
+				c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal buat template realisasi: " + err.Error()})
+				return
+			}
+		}
+	}
+
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal commit transaksi BPLK: " + err.Error()})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":    "success",
@@ -1171,3 +1240,408 @@ func ProsesUangMukaBPLKHandler(c *gin.Context) {
 //    OR UPPER(sj.sjh_kendid) LIKE '%B9340%'
 // ORDER BY sj.sjh_id DESC
 // LIMIT 5;
+
+// GET /api/gl/cashbank/bplk/realisasi?st=...
+func GetBPLKRealisasiHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+	stNumber := strings.TrimSpace(c.Query("st"))
+	if stNumber == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor Surat Tugas wajib diisi"})
+		return
+	}
+
+	type UMItem struct {
+		ItemID   string  `gorm:"column:item_id" json:"item_id"`
+		ItemName string  `gorm:"column:item_name" json:"item_name"`
+		Nominal  float64 `gorm:"column:nominal" json:"nominal"`
+	}
+	var uangMukaList []UMItem
+	database.Raw(`
+		SELECT 
+			cbd.cbd_itemid AS item_id,
+			COALESCE(it.item_name, cbd.cbd_ket, 'Biaya Operasional') AS item_name,
+			SUM(COALESCE(cbd.cbd_quantity, 1) * COALESCE(cbd.cbd_hargasatuan, 0)) AS nominal
+		FROM public.opr_t_esuratjalancashbank sjc
+		JOIN public.gl_t_cashbank cb ON TRIM(cb.cb_id) = TRIM(sjc.sjc_cbid)
+		JOIN public.gl_t_cashbankdetil cbd ON TRIM(cbd.cbd_cbid) = TRIM(cb.cb_id)
+		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id) = TRIM(cbd.cbd_itemid)
+		WHERE UPPER(TRIM(sjc.sjc_sjhid)) = UPPER(TRIM(?))
+		  AND COALESCE(cb.cb_aktifyn, 'Y') = 'Y'
+		GROUP BY cbd.cbd_itemid, it.item_name, cbd.cbd_ket
+		ORDER BY item_name ASC
+	`, stNumber).Scan(&uangMukaList)
+
+	if len(uangMukaList) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": "Template uang muka belum dibuat! Silakan cairkan Uang Muka terlebih dahulu.",
+		})
+		return
+	}
+
+	// Pastikan baris realisasi tersedia di opr_t_esuratjalanrealisasi
+	var rincianRealisasi []UMItem
+	database.Raw(`
+		SELECT 
+			r.sjr_bplkid AS item_id,
+			COALESCE(it.item_name, 'Biaya Operasional') AS item_name,
+			COALESCE(r.sjr_nominal, r.sjr_nominalum, 0) AS nominal
+		FROM public.opr_t_esuratjalanrealisasi r
+		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id) = TRIM(r.sjr_bplkid)
+		WHERE UPPER(TRIM(r.sjr_sjhid)) = UPPER(TRIM(?))
+		ORDER BY item_name ASC
+	`, stNumber).Scan(&rincianRealisasi)
+
+	if len(rincianRealisasi) == 0 {
+		rincianRealisasi = uangMukaList
+	}
+
+	// Ambil data komisi tambahan dari opr_t_ekomisitemp
+	type KomisiRow struct {
+		No         string  `gorm:"column:no" json:"no"`
+		NoBTT      string  `gorm:"column:no_btt" json:"noBTT"`
+		Layanan    string  `gorm:"column:layanan" json:"layanan"`
+		BiayaKirim float64 `gorm:"column:biaya_kirim" json:"biayaKirim"`
+		Tarif      float64 `gorm:"column:tarif" json:"tarif"`
+		AsalKota   string  `gorm:"column:asalkota" json:"asalKota"`
+		TujuanKota string  `gorm:"column:tujuankota" json:"tujuanKota"`
+		BeratBTT   float64 `gorm:"column:beratkg" json:"beratBTT"`
+		Komisi     float64 `gorm:"column:komisi" json:"komisi"`
+	}
+	var komisiList []KomisiRow
+	database.Raw(`
+		SELECT 
+			COALESCE(no::text, '') AS no,
+			COALESCE(no_btt, '') AS no_btt,
+			COALESCE(layanan, 'Regular') AS layanan,
+			COALESCE(biaya_kirim, 0) AS biaya_kirim,
+			COALESCE(tarif, 0) AS tarif,
+			COALESCE(asalkota, '-') AS asalkota,
+			COALESCE(tujuankota, '-') AS tujuankota,
+			COALESCE(beratkg, 0) AS beratkg,
+			COALESCE(komisi, 0) AS komisi
+		FROM public.opr_t_ekomisitemp
+		WHERE UPPER(TRIM(sj_id)) = UPPER(TRIM(?))
+	`, stNumber).Scan(&komisiList)
+
+	if komisiList == nil {
+		komisiList = []KomisiRow{}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status": "success",
+		"data": gin.H{
+			"sjh_id":              stNumber,
+			"uang_muka":           uangMukaList,
+			"rincian_realisasi":   rincianRealisasi,
+			"komisi_list":         komisiList,
+			"posting_komisi":      "N",
+			"no_jurnal_komisi":    "-",
+			"posting_realisasi":   "N",
+			"no_jurnal_realisasi": "-",
+		},
+	})
+}
+
+// =========================================================================
+// 8. POST /api/gl/cashbank/bplk/simpan-komisi
+// =========================================================================
+func SimpanKomisiBPLKHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+
+	var req struct {
+		SJID       string `json:"sjId" binding:"required"`
+		KomisiData []struct {
+			No         string  `json:"no"`
+			NoBTT      string  `json:"noBTT"`
+			Layanan    string  `json:"layanan"`
+			BeratBTT   float64 `json:"beratBTT"`
+			Tarif      float64 `json:"tarif"`
+			BiayaKirim float64 `json:"biayaKirim"`
+			AsalKota   string  `json:"asalKota"`
+			TujuanKota string  `json:"tujuanKota"`
+			Komisi     float64 `json:"komisi"`
+		} `json:"komisiData" binding:"required"`
+	}
+
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Payload tidak valid: " + err.Error()})
+		return
+	}
+
+	tx := database.Begin()
+	for _, item := range req.KomisiData {
+		row := map[string]interface{}{
+			"sj_id":       strings.TrimSpace(req.SJID),
+			"no":          strings.TrimSpace(item.No),
+			"no_btt":      strings.TrimSpace(item.NoBTT),
+			"layanan":     strings.TrimSpace(item.Layanan),
+			"beratkg":     item.BeratBTT,
+			"tarif":       item.Tarif,
+			"biaya_kirim": item.BiayaKirim,
+			"asalkota":    strings.TrimSpace(item.AsalKota),
+			"tujuankota":  strings.TrimSpace(item.TujuanKota),
+			"komisi":      item.Komisi,
+		}
+		if err := tx.Table("public.opr_t_ekomisitemp").Create(&row).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan komisi: " + err.Error()})
+			return
+		}
+	}
+
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal commit simpan komisi: " + err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"message": "Data komisi tambahan berhasil disimpan ke database!",
+	})
+}
+
+// =========================================================================
+// 9. POST /api/gl/cashbank/bplk/posting-komisi
+// =========================================================================
+func PostingKomisiBPLKHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+	username, _ := c.Get("username")
+	userStr := fmt.Sprintf("%v", username)
+	if userStr == "" || userStr == "<nil>" {
+		userStr = "SYSTEM"
+	}
+
+	var req struct {
+		SJID           string  `json:"sjId" binding:"required"`
+		TotalKomisi    float64 `json:"totalKomisi"`
+		TanggalPosting string  `json:"tanggalPosting"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	tglPost := time.Now()
+	if req.TanggalPosting != "" {
+		if t, err := time.Parse("2006-01-02", req.TanggalPosting); err == nil {
+			tglPost = t
+		}
+	}
+
+	tx := database.Begin()
+
+	// Generate No Jurnal Komisi: YYMM + 001 + M + [URUT_5DIGIT]
+	prefixJurnal := fmt.Sprintf("%s001M", tglPost.Format("0601"))
+	var lastJurnal string
+	tx.Table("public.gl_t_jurnalh").
+		Select("tjurh_no").
+		Where("tjurh_no LIKE ?", prefixJurnal+"%").
+		Order("tjurh_no DESC").
+		Limit(1).
+		Scan(&lastJurnal)
+
+	nextUrut := 1
+	if lastJurnal != "" && len(lastJurnal) >= len(prefixJurnal)+5 {
+		if num, err := strconv.Atoi(lastJurnal[len(prefixJurnal):]); err == nil {
+			nextUrut = num + 1
+		}
+	}
+	noJurnal := fmt.Sprintf("%s%05d", prefixJurnal, nextUrut)
+	ketJurnal := fmt.Sprintf("KOMISI SUPIR BPLK %s", strings.TrimSpace(req.SJID))
+
+	tx.Table("public.gl_t_jurnalh").Create(map[string]interface{}{
+		"tjurh_no":         noJurnal,
+		"tjurh_tanggal":    tglPost,
+		"tjurh_type":       "M",
+		"tjurh_keterangan": ketJurnal,
+		"tjurh_postyn":     "Y",
+		"tjurh_deleteyn":   "N",
+		"tjurh_updateid":   userStr,
+		"tjurh_updatetime": time.Now(),
+	})
+
+	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+		"tjurd_tjurhno":    noJurnal,
+		"tjurd_acccode":    "B501010004", // Beban Komisi Driver
+		"tjurd_agenid":     "1",
+		"tjurd_keterangan": ketJurnal,
+		"tjurd_debet":      req.TotalKomisi,
+		"tjurd_kredit":     0,
+	})
+
+	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+		"tjurd_tjurhno":    noJurnal,
+		"tjurd_acccode":    "A104010200", // Uang Muka Perjalanan Dinas
+		"tjurd_agenid":     "1",
+		"tjurd_keterangan": ketJurnal,
+		"tjurd_debet":      0,
+		"tjurd_kredit":     req.TotalKomisi,
+	})
+
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal posting komisi: " + err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":    "success",
+		"message":   fmt.Sprintf("Komisi BPLK berhasil diposting! No Jurnal: %s", noJurnal),
+		"no_jurnal": noJurnal,
+	})
+}
+
+// =========================================================================
+// 10. POST /api/gl/cashbank/bplk/unposting-komisi
+// =========================================================================
+func UnpostingKomisiBPLKHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+
+	var req struct {
+		SJID string `json:"sjId" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	ketPattern := fmt.Sprintf("KOMISI SUPIR BPLK %s%%", strings.TrimSpace(req.SJID))
+	database.Exec(`
+		UPDATE public.gl_t_jurnalh
+		SET tjurh_postyn = 'N', tjurh_deleteyn = 'Y'
+		WHERE tjurh_keterangan LIKE ?
+	`, ketPattern)
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"message": "Unposting komisi BPLK berhasil!",
+	})
+}
+
+// =========================================================================
+// 11. POST /api/gl/cashbank/bplk/posting-realisasi
+// =========================================================================
+func PostingRealisasiBPLKHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+	username, _ := c.Get("username")
+	userStr := fmt.Sprintf("%v", username)
+	if userStr == "" || userStr == "<nil>" {
+		userStr = "SYSTEM"
+	}
+
+	var req struct {
+		SJID           string `json:"sjId" binding:"required"`
+		TanggalPosting string `json:"tanggalPosting"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	cleanSJID := strings.TrimSpace(req.SJID)
+	tglPost := time.Now()
+	if req.TanggalPosting != "" {
+		if t, err := time.Parse("2006-01-02", req.TanggalPosting); err == nil {
+			tglPost = t
+		}
+	}
+
+	// Hitung total realisasi dari opr_t_esuratjalanrealisasi
+	var totalRealisasi float64
+	database.Table("public.opr_t_esuratjalanrealisasi").
+		Select("COALESCE(SUM(COALESCE(sjr_nominal, sjr_nominalum, 0)), 0)").
+		Where("UPPER(TRIM(sjr_sjhid)) = UPPER(?)", cleanSJID).
+		Scan(&totalRealisasi)
+
+	if totalRealisasi <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nominal realisasi kosong atau 0!"})
+		return
+	}
+
+	tx := database.Begin()
+
+	prefixJurnal := fmt.Sprintf("%s001M", tglPost.Format("0601"))
+	var lastJurnal string
+	tx.Table("public.gl_t_jurnalh").
+		Select("tjurh_no").
+		Where("tjurh_no LIKE ?", prefixJurnal+"%").
+		Order("tjurh_no DESC").
+		Limit(1).
+		Scan(&lastJurnal)
+
+	nextUrut := 1
+	if lastJurnal != "" && len(lastJurnal) >= len(prefixJurnal)+5 {
+		if num, err := strconv.Atoi(lastJurnal[len(prefixJurnal):]); err == nil {
+			nextUrut = num + 1
+		}
+	}
+	noJurnal := fmt.Sprintf("%s%05d", prefixJurnal, nextUrut)
+	ketJurnal := fmt.Sprintf("REALISASI BPLK %s", cleanSJID)
+
+	tx.Table("public.gl_t_jurnalh").Create(map[string]interface{}{
+		"tjurh_no":         noJurnal,
+		"tjurh_tanggal":    tglPost,
+		"tjurh_type":       "M",
+		"tjurh_keterangan": ketJurnal,
+		"tjurh_postyn":     "Y",
+		"tjurh_deleteyn":   "N",
+		"tjurh_updateid":   userStr,
+		"tjurh_updatetime": time.Now(),
+	})
+
+	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+		"tjurd_tjurhno":    noJurnal,
+		"tjurd_acccode":    "B501010001", // Beban Operasional Perjalanan
+		"tjurd_agenid":     "1",
+		"tjurd_keterangan": ketJurnal,
+		"tjurd_debet":      totalRealisasi,
+		"tjurd_kredit":     0,
+	})
+
+	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+		"tjurd_tjurhno":    noJurnal,
+		"tjurd_acccode":    "A104010200", // Uang Muka Perjalanan Dinas
+		"tjurd_agenid":     "1",
+		"tjurd_keterangan": ketJurnal,
+		"tjurd_debet":      0,
+		"tjurd_kredit":     totalRealisasi,
+	})
+
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal posting realisasi: " + err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":    "success",
+		"message":   fmt.Sprintf("Realisasi BPLK berhasil diposting! No Jurnal: %s", noJurnal),
+		"no_jurnal": noJurnal,
+	})
+}
+
+// =========================================================================
+// 12. POST /api/gl/cashbank/bplk/unposting-realisasi
+// =========================================================================
+func UnpostingRealisasiBPLKHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+
+	var req struct {
+		SJID string `json:"sjId" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	ketPattern := fmt.Sprintf("REALISASI BPLK %s%%", strings.TrimSpace(req.SJID))
+	database.Exec(`
+		UPDATE public.gl_t_jurnalh
+		SET tjurh_postyn = 'N', tjurh_deleteyn = 'Y'
+		WHERE tjurh_keterangan LIKE ?
+	`, ketPattern)
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"message": "Unposting realisasi BPLK berhasil!",
+	})
+}
