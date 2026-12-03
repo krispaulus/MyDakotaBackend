@@ -1270,6 +1270,15 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 	database.Exec(`ALTER TABLE public.mkt_t_econote ADD COLUMN IF NOT EXISTS bttt_biayapacking NUMERIC(18,2)`)
 	database.Exec(`ALTER TABLE public.mkt_t_econote ADD COLUMN IF NOT EXISTS ket_do_kembali TEXT`)
 
+	// 🌟 Pastikan sequence ID tabel jadwal LSPB selalu sinkron dengan MAX(id)
+	database.Exec(`
+		SELECT setval(
+			pg_get_serial_sequence('public.opr_t_transportlspbwithcarinoutanddatetime', 'id'),
+			COALESCE((SELECT MAX(id) FROM public.opr_t_transportlspbwithcarinoutanddatetime), 0) + 1,
+			false
+		)
+	`)
+
 	tx := database.Begin()
 	defer func() {
 		if r := recover(); r != nil {
