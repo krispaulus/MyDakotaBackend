@@ -284,6 +284,11 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 			continue // Lewati Header Baris 1
 		}
 
+		invoiceReq := ""
+		if len(record) > 7 {
+			invoiceReq = strings.TrimSpace(record[7])
+		}
+
 		if len(record) < 14 {
 			continue
 		}
@@ -315,6 +320,8 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 		// 	roundedLineWeight = 1
 		// }
 		// 🌟 Pembacaan Kolom Tambahan dari CSV
+
+		// Pembacaan Kolom Tambahan dari CSV (Format Baru 27 Kolom)
 		up := ""
 		if len(record) > 14 {
 			up = strings.TrimSpace(record[14])
@@ -332,56 +339,60 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 			layananID = strings.TrimSpace(record[17])
 		}
 
-		// 🌟 1. Ambil StorageCode (Kolom K / index 10) & Mapping ke Keterangan Atas
+		// 1. Ambil StorageCode (Kolom K / index 10) & Validasi invoice_req (Kolom H / index 7)
 		storageCode := ""
 		if len(record) > 10 {
 			storageCode = strings.TrimSpace(record[10])
 		}
-		ketDOKembaliAtas := MapStorageCodeToDOKembali(storageCode)
+		ketDOKembaliAtas := ""
+		if invoiceReq != "" {
+			ketDOKembaliAtas = MapStorageCodeToDOKembali(storageCode)
+		}
 
-		// 🌟 2. Ambil Biaya Packing dari Kolom S (index 18)
+		// 2. Ambil Biaya Packing dari Kolom S (index 18)
 		packing := 0.0
 		if len(record) > 18 {
 			packing = parseIndonesianFloat(record[18])
 		}
 
-		// 🌟 3. Ambil Keterangan Bawah langsung dari Kolom T (index 19)
-		keterangan := ""
+		// 3. Ambil Isi Kiriman dari Kolom T (index 19)
+		isiKiriman := ""
 		if len(record) > 19 {
-			keterangan = strings.TrimSpace(record[19])
+			isiKiriman = strings.ToUpper(strings.TrimSpace(record[19]))
+		}
+
+		// 4. Ambil Keterangan dari Kolom U (index 20)
+		keterangan := ""
+		if len(record) > 20 {
+			keterangan = strings.TrimSpace(record[20])
 		}
 
 		kodeKendaraan := ""
-		if len(record) > 20 {
-			kodeKendaraan = strings.TrimSpace(record[20])
+		if len(record) > 21 {
+			kodeKendaraan = strings.TrimSpace(record[21])
 		}
 		harga := 0.0
-		if len(record) > 21 {
-			harga = parseIndonesianFloat(record[21])
+		if len(record) > 22 {
+			harga = parseIndonesianFloat(record[22])
 		}
 		isDG := "N"
-		if len(record) > 22 && strings.ToUpper(strings.TrimSpace(record[22])) == "Y" {
+		if len(record) > 23 && strings.ToUpper(strings.TrimSpace(record[23])) == "Y" {
 			isDG = "Y"
 		}
 		isMultidrop := "N"
-		if len(record) > 23 {
-			md := strings.ToUpper(strings.TrimSpace(record[23]))
+		if len(record) > 24 {
+			md := strings.ToUpper(strings.TrimSpace(record[24]))
 			if md == "Y" || md == "E" {
 				isMultidrop = md
 			}
 		}
 		kodePacking := ""
-		if len(record) > 24 {
-			kodePacking = strings.TrimSpace(record[24])
+		if len(record) > 25 {
+			kodePacking = strings.TrimSpace(record[25])
 		}
 		kodeGroupCarter := ""
-		if len(record) > 25 {
-			kodeGroupCarter = strings.TrimSpace(record[25])
-		}
-
-		isiKiriman := ""
 		if len(record) > 26 {
-			isiKiriman = strings.ToUpper(strings.TrimSpace(record[26]))
+			kodeGroupCarter = strings.TrimSpace(record[26])
 		}
 
 		// Validasi consignee...
