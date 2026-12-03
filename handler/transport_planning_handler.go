@@ -346,7 +346,7 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 		}
 		ketDOKembaliAtas := ""
 		if invoiceReq != "" {
-			ketDOKembaliAtas = MapStorageCodeToDOKembali(storageCode)
+			ketDOKembaliAtas = MapStorageCodeToDOKembali(invoiceReq)
 		}
 
 		// 2. Ambil Biaya Packing dari Kolom S (index 18)
@@ -1287,27 +1287,22 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 	}()
 
 	savedCount := 0
+	seqPerPrefix := make(map[string]int) // Menyimpan counter urutan BTT per bulan/tahun (misal "001112026C")
 
 	// 📍 POSISI 1 (SEBELUM LOOP): Ambil nomor urut awal menggunakan generator resmi standar Dakota
 	// Contoh hasil: 001112026C000674 (atau 004112026C000001 jika agen 004)
 	firstResi := GenerateNomorResiBTTStandard(database, fmt.Sprintf("%v", ptID), agenID, now)
-	prefixResi := firstResi[:10] // Contoh: "001112026C"
 	nextBTTSeq, _ := strconv.Atoi(firstResi[10:])
 	if nextBTTSeq <= 0 {
 		nextBTTSeq = 1
 	}
 
 	for _, r := range req.Rows {
-		// Abaikan baris duplikat
 		if r.IsDuplicate {
 			continue
 		}
 
-		// 📍 POSISI 2 (DI DALAM LOOP): Generate Nomor BTT Resmi Standar Dakota (16 Digit)
-		newBTTNo := fmt.Sprintf("%s%06d", prefixResi, nextBTTSeq)
-		nextBTTSeq++
-
-		// 🌟 PARSING TANGGAL MASING-MASING BARIS DARI CSV (mendukung format tanggal + jam seperti "11/11/2026 7:59")
+		// 1. PARSING TANGGAL KIRIM DARI CSV TERLEBIH DAHULU
 		tglBTT := parseFlexibleCSVDate(r.Tanggal, now)
 		if r.Tanggal != "" {
 			cleanTgl := strings.TrimSpace(r.Tanggal)
@@ -1340,6 +1335,19 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 				}
 			}
 		}
+
+		// 2. GENERATE NOMOR BTT SESUAI BULAN & TAHUN TANGGAL KIRIM (tglBTT)
+		sampleResi := GenerateNomorResiBTTStandard(database, fmt.Sprintf("%v", ptID), agenID, tglBTT)
+		prefixResi := sampleResi[:10] // Contoh: "001112026C" untuk tgl 30/11/2026
+		nextSeq, exists := seqPerPrefix[prefixResi]
+		if !exists {
+			nextSeq, _ = strconv.Atoi(sampleResi[10:])
+			if nextSeq <= 0 {
+				nextSeq = 1
+			}
+		}
+		newBTTNo := fmt.Sprintf("%s%06d", prefixResi, nextSeq)
+		seqPerPrefix[prefixResi] = nextSeq + 1
 
 		// 🌟 Fallback untuk UP Pengirim jika di CSV tidak terisi
 		namaUP := r.Up
@@ -1635,9 +1643,12 @@ func parseIndonesianFloat(val string) float64 {
 	return 0
 }
 
-// Helper mapping storagecode ke status DO Kembali (Sesuai DO KEMBALI MERCK.xlsx)
-func MapStorageCodeToDOKembali(storageCode string) string {
-	cleanCode := strings.ToUpper(strings.TrimSpace(storageCode))
+// Helper mapping kode ke status DO Kembali (Sesuai tabel Mapping MERCK.xlsx; kosong jika tidak terdaftar)
+func MapStorageCodeToDOKembali(code string) string {
+	cleanCode := strings.ToUpper(strings.TrimSpace(code))
+	if cleanCode == "" {
+		return ""
+	}
 	switch cleanCode {
 	case "N", "NO", "N ONS", "NO ONS", "NO COA/PO", "NO COA ASN", "N COA", "NO COA",
 		"COA/NO", "ASN/COA/NO", "N PO", "NO /CARD /COA", "NO COA SDS", "COA NO",
@@ -1646,12 +1657,6 @@ func MapStorageCodeToDOKembali(storageCode string) string {
 	case "Y", "YES", "Y ONS", "YES ONS", "E-INVOICE", "Y /PO", "Y COA", "COA / Y", "0":
 		return "DO Copy Kembali Jatiasih"
 	default:
-		if strings.HasPrefix(cleanCode, "N") {
-			return "DO Asli Kembali Jatiasih"
-		}
-		if strings.HasPrefix(cleanCode, "Y") {
-			return "DO Copy Kembali Jatiasih"
-		}
-		return "DO Asli Kembali Jatiasih"
+		return ""
 	}
 }
