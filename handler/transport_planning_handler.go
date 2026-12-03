@@ -1289,14 +1289,6 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 	savedCount := 0
 	seqPerPrefix := make(map[string]int) // Menyimpan counter urutan BTT per bulan/tahun (misal "001112026C")
 
-	// 📍 POSISI 1 (SEBELUM LOOP): Ambil nomor urut awal menggunakan generator resmi standar Dakota
-	// Contoh hasil: 001112026C000674 (atau 004112026C000001 jika agen 004)
-	firstResi := GenerateNomorResiBTTStandard(database, fmt.Sprintf("%v", ptID), agenID, now)
-	nextBTTSeq, _ := strconv.Atoi(firstResi[10:])
-	if nextBTTSeq <= 0 {
-		nextBTTSeq = 1
-	}
-
 	for _, r := range req.Rows {
 		if r.IsDuplicate {
 			continue
@@ -1350,10 +1342,10 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 		seqPerPrefix[prefixResi] = nextSeq + 1
 
 		// 🌟 Fallback untuk UP Pengirim jika di CSV tidak terisi
-		namaUP := r.Up
-		if strings.TrimSpace(namaUP) == "" || namaUP == "-" {
-			namaUP = req.CustomerName
-		}
+		// namaUP := r.Up
+		// if strings.TrimSpace(namaUP) == "" || namaUP == "-" {
+		// 	namaUP = req.CustomerName
+		// }
 
 		// 3. Simpan ke Antrean Staging Upload
 		insertUploadSQL := `
