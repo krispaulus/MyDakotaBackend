@@ -1278,11 +1278,11 @@ func ValidateBTTHandler(c *gin.Context) {
 
 	re := regexp.MustCompile(`^(08|\+628)\d{8,13}$`)
 
-	if !re.MatchString(req.AsalTelp) {
+	if strings.TrimSpace(req.AsalTelp) != "" && !re.MatchString(strings.TrimSpace(req.AsalTelp)) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Format nomor telepon pengirim tidak valid! Wajib angka, minimal 10 digit, dan diawali 08 atau +62."})
 		return
 	}
-	if !re.MatchString(req.TujuanTelp) {
+	if strings.TrimSpace(req.TujuanTelp) != "" && !re.MatchString(strings.TrimSpace(req.TujuanTelp)) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Format nomor telepon penerima tidak valid! Wajib angka, minimal 10 digit, dan diawali 08 atau +62."})
 		return
 	}
