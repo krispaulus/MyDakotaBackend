@@ -39,6 +39,7 @@ func GetLoperList(c *gin.Context) {
 			COALESCE(l.loper_keraniyn, 'N') AS loper_keraniyn,
 			COALESCE(l.loper_nipkerani, '-') AS loper_nipkerani,
 			COALESCE(k.kry_nama, '-') AS nama_kerani,
+			COALESCE(NULLIF(TRIM(l.loper_updateid), ''), '-') AS loper_updateid,
 			COALESCE(l.loper_aktifyn, 'Y') AS loper_aktifyn,
 			COALESCE(COUNT(d.loperd_bttid), 0) AS total_btt
 		FROM public.opr_t_eloper l
@@ -46,7 +47,7 @@ func GetLoperList(c *gin.Context) {
 		LEFT JOIN public.hrd_m_karyawan s ON TRIM(l.loper_nipsopir) = TRIM(s.kry_nip)
 		LEFT JOIN public.hrd_m_karyawan k ON TRIM(l.loper_nipkerani) = TRIM(k.kry_nip)
 		WHERE COALESCE(TRIM(l.loper_aktifyn), 'Y') = 'Y' %s
-		GROUP BY l.loper_eid, l.loper_tanggal, l.loper_agenid, l.loper_nomobil, l.loper_nipsopir, s.kry_nama, l.loper_keraniyn, l.loper_nipkerani, k.kry_nama, l.loper_aktifyn
+		GROUP BY l.loper_eid, l.loper_tanggal, l.loper_agenid, l.loper_nomobil, l.loper_nipsopir, s.kry_nama, l.loper_keraniyn, l.loper_nipkerani, k.kry_nama, l.loper_updateid, l.loper_aktifyn
 		ORDER BY l.loper_tanggal DESC, l.loper_eid DESC
 	`, filterClause)
 
@@ -60,6 +61,7 @@ func GetLoperList(c *gin.Context) {
 		LoperKeraniYN  string `gorm:"column:loper_keraniyn" json:"loper_keraniyn"`
 		LoperNIPKerani string `gorm:"column:loper_nipkerani" json:"loper_nipkerani"`
 		NamaKerani     string `gorm:"column:nama_kerani" json:"nama_kerani"`
+		LoperUpdateID  string `gorm:"column:loper_updateid" json:"loper_updateid"`
 		LoperAktifYN   string `gorm:"column:loper_aktifyn" json:"loper_aktifyn"`
 		TotalBTT       int    `gorm:"column:total_btt" json:"total_btt"`
 	}
@@ -469,7 +471,6 @@ func DeleteLoper(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "message": fmt.Sprintf("Manifes Loper %s berhasil dihapus permanen.", loperID)})
 }
-
 
 // 5. UpdateLoperHeader Menyimpan perubahan header Manifes Loper (Tanggal, Mobil, Sopir, Kerani)
 func UpdateLoperHeader(c *gin.Context) {
@@ -988,30 +989,33 @@ func GetLaporanRekapLoper(c *gin.Context) {
 			COALESCE(k.kry_nama, '-') AS nama_kerani,
 			COALESCE(l.loper_nipkerani, '-') AS nip_kerani,
 			COUNT(DISTINCT d.loperd_bttid)::int AS jbtt,
-			SUM(CASE WHEN bbl.bbl_terimayn = 'Y' THEN 1 ELSE 0 END)::int AS jbtt_terloper,
-			SUM(CASE WHEN bbl.bbl_terimayn = 'N' THEN 1 ELSE 0 END)::int AS jbtt_gagal,
-			SUM(CASE WHEN bbl.bbl_terimayn IS NULL OR TRIM(bbl.bbl_terimayn) = '' THEN 1 ELSE 0 END)::int AS jbtt_blm_input,
-			COALESCE(SUM(CASE WHEN bbl.bbl_terimayn = 'Y' THEN COALESCE(e.bttt_jmlunit, 0) ELSE 0 END), 0)::int AS koli_berhasil,
-			COALESCE(SUM(CASE WHEN bbl.bbl_terimayn = 'Y' THEN COALESCE(e.bttt_berat, 0) ELSE 0 END), 0) AS berat_berhasil,
-			COALESCE(SUM(CASE WHEN bbl.bbl_terimayn = 'Y' THEN COALESCE(e.bttt_beratvol, 0) ELSE 0 END), 0) AS vol_berhasil,
-			COALESCE(SUM(CASE WHEN bbl.bbl_terimayn = 'Y' THEN CAST(NULLIF(REGEXP_REPLACE(COALESCE(e.bttt_ukuran, '0'), '[^0-9.]', '', 'g'), '') AS NUMERIC) ELSE 0 END), 0) AS ukuran_berhasil,
-			COALESCE(SUM(CASE WHEN bbl.bbl_terimayn = 'Y' THEN COALESCE(e.bttt_tagihtujuan, 0) ELSE 0 END), 0) AS cod_berhasil,
-			COALESCE(SUM(CASE WHEN bbl.bbl_terimayn = 'N' THEN COALESCE(e.bttt_jmlunit, 0) ELSE 0 END), 0)::int AS koli_gagal,
-			COALESCE(SUM(CASE WHEN bbl.bbl_terimayn = 'N' THEN COALESCE(e.bttt_berat, 0) ELSE 0 END), 0) AS berat_gagal,
-			COALESCE(SUM(CASE WHEN bbl.bbl_terimayn = 'N' THEN COALESCE(e.bttt_beratvol, 0) ELSE 0 END), 0) AS vol_gagal,
-			COALESCE(SUM(CASE WHEN bbl.bbl_terimayn = 'N' THEN CAST(NULLIF(REGEXP_REPLACE(COALESCE(e.bttt_ukuran, '0'), '[^0-9.]', '', 'g'), '') AS NUMERIC) ELSE 0 END), 0) AS ukuran_gagal,
-			COALESCE(SUM(CASE WHEN bbl.bbl_terimayn = 'N' THEN COALESCE(e.bttt_tagihtujuan, 0) ELSE 0 END), 0) AS cod_gagal
+			SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'Y' THEN 1 ELSE 0 END)::int AS jbtt_terloper,
+			SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'N' THEN 1 ELSE 0 END)::int AS jbtt_gagal,
+			SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) NOT IN ('Y', 'N') THEN 1 ELSE 0 END)::int AS jbtt_blm_input,
+			COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'Y' THEN COALESCE(e.bttt_jmlunit, 0) ELSE 0 END), 0)::int AS koli_berhasil,
+			COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'Y' THEN COALESCE(e.bttt_berat, 0) ELSE 0 END), 0) AS berat_berhasil,
+			COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'Y' THEN COALESCE(e.bttt_beratvol, 0) ELSE 0 END), 0) AS vol_berhasil,
+			COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'Y' THEN COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(e.bttt_ukuran::text, '0'), '[^0-9.]', '', 'g'), ''), '0')::numeric ELSE 0 END), 0) AS ukuran_berhasil,
+			COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'Y' THEN COALESCE(e.bttt_tagihtujuan, 0) ELSE 0 END), 0) AS cod_berhasil,
+			COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'N' THEN COALESCE(e.bttt_jmlunit, 0) ELSE 0 END), 0)::int AS koli_gagal,
+			COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'N' THEN COALESCE(e.bttt_berat, 0) ELSE 0 END), 0) AS berat_gagal,
+			COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'N' THEN COALESCE(e.bttt_beratvol, 0) ELSE 0 END), 0) AS vol_gagal,
+			COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'N' THEN COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(e.bttt_ukuran::text, '0'), '[^0-9.]', '', 'g'), ''), '0')::numeric ELSE 0 END), 0) AS ukuran_gagal,
+			COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(bbl.bbl_terimayn, ''))) = 'N' THEN COALESCE(e.bttt_tagihtujuan, 0) ELSE 0 END), 0) AS cod_gagal
 		FROM public.opr_t_eloper l
 		INNER JOIN public.opr_t_eloperdetail d ON TRIM(l.loper_eid) = TRIM(d.loperd_eloperid)
 		LEFT JOIN public.mkt_t_econote e ON TRIM(d.loperd_bttid) = TRIM(e.bttt_id)
 		LEFT JOIN public.hrd_m_karyawan s ON TRIM(l.loper_nipsopir) = TRIM(s.kry_nip)
 		LEFT JOIN public.hrd_m_karyawan k ON TRIM(l.loper_nipkerani) = TRIM(k.kry_nip)
 		LEFT JOIN LATERAL (
-			SELECT bbl_terimayn
-			FROM public.opr_t_ebbl
-			WHERE TRIM(bbl_bttid) = TRIM(d.loperd_bttid)
-			  AND COALESCE(TRIM(bbl_aktifyn), 'Y') = 'Y'
-			ORDER BY bbl_tanggal DESC
+			SELECT b.bbl_terimayn
+			FROM public.opr_t_ebbl b
+			WHERE TRIM(b.bbl_bttid) = TRIM(d.loperd_bttid)
+			  AND COALESCE(TRIM(b.bbl_aktifyn), 'Y') = 'Y'
+			  AND (TRIM(COALESCE(b.bbl_noloper, '')) = TRIM(l.loper_eid) OR TRIM(COALESCE(b.bbl_noloper, '')) = '')
+			ORDER BY 
+				CASE WHEN TRIM(COALESCE(b.bbl_noloper, '')) = TRIM(l.loper_eid) THEN 0 ELSE 1 END,
+				b.bbl_tanggal DESC
 			LIMIT 1
 		) bbl ON true
 		%s
