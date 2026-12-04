@@ -107,16 +107,15 @@ func GetLSPBReportAPI(c *gin.Context) {
 	}
 
 	// 2. Parsing Parameter Filter Query String (Parameterized - Bebas SQL Injection)
-	var conditions []string
+	var preConditions []string
 	var args []interface{}
 
-	// Filter wajib: DN tidak kosong & tahun handover >= 2022
-	conditions = append(conditions, "base.dn_od_sj IS NOT NULL AND TRIM(base.dn_od_sj) <> ''")
-	conditions = append(conditions, "EXTRACT(YEAR FROM base.dt_handover) >= 2022")
+	// Filter wajib di tabel utama: DN tidak kosong
+	preConditions = append(preConditions, "t.dn_od_sj IS NOT NULL AND TRIM(t.dn_od_sj) <> ''")
 
 	// Filter customer berdasarkan api_keterangan dari glb_m_api_access
 	if custFilter != "" {
-		conditions = append(conditions, "(base.cust_name ILIKE ? OR base.asal_name ILIKE ?)")
+		preConditions = append(preConditions, "(m.cust_name ILIKE ? OR e.bttt_asalname ILIKE ?)")
 		pattern := "%" + custFilter + "%"
 		args = append(args, pattern, pattern)
 	}
@@ -124,10 +123,19 @@ func GetLSPBReportAPI(c *gin.Context) {
 	// Filter Tanggal Handover (getStartDate & getEndDate format MM/DD/YYYY)
 	startDate := parseUSDateOrDefault(c.Query("getStartDate"), time.Date(2000, 1, 1, 0, 0, 0, 0, time.Local))
 	endDate := parseUSDateOrDefault(c.Query("getEndDate"), time.Now())
-	conditions = append(conditions, "base.dt_handover BETWEEN ? AND ?")
+	preConditions = append(preConditions, `COALESCE(
+		e.bttt_tanggal::date,
+		CASE 
+			WHEN t.tanggal_handover::text LIKE '%%/%%/%%' 
+				THEN TO_DATE(SPLIT_PART(t.tanggal_handover::text, ' ', 1), 'MM/DD/YYYY')
+			WHEN NULLIF(SPLIT_PART(COALESCE(t.tanggal_handover::text, ''), ' ', 1), '') IS NOT NULL 
+				THEN SPLIT_PART(t.tanggal_handover::text, ' ', 1)::date
+			ELSE NULL
+		END
+	) BETWEEN ? AND ?`)
 	args = append(args, startDate.Format("2006-01-02"), endDate.Format("2006-01-02"))
 
-	// Filter DN (1 nilai = LIKE '%dn%', dipisah koma = exact IN)
+	// Filter DN langsung di CTE utama (agar tidak terpotong LIMIT 5000)
 	if dnParam := strings.TrimSpace(c.Query("dn")); dnParam != "" {
 		if strings.Contains(dnParam, ",") {
 			parts := strings.Split(dnParam, ",")
@@ -138,70 +146,97 @@ func GetLSPBReportAPI(c *gin.Context) {
 				}
 			}
 			if len(cleanDNs) > 0 {
-				conditions = append(conditions, "base.dn_od_sj IN ?")
+				preConditions = append(preConditions, "TRIM(t.dn_od_sj) IN ?")
 				args = append(args, cleanDNs)
 			}
 		} else {
-			conditions = append(conditions, "base.dn_od_sj ILIKE ?")
+			preConditions = append(preConditions, "t.dn_od_sj ILIKE ?")
 			args = append(args, "%"+dnParam+"%")
 		}
 	}
 
-	// Filter AWB / BTT (mendukung wildcard % jika dikirim klien, default exact match)
+	// Filter AWB / BTT langsung di CTE utama
 	if awb := strings.TrimSpace(c.Query("awbbtt")); awb != "" {
-		conditions = append(conditions, "base.nomorbtt ILIKE ?")
+		preConditions = append(preConditions, "t.nomorbtt ILIKE ?")
 		args = append(args, awb)
 	}
 
-	// Filter teks partial
+	preWhereClause := strings.Join(preConditions, " AND ")
+
+	// Filter lanjutan setelah JOIN
+	var postConditions []string
+	postConditions = append(postConditions, "EXTRACT(YEAR FROM base.dt_handover) >= 2022")
+
 	if pickup := strings.TrimSpace(c.Query("PickupFrom")); pickup != "" {
-		conditions = append(conditions, "base.pickup_from ILIKE ?")
+		postConditions = append(postConditions, "base.pickup_from ILIKE ?")
 		args = append(args, "%"+pickup+"%")
 	}
 	if deliverTo := strings.TrimSpace(c.Query("deliverto")); deliverTo != "" {
-		conditions = append(conditions, "base.deliver_to ILIKE ?")
+		postConditions = append(postConditions, "base.deliver_to ILIKE ?")
 		args = append(args, "%"+deliverTo+"%")
 	}
 	if deliverCity := strings.TrimSpace(c.Query("delivercity")); deliverCity != "" {
-		conditions = append(conditions, "base.deliver_city ILIKE ?")
+		postConditions = append(postConditions, "base.deliver_city ILIKE ?")
 		args = append(args, "%"+deliverCity+"%")
 	}
 	if spbNo := strings.TrimSpace(c.Query("spbno")); spbNo != "" {
-		conditions = append(conditions, "base.spb_number ILIKE ?")
+		postConditions = append(postConditions, "base.spb_number ILIKE ?")
 		args = append(args, "%"+spbNo+"%")
 	}
 	if invNo := strings.TrimSpace(c.Query("invno")); invNo != "" {
-		conditions = append(conditions, "base.invoice_number ILIKE ?")
+		postConditions = append(postConditions, "base.invoice_number ILIKE ?")
 		args = append(args, "%"+invNo+"%")
 	}
 
-	// Filter Service (LAND -> DARAT, SEA -> LAUT, AIR -> UDARA)
 	switch strings.ToUpper(strings.TrimSpace(c.Query("service"))) {
 	case "LAND":
-		conditions = append(conditions, "base.serv_name = 'DARAT'")
+		postConditions = append(postConditions, "base.serv_name = 'DARAT'")
 	case "SEA":
-		conditions = append(conditions, "base.serv_name = 'LAUT'")
+		postConditions = append(postConditions, "base.serv_name = 'LAUT'")
 	case "AIR":
-		conditions = append(conditions, "base.serv_name = 'UDARA'")
+		postConditions = append(postConditions, "base.serv_name = 'UDARA'")
 	}
 
-	// Filter Status View (fail, od)
 	if c.Query("fail") == "1" {
-		conditions = append(conditions, "base.is_gagal = 1")
+		postConditions = append(postConditions, "base.is_gagal = 1")
 	}
 	if c.Query("od") == "1" {
-		conditions = append(conditions, "base.dt_diterima IS NULL")
+		postConditions = append(postConditions, "base.dt_diterima IS NULL")
 	}
 
-	whereClause := strings.Join(conditions, " AND ")
+	postWhereClause := strings.Join(postConditions, " AND ")
 
-	// 3. Eksekusi Query Utama dengan kolom aktual mkt_t_kembalisj_d & mkt_t_kembalisj_h
+	// 3. Eksekusi Query Utama
 	query := fmt.Sprintf(`
-		WITH base AS (
+		WITH filtered_t AS (
+			SELECT 
+				t.dn_od_sj,
+				t.nomorbtt,
+				t.customerid,
+				t.tanggal_handover,
+				t.tanggal_diterima,
+				t.nama_penerima,
+				t.keterangan,
+				e.bttt_tanggal,
+				e.bttt_asalname,
+				e.bttt_asalkota,
+				e.bttt_asalcustid,
+				e.bttt_tujuannama,
+				e.bttt_tujuankota,
+				e.bttt_servid,
+				m.cust_name
+			FROM public.opr_t_transportlspb t
+			LEFT JOIN public.mkt_t_econote e ON e.bttt_id = t.nomorbtt
+			LEFT JOIN public.mkt_m_customer m ON m.cust_id = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))
+			WHERE %s
+			ORDER BY t.dn_od_sj DESC
+			LIMIT 5000
+		),
+		base AS (
 			SELECT 
 				REGEXP_REPLACE(TRIM(t.dn_od_sj), '[\t\s]+', ' ', 'g') AS dn_od_sj,
 				COALESCE(
-					e.bttt_tanggal::date,
+					t.bttt_tanggal::date,
 					CASE 
 						WHEN COALESCE(t.tanggal_handover::text, v."Tanggal_HandOver"::text) LIKE '%%/%%/%%' 
 							THEN TO_DATE(SPLIT_PART(COALESCE(t.tanggal_handover::text, v."Tanggal_HandOver"::text), ' ', 1), 'MM/DD/YYYY')
@@ -215,11 +250,11 @@ func GetLSPBReportAPI(c *gin.Context) {
 						THEN SPLIT_PART(v."Tanggal_berangkat"::text, ' ', 1)::date
 					ELSE NULL
 				END AS dt_deliver,
-				COALESCE(NULLIF(TRIM(m.cust_name), ''), NULLIF(TRIM(v."Cust_Name"), ''), '') AS cust_name,
-				COALESCE(NULLIF(TRIM(e.bttt_asalname), ''), '') AS asal_name,
-				COALESCE(NULLIF(TRIM(v."PickupFrom"), ''), NULLIF(TRIM(e.bttt_asalkota), ''), '') AS pickup_from,
-				COALESCE(NULLIF(TRIM(e.bttt_tujuannama), ''), NULLIF(TRIM(v."BTTT_TujuanNama"), ''), '') AS deliver_to,
-				COALESCE(NULLIF(TRIM(e.bttt_tujuankota), ''), NULLIF(TRIM(v."BTTT_TujuanKota"), ''), '') AS deliver_city,
+				COALESCE(NULLIF(TRIM(t.cust_name), ''), NULLIF(TRIM(v."Cust_Name"), ''), '') AS cust_name,
+				COALESCE(NULLIF(TRIM(t.bttt_asalname), ''), '') AS asal_name,
+				COALESCE(NULLIF(TRIM(v."PickupFrom"), ''), NULLIF(TRIM(t.bttt_asalkota), ''), '') AS pickup_from,
+				COALESCE(NULLIF(TRIM(t.bttt_tujuannama), ''), NULLIF(TRIM(v."BTTT_TujuanNama"), ''), '') AS deliver_to,
+				COALESCE(NULLIF(TRIM(t.bttt_tujuankota), ''), NULLIF(TRIM(v."BTTT_TujuanKota"), ''), '') AS deliver_city,
 				COALESCE(NULLIF(TRIM(t.nomorbtt), ''), TRIM(v."nomorbtt"), '') AS nomorbtt,
 				UPPER(COALESCE(NULLIF(TRIM(s.serv_name), ''), NULLIF(TRIM(v."Serv_Name"), ''), 'DARAT')) AS serv_name,
 				COALESCE(NULLIF(lt.darat, 0), v."Darat", 0)::int AS darat,
@@ -248,11 +283,9 @@ func GetLSPBReportAPI(c *gin.Context) {
 					WHEN UPPER(COALESCE(NULLIF(TRIM(t.keterangan), ''), v."Keterangan", '')) LIKE '%%GAGAL%%' THEN 1
 					ELSE 0
 				END AS is_gagal
-			FROM public.opr_t_transportlspb t
-			LEFT JOIN public.mkt_t_econote e ON e.bttt_id = t.nomorbtt
+			FROM filtered_t t
 			LEFT JOIN vw_transport_lspb v ON v."DN_OD_SJ" = t.dn_od_sj
-			LEFT JOIN public.mkt_m_service s ON s.serv_id::text = COALESCE(e.bttt_servid::text, v."bttt_servid"::text, '')
-			LEFT JOIN public.mkt_m_customer m ON m.cust_id = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))
+			LEFT JOIN public.mkt_m_service s ON s.serv_id::text = COALESCE(t.bttt_servid::text, v."bttt_servid"::text, '')
 			LEFT JOIN LATERAL (
 				SELECT COALESCE(h.mkt_t_kembalisj_tanggalditerima, h.mkt_t_kembalisj_tanggal)::date AS dt_doc_returned
 				FROM public.mkt_t_kembalisj_d d
@@ -268,26 +301,25 @@ func GetLSPBReportAPI(c *gin.Context) {
 			LEFT JOIN LATERAL (
 				SELECT l.darat, l.laut, l.udara
 				FROM public.opr_t_transportplanningleadtime l
-				WHERE l.customer_id = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid), '')
+				WHERE l.customer_id = COALESCE(NULLIF(TRIM(t.bttt_asalcustid), ''), TRIM(t.customerid), '')
 				  AND (
-					  UPPER(l.kota_tujuan) = UPPER(COALESCE(NULLIF(TRIM(e.bttt_tujuankota), ''), NULLIF(TRIM(v."BTTT_TujuanKota"), ''), ''))
-					  OR UPPER(l.kabupaten) = UPPER(COALESCE(NULLIF(TRIM(e.bttt_tujuankota), ''), NULLIF(TRIM(v."BTTT_TujuanKota"), ''), ''))
-					  OR REGEXP_REPLACE(UPPER(l.kota_tujuan), '^(KAB\.|KABUPATEN|KOTA)\s+', '') = REGEXP_REPLACE(UPPER(COALESCE(NULLIF(TRIM(e.bttt_tujuankota), ''), NULLIF(TRIM(v."BTTT_TujuanKota"), ''), '')), '^(KAB\.|KABUPATEN|KOTA)\s+', '')
+					  UPPER(l.kota_tujuan) = UPPER(COALESCE(NULLIF(TRIM(t.bttt_tujuankota), ''), NULLIF(TRIM(v."BTTT_TujuanKota"), ''), ''))
+					  OR UPPER(l.kabupaten) = UPPER(COALESCE(NULLIF(TRIM(t.bttt_tujuankota), ''), NULLIF(TRIM(v."BTTT_TujuanKota"), ''), ''))
+					  OR REGEXP_REPLACE(UPPER(l.kota_tujuan), '^(KAB\.|KABUPATEN|KOTA)\s+', '') = REGEXP_REPLACE(UPPER(COALESCE(NULLIF(TRIM(t.bttt_tujuankota), ''), NULLIF(TRIM(v."BTTT_TujuanKota"), ''), '')), '^(KAB\.|KABUPATEN|KOTA)\s+', '')
 				  )
-				ORDER BY CASE WHEN UPPER(l.kota_asal) = UPPER(COALESCE(NULLIF(TRIM(e.bttt_asalkota), ''), 'BEKASI')) THEN 0 ELSE 1 END ASC
+				ORDER BY CASE WHEN UPPER(l.kota_asal) = UPPER(COALESCE(NULLIF(TRIM(t.bttt_asalkota), ''), 'BEKASI')) THEN 0 ELSE 1 END ASC
 				LIMIT 1
 			) lt ON TRUE
 		)
-		SELECT DISTINCT *
+		SELECT *
 		FROM base
 		WHERE %s
 		ORDER BY dt_handover DESC NULLS LAST, dn_od_sj ASC
-		LIMIT 5000
-	`, whereClause)
+	`, preWhereClause, postWhereClause)
 
 	var dbRows []lspbDBRow
 	if err := database.Raw(query, args...).Scan(&dbRows).Error; err != nil {
-		writeLSPBBotLog("GET_REPORT", clientIP, apiKey, "DB_ERROR", 0, time.Since(startTime), rawQuery)
+		writeLSPBBotLog("GET_REPORT", clientIP, apiKey, "DB_ERROR: "+err.Error(), 0, time.Since(startTime), rawQuery)
 		c.JSON(http.StatusInternalServerError, gin.H{"ERR": "DATABASE QUERY ERROR"})
 		return
 	}
