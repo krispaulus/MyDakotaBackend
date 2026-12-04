@@ -63,6 +63,7 @@ func cleanUTF8BOM(s string) string {
 }
 
 // GET /api/piutang/penerimaan-pembayaran-kredit
+// GET /api/piutang/penerimaan-pembayaran-kredit
 func GetPenerimaanPembayaranKreditListHandler(c *gin.Context) {
 	database := getJurnalDB(c)
 	if database == nil {
@@ -73,6 +74,12 @@ func GetPenerimaanPembayaranKreditListHandler(c *gin.Context) {
 	startDate := strings.TrimSpace(c.Query("start_date"))
 	endDate := strings.TrimSpace(c.Query("end_date"))
 	cabang := strings.TrimSpace(c.Query("cabang"))
+	agenID := strings.TrimSpace(c.Query("agen_id"))
+	if agenID == "" {
+		if ctxAgen, exists := c.Get("agen_id"); exists && ctxAgen != nil {
+			agenID = strings.TrimSpace(fmt.Sprintf("%v", ctxAgen))
+		}
+	}
 	customer := strings.TrimSpace(c.Query("customer"))
 	noReceipt := strings.TrimSpace(c.Query("no_receipt"))
 	noKwitansi := strings.TrimSpace(c.Query("no_kwitansi"))
@@ -89,24 +96,40 @@ func GetPenerimaanPembayaranKreditListHandler(c *gin.Context) {
 			COALESCE(TRIM(h.trecth_deleteyn), 'N') AS trecth_deleteyn,
 			COALESCE(TRIM(h.trecth_postingyn), 'N') AS trecth_postingyn,
 			COALESCE(TRIM(h.trecth_tjurhno), '-') AS trecth_tjurhno,
-			CASE 
-				WHEN TRIM(SUBSTRING(h.trecth_no, 1, 3)) = '001' THEN 'DLI PUSAT'
-				ELSE COALESCE(TRIM(a.agen_nama), 'DLI PUSAT')
-			END AS agen_nama,
+			COALESCE(TRIM(a.agen_nama), '-') AS agen_nama,
 			COALESCE((SELECT SUM(d.trectd_nilai) FROM public.art_t_receiptd d WHERE TRIM(d.trectd_trecthno) = TRIM(h.trecth_no)), 0) AS jbayar
 		`).
-		Joins("LEFT JOIN public.glb_m_agen a ON TRIM(a.agen_id::varchar) = TRIM(SUBSTRING(h.trecth_no, 1, 3))")
+		Joins("LEFT JOIN public.glb_m_agen a ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(SUBSTRING(h.trecth_no, 1, 3)), 3, '0')")
 
 	if startDate != "" && endDate != "" {
 		query = query.Where("h.trecth_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")
 	}
-	if cabang != "" && cabang != "ALL" {
-		if strings.Contains(strings.ToUpper(cabang), "PUSAT") {
-			query = query.Where("TRIM(SUBSTRING(h.trecth_no, 1, 3)) IN ('001', 'PST', 'PST001') OR a.agen_nama ILIKE '%PUSAT%'")
+
+	// Filter cabang secara dinamis berdasarkan 3 digit prefix nomor receipt (tanpa hardcode kode agen)
+	targetFilterCabang := cabang
+	if (targetFilterCabang == "" || strings.EqualFold(targetFilterCabang, "ALL")) && agenID != "" {
+		targetFilterCabang = agenID
+	}
+
+	if targetFilterCabang != "" && !strings.EqualFold(targetFilterCabang, "ALL") && !strings.Contains(strings.ToUpper(targetFilterCabang), "HOLDING") {
+		var matchedKode3 []string
+		database.Raw(`
+			SELECT DISTINCT LPAD(TRIM(agen_id::varchar), 3, '0')
+			FROM public.glb_m_agen
+			WHERE TRIM(agen_id::varchar) = TRIM(?)
+			   OR LPAD(TRIM(agen_id::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')
+			   OR TRIM(COALESCE(agen_kode, '')) = TRIM(?)
+			   OR UPPER(TRIM(agen_nama)) = UPPER(TRIM(?))
+			   OR agen_nama ILIKE ?
+		`, targetFilterCabang, targetFilterCabang, targetFilterCabang, targetFilterCabang, "%"+targetFilterCabang+"%").Scan(&matchedKode3)
+
+		if len(matchedKode3) > 0 {
+			query = query.Where("LPAD(TRIM(SUBSTRING(h.trecth_no, 1, 3)), 3, '0') IN (?)", matchedKode3)
 		} else {
-			query = query.Where("(a.agen_nama ILIKE ? OR a.agen_id::varchar = ?)", "%"+cabang+"%", cabang)
+			query = query.Where("UPPER(TRIM(COALESCE(a.agen_nama, ''))) = UPPER(TRIM(?))", targetFilterCabang)
 		}
 	}
+
 	if customer != "" {
 		query = query.Where("(h.trecth_custname ILIKE ? OR h.trecth_custid ILIKE ?)", "%"+customer+"%", "%"+customer+"%")
 	}
@@ -1103,10 +1126,18 @@ func GetRekapitulasiTipe2Handler(c *gin.Context) {
 		args = append(args, startDate+" 00:00:00", endDate+" 23:59:59")
 	}
 	// Menggunakan variabel cabang agar tidak memicu error 'declared and not used'
-	if cabang != "" && cabang != "ALL" {
-		query += " AND (h.trecth_no LIKE ? OR h.trecth_custname LIKE ?)"
-		args = append(args, "%"+cabang+"%", "%"+cabang+"%")
+
+	if cabang != "" && !strings.EqualFold(cabang, "ALL") && !strings.Contains(strings.ToUpper(cabang), "HOLDING") {
+		query += ` AND LPAD(TRIM(SUBSTRING(h.trecth_no, 1, 3)), 3, '0') IN (
+			SELECT LPAD(TRIM(agen_id::varchar), 3, '0')
+			FROM public.glb_m_agen
+			WHERE TRIM(agen_id::varchar) = TRIM(?)
+			   OR UPPER(TRIM(agen_nama)) = UPPER(TRIM(?))
+			   OR agen_nama ILIKE ?
+		)`
+		args = append(args, cabang, cabang, "%"+cabang+"%")
 	}
+
 	if customer != "" {
 		query += " AND h.trecth_custname ILIKE ?"
 		args = append(args, "%"+customer+"%")
