@@ -904,6 +904,11 @@ func main() {
 			authorized.PUT("/master/hari-libur/update", handler.UpdateHariLibur)
 			authorized.DELETE("/master/hari-libur/delete/:id", handler.DeleteHariLibur)
 
+			authorized.GET("/api/logistik/lspb/", handler.GetLSPBReportAPI)
+			authorized.GET("/api/logistik/lspb", handler.GetLSPBReportAPI)
+			authorized.GET("/api/logistik/lspb/update/", handler.UpdateLSPBFetchStatusAPI)
+			authorized.GET("/api/logistik/lspb/update", handler.UpdateLSPBFetchStatusAPI)
+
 		}
 	}
 

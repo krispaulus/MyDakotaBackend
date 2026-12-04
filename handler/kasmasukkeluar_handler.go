@@ -141,6 +141,9 @@ func getCashBankDB(c *gin.Context) *gorm.DB {
 // =========================================================================
 // 1. GET /api/gl/cashbank (READ LIST TRANS KAS / BANK)
 // =========================================================================
+// =========================================================================
+// 1. GET /api/gl/cashbank (READ LIST TRANS KAS / BANK)
+// =========================================================================
 func GetCashBankListHandler(c *gin.Context) {
 	database := getCashBankDB(c)
 
@@ -148,7 +151,13 @@ func GetCashBankListHandler(c *gin.Context) {
 	endDate := c.Query("end_date")
 	tipe := c.Query("tipe")
 	noTrans := c.Query("no_trans")
-	cabangNama := c.Query("cabang_nama")
+	cabangNama := strings.TrimSpace(c.Query("cabang_nama"))
+	agenID := strings.TrimSpace(c.Query("agen_id"))
+	if agenID == "" {
+		if tokenAgen, exists := c.Get("agen_id"); exists && tokenAgen != nil {
+			agenID = strings.TrimSpace(fmt.Sprintf("%v", tokenAgen))
+		}
+	}
 	aktifYN := c.Query("aktif_yn")
 	postingYN := c.Query("posting_yn")
 	noJurnal := c.Query("no_jurnal")
@@ -165,6 +174,32 @@ func GetCashBankListHandler(c *gin.Context) {
 	}
 	offset := (page - 1) * limit
 
+	// 1. Cek status Pusat/Holding secara DINAMIS dari master public.glb_m_agen (tanpa hardcode ID)
+	isPusat := agenID == "" || strings.EqualFold(agenID, "ALL")
+	if !isPusat {
+		var agenInfo struct {
+			IsPusat string `gorm:"column:is_pusat"`
+		}
+		database.Raw(`
+			SELECT 
+				CASE 
+					WHEN UPPER(TRIM(COALESCE(to_jsonb(a)->>'agen_pusatyn', ''))) = 'Y' THEN 'Y'
+					WHEN UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%PUSAT%' 
+					     OR UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%HOLDING%' THEN 'Y'
+					ELSE 'N'
+				END AS is_pusat
+			FROM public.glb_m_agen a
+			WHERE TRIM(a.agen_id::varchar) = TRIM(?)
+			   OR TRIM(a.agen_kode::varchar) = TRIM(?)
+			   OR UPPER(TRIM(a.agen_nama)) = UPPER(TRIM(?))
+			LIMIT 1
+		`, agenID, agenID, agenID).Scan(&agenInfo)
+
+		if agenInfo.IsPusat == "Y" {
+			isPusat = true
+		}
+	}
+
 	query := database.Table("public.gl_t_cashbank cb").
 		Select(`
 			cb.cb_id, 
@@ -178,7 +213,7 @@ func GetCashBankListHandler(c *gin.Context) {
 			COALESCE(cb.cb_total, SUM(cbd.cbd_quantity * cbd.cbd_hargasatuan), 0) AS total_amount
 		`).
 		Joins("LEFT JOIN public.gl_t_cashbankdetil cbd ON TRIM(BOTH FROM CAST(cb.cb_id AS VARCHAR)) = TRIM(BOTH FROM CAST(cbd.cbd_cbid AS VARCHAR))").
-		Joins("LEFT JOIN public.glb_m_agen a ON TRIM(BOTH FROM a.agen_id::varchar) = TRIM(BOTH FROM COALESCE(cb.cb_transagenid, cb.cb_agenid, '1')::varchar)").
+		Joins("LEFT JOIN public.glb_m_agen a ON TRIM(BOTH FROM a.agen_id::varchar) = TRIM(BOTH FROM COALESCE(cb.cb_transagenid, cb.cb_agenid, '')::varchar)").
 		Where("COALESCE(cb.cb_id, '') <> ''")
 
 	if startDate != "" && endDate != "" {
@@ -190,9 +225,19 @@ func GetCashBankListHandler(c *gin.Context) {
 	if noTrans != "" {
 		query = query.Where("cb.cb_id ILIKE ?", "%"+noTrans+"%")
 	}
-	if cabangNama != "" {
-		query = query.Where("a.agen_nama = ?", cabangNama)
+
+	// 2. Kunci filter cabang jika bukan Pusat/Holding
+	if !isPusat && agenID != "" {
+		agenNoZero := strings.TrimLeft(agenID, "0")
+		agen3Digit := fmt.Sprintf("%03s", agenNoZero)
+		query = query.Where(`(
+			TRIM(BOTH FROM COALESCE(cb.cb_transagenid, cb.cb_agenid, '')::varchar) IN (?, ?, ?)
+			OR UPPER(TRIM(COALESCE(a.agen_nama, ''))) = UPPER(?)
+		)`, agenID, agenNoZero, agen3Digit, cabangNama)
+	} else if cabangNama != "" {
+		query = query.Where("UPPER(TRIM(a.agen_nama)) = UPPER(?)", cabangNama)
 	}
+
 	if aktifYN != "" {
 		query = query.Where("cb.cb_aktifyn = ?", aktifYN)
 	} else {
