@@ -71,6 +71,11 @@ func main() {
 
 	// Grouping API
 	api := r.Group("/api")
+	// Public API LSPB untuk BOT Customer (autentikasi menggunakan query ?key=...)
+	r.GET("/api/logistik/lspb/", handler.GetLSPBReportAPI)
+	r.GET("/api/logistik/lspb", handler.GetLSPBReportAPI)
+	r.GET("/api/logistik/lspb/update/", handler.UpdateLSPBFetchStatusAPI)
+	r.GET("/api/logistik/lspb/update", handler.UpdateLSPBFetchStatusAPI)
 	{
 		api.POST("/login", handler.LoginHandler)
 		api.GET("/public/login-banner", handler.GetLoginBannerHandler)
@@ -903,11 +908,6 @@ func main() {
 			authorized.POST("/master/hari-libur/add", handler.CreateHariLibur)
 			authorized.PUT("/master/hari-libur/update", handler.UpdateHariLibur)
 			authorized.DELETE("/master/hari-libur/delete/:id", handler.DeleteHariLibur)
-
-			authorized.GET("/api/logistik/lspb/", handler.GetLSPBReportAPI)
-			authorized.GET("/api/logistik/lspb", handler.GetLSPBReportAPI)
-			authorized.GET("/api/logistik/lspb/update/", handler.UpdateLSPBFetchStatusAPI)
-			authorized.GET("/api/logistik/lspb/update", handler.UpdateLSPBFetchStatusAPI)
 
 			authorized.GET("/piutang/penerimaan-pembayaran-kredit/banks", handler.GetReceiptBanksHandler)
 
