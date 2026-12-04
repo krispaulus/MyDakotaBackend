@@ -154,7 +154,7 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 			baseQuery = baseQuery.Where("TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) = '3'")
 		}
 
-		baseQuery = baseQuery.Order("e.bttt_tanggal ASC, e.bttt_id ASC").Limit(2500)
+		baseQuery = baseQuery.Order("e.bttt_tanggal ASC, e.bttt_id ASC")
 
 		lspbJoin := `LEFT JOIN (SELECT ''::varchar AS btt_key, 'N'::varchar AS is_kembali, NULL::timestamp AS tgl_kembali, ''::varchar AS no_spb WHERE 1=0) lspb ON lspb.btt_key = TRIM(fb.bttt_id::varchar)`
 		if hasLSPB {
@@ -375,7 +375,7 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 			)`)
 		}
 
-		if err := ojQuery.Order("o.order_date ASC, o.order_id ASC").Limit(500).Scan(&ojItems).Error; err == nil {
+		if err := ojQuery.Order("o.order_date ASC, o.order_id ASC").Scan(&ojItems).Error; err == nil {
 			allResults = append(allResults, ojItems...)
 		}
 	}

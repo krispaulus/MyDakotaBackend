@@ -663,7 +663,11 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 				ELSE 'Invoice'
 			END AS tipe,
 			COALESCE(NULLIF(TRIM(h.artih_nokw), ''), TRIM(h.artih_id)) AS no_kwitansi,
-			COALESCE(TRIM(h.artih_id), TRIM(h.artih_nokw)) AS no_invoice,
+			CASE 
+				WHEN TRIM(COALESCE(h.artih_id, '')) ~ '^[0-9]{11}$' THEN
+					SUBSTRING(TRIM(h.artih_id), 1, 3) || RIGHT(TRIM(h.artih_id), 4) || '/' || TO_CHAR(h.artih_tanggal, 'MM/YYYY') || '/FP'
+				ELSE COALESCE(TRIM(h.artih_id), TRIM(h.artih_nokw))
+			END AS no_invoice,
 			h.artih_tanggal AS tanggal,
 			CASE 
 				WHEN COALESCE(h.artih_dpp, 0) > 0 THEN h.artih_dpp
@@ -705,7 +709,6 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 
 	var args []interface{}
 	args = append(args, custID, custID)
-
 	// Filter radio tipe dokumen
 	if tipe != "" && tipe != "ALL" && tipe != "SEMUA" {
 		if tipe == "ORDER JEMPUT" || tipe == "OJ" {
