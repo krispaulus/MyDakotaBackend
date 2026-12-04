@@ -270,7 +270,7 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 					WHEN lspb.is_kembali = 'Y' THEN NULL
 					ELSE GREATEST(EXTRACT(DAY FROM (NOW() - fb.bttt_tanggal))::int, 0)
 				END AS umur_btt,
-				COALESCE(fb.bttt_nosuratjalan, '') AS btt_dbs,
+				'' AS btt_dbs,
 				fb.resolved_pic AS pic,
 				fb.resolved_cab_berwenang AS cabang_berwenang,
 				COALESCE(lspb.is_kembali, 'N') AS btt_kembali_yn,
