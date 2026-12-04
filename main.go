@@ -909,6 +909,8 @@ func main() {
 			authorized.GET("/api/logistik/lspb/update/", handler.UpdateLSPBFetchStatusAPI)
 			authorized.GET("/api/logistik/lspb/update", handler.UpdateLSPBFetchStatusAPI)
 
+			authorized.GET("/piutang/penerimaan-pembayaran-kredit/banks", handler.GetReceiptBanksHandler)
+
 		}
 	}
 

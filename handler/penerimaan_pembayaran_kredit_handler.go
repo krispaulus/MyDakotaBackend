@@ -603,60 +603,83 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 	query := `
 		SELECT 
 			CASE 
-				WHEN RIGHT(TRIM(artih_nokw), 3) = '/OJ' THEN 'Order Jemput'
-				WHEN RIGHT(TRIM(artih_nokw), 3) = 'PCK' THEN 'Packing'
-				WHEN RIGHT(TRIM(artih_nokw), 3) = 'ASR' THEN 'Asuransi'
+				WHEN RIGHT(TRIM(h.artih_nokw), 3) = '/OJ' THEN 'Order Jemput'
+				WHEN RIGHT(TRIM(h.artih_nokw), 3) = 'PCK' THEN 'Packing'
+				WHEN RIGHT(TRIM(h.artih_nokw), 3) = 'ASR' THEN 'Asuransi'
 				ELSE 'Invoice'
 			END AS tipe,
-			COALESCE(TRIM(artih_nokw), '') AS no_kwitansi,
-			COALESCE(TRIM(artih_id), TRIM(artih_nokw)) AS no_invoice,
-			artih_tanggal AS tanggal,
+			COALESCE(TRIM(h.artih_nokw), '') AS no_kwitansi,
+			COALESCE(TRIM(h.artih_id), TRIM(h.artih_nokw)) AS no_invoice,
+			h.artih_tanggal AS tanggal,
 			CASE 
-				WHEN COALESCE(artih_dpp, 0) > 0 THEN artih_dpp
-				ELSE ROUND(COALESCE(artih_total, 0) / 1.011, 2)
+				WHEN COALESCE(h.artih_dpp, 0) > 0 THEN h.artih_dpp
+				ELSE ROUND(COALESCE(h.artih_total, 0) / 1.011, 2)
 			END AS dpp,
 			CASE 
-				WHEN COALESCE(artih_ppn, 0) > 0 THEN artih_ppn
-				ELSE ROUND(COALESCE(artih_total, 0) - (COALESCE(artih_total, 0) / 1.011), 2)
+				WHEN COALESCE(h.artih_ppn, 0) > 0 THEN h.artih_ppn
+				ELSE ROUND(COALESCE(h.artih_total, 0) - (COALESCE(h.artih_total, 0) / 1.011), 2)
 			END AS ppn,
-			CASE 
-				WHEN COALESCE(artih_sisabayar, 0) > 0 THEN artih_sisabayar
-				ELSE COALESCE(artih_total, 0)
-			END AS jumlah_tagihan
-		FROM public.art_t_invoiceh
+			GREATEST(
+				COALESCE(NULLIF(h.artih_sisabayar, 0), h.artih_total, 0) - COALESCE((
+					SELECT SUM(dd.trectdd_jumlah)
+					FROM public.art_t_receiptdd dd
+					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
+					WHERE TRIM(dd.trectdd_nofpum) = TRIM(h.artih_nokw)
+					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
+				), 0),
+				0
+			) AS jumlah_tagihan
+		FROM public.art_t_invoiceh h
 		WHERE (
-			TRIM(LOWER(artih_custid)) = TRIM(LOWER(?))
-			OR TRIM(UPPER(artih_custname)) = (
+			TRIM(LOWER(h.artih_custid)) = TRIM(LOWER(?))
+			OR TRIM(UPPER(h.artih_custname)) = (
 				SELECT TRIM(UPPER(cust_name)) FROM public.mkt_m_customer WHERE TRIM(LOWER(cust_id)) = TRIM(LOWER(?)) LIMIT 1
 			)
 		)
-		  AND COALESCE(artih_delete, 'N') <> 'Y'
-		  AND COALESCE(artih_terbayar, 'N') <> 'Y'
-		  AND (COALESCE(artih_sisabayar, 0) > 0 OR COALESCE(artih_total, 0) > 0)
+		  AND COALESCE(TRIM(h.artih_delete), 'N') <> 'Y'
+		  AND COALESCE(TRIM(h.artih_terbayar), 'N') <> 'Y'
+		  AND (
+				COALESCE(NULLIF(h.artih_sisabayar, 0), h.artih_total, 0) - COALESCE((
+					SELECT SUM(dd.trectdd_jumlah)
+					FROM public.art_t_receiptdd dd
+					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
+					WHERE TRIM(dd.trectdd_nofpum) = TRIM(h.artih_nokw)
+					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
+				), 0)
+		  ) > 0.01
 	`
+
 	var args []interface{}
 	args = append(args, custID, custID)
 
 	// Filter radio tipe dokumen
 	if tipe != "" && tipe != "ALL" && tipe != "SEMUA" {
 		if tipe == "ORDER JEMPUT" || tipe == "OJ" {
-			query += " AND RIGHT(TRIM(artih_nokw), 3) = '/OJ'"
+			query += " AND RIGHT(TRIM(h.artih_nokw), 3) = '/OJ'"
 		} else if tipe == "PACKING" || tipe == "PCK" {
-			query += " AND RIGHT(TRIM(artih_nokw), 3) = 'PCK'"
+			query += " AND RIGHT(TRIM(h.artih_nokw), 3) = 'PCK'"
 		} else if tipe == "ASURANSI" || tipe == "ASR" {
-			query += " AND RIGHT(TRIM(artih_nokw), 3) = 'ASR'"
+			query += " AND RIGHT(TRIM(h.artih_nokw), 3) = 'ASR'"
 		} else if tipe == "INVOICE" {
-			query += " AND RIGHT(TRIM(artih_nokw), 3) NOT IN ('/OJ', 'PCK', 'ASR')"
+			query += " AND RIGHT(TRIM(h.artih_nokw), 3) NOT IN ('/OJ', 'PCK', 'ASR')"
 		}
 	}
 
 	// Filter pencarian dokumen / kwitansi
 	if q != "" {
-		query += " AND (artih_nokw ILIKE ? OR artih_id ILIKE ?)"
+		query += " AND (h.artih_nokw ILIKE ? OR h.artih_id ILIKE ?)"
 		args = append(args, "%"+q+"%", "%"+q+"%")
 	}
 
-	query += " ORDER BY artih_tanggal DESC LIMIT 100"
+	query += " ORDER BY h.artih_tanggal DESC LIMIT 100"
+
+	// Filter pencarian dokumen / kwitansi
+	if q != "" {
+		query += " AND (h.artih_nokw ILIKE ? OR h.artih_id ILIKE ?)"
+		args = append(args, "%"+q+"%", "%"+q+"%")
+	}
+
+	query += " ORDER BY h.artih_tanggal DESC LIMIT 100"
 
 	if err := database.Raw(query, args...).Scan(&list).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal query faktur: " + err.Error()})
@@ -834,16 +857,37 @@ func PostingPenerimaanPembayaranKreditHandler(c *gin.Context) {
 		if p.Nilai <= 0 {
 			continue
 		}
+
 		accCode := coaKasDefault
-		if strings.TrimSpace(p.NmBank) != "" {
+		bankNameClean := strings.ToUpper(strings.TrimSpace(p.NmBank))
+		if bankNameClean != "" && bankNameClean != "BANK" {
 			var bankAcc string
 			database.Table("public.gl_m_bank").
 				Select("TRIM(bank_acccode)").
-				Where("UPPER(TRIM(bank_name)) ILIKE ?", "%"+strings.ToUpper(strings.TrimSpace(p.NmBank))+"%").
+				Where("COALESCE(TRIM(bank_aktifyn), 'Y') = 'Y' AND UPPER(TRIM(bank_name)) = ?", bankNameClean).
 				Limit(1).
 				Scan(&bankAcc)
+			if bankAcc == "" {
+				database.Table("public.gl_m_bank").
+					Select("TRIM(bank_acccode)").
+					Where("COALESCE(TRIM(bank_aktifyn), 'Y') = 'Y' AND UPPER(TRIM(bank_name)) LIKE ?", "%"+bankNameClean+"%").
+					Limit(1).
+					Scan(&bankAcc)
+			}
 			if bankAcc != "" {
 				accCode = bankAcc
+			}
+		} else if p.Type == "2" {
+			// Default Transfer Bank ke rekening bank aktif utama (misal BCA)
+			var defaultBankAcc string
+			database.Table("public.gl_m_bank").
+				Select("TRIM(bank_acccode)").
+				Where("COALESCE(TRIM(bank_aktifyn), 'Y') = 'Y' AND UPPER(TRIM(bank_name)) LIKE '%BCA%'").
+				Order("bank_id ASC").
+				Limit(1).
+				Scan(&defaultBankAcc)
+			if defaultBankAcc != "" {
+				accCode = defaultBankAcc
 			}
 		}
 
@@ -911,6 +955,17 @@ func PostingPenerimaanPembayaranKreditHandler(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan detail jurnal piutang: " + err.Error()})
 			return
 		}
+
+		// Update status terbayar & sisa bayar di art_t_invoiceh
+		tx.Exec(`
+			UPDATE public.art_t_invoiceh
+			SET artih_sisabayar = GREATEST(COALESCE(NULLIF(artih_sisabayar, 0), artih_total, 0) - ?, 0),
+			    artih_terbayar = CASE 
+			        WHEN GREATEST(COALESCE(NULLIF(artih_sisabayar, 0), artih_total, 0) - ?, 0) <= 0.01 THEN 'Y'
+			        ELSE 'N'
+			    END
+			WHERE TRIM(artih_nokw) = TRIM(?)
+		`, inv.Jumlah, inv.Jumlah, inv.NoFPUM)
 	}
 
 	// 10. Update status posting & nomor jurnal pada art_t_receipth
@@ -1241,4 +1296,34 @@ func GetCustomersByCabangReceiptHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
+}
+
+// GET /api/piutang/penerimaan-pembayaran-kredit/banks
+func GetReceiptBanksHandler(c *gin.Context) {
+	database := getJurnalDB(c)
+	if database == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	type BankOpt struct {
+		BankID      string `json:"bank_id" gorm:"column:bank_id"`
+		BankName    string `json:"bank_name" gorm:"column:bank_name"`
+		BankAccCode string `json:"bank_acccode" gorm:"column:bank_acccode"`
+	}
+
+	banks := make([]BankOpt, 0)
+	database.Raw(`
+		SELECT 
+			TRIM(COALESCE(bank_id::varchar, '')) AS bank_id,
+			TRIM(COALESCE(bank_name, '')) AS bank_name,
+			TRIM(COALESCE(bank_acccode, '')) AS bank_acccode
+		FROM public.gl_m_bank
+		WHERE COALESCE(TRIM(bank_aktifyn), 'Y') = 'Y'
+		  AND TRIM(COALESCE(bank_name, '')) <> ''
+		  AND UPPER(TRIM(bank_name)) NOT LIKE '%PANIN%'
+		ORDER BY bank_id ASC, bank_name ASC
+	`).Scan(&banks)
+
+	c.JSON(http.StatusOK, gin.H{"status": "success", "data": banks})
 }
