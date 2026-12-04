@@ -275,24 +275,107 @@ func UpdateBTT(c *gin.Context) {
 		updates["bttt_asaltelp"] = v
 	}
 
-	res := database.Table("public.mkt_t_econote").
+	// 1. Update Tanggal BTT (dengan proteksi Invoice & Sinkronisasi ke LSPB)
+	var tanggalBaruSync string
+	if allowEditTgl, ok := payload["allow_edit_tanggal"].(bool); ok && allowEditTgl {
+		if v := cleanStringVal(payload["bttt_tanggal"]); v != "" {
+			if len(v) >= 10 {
+				v = v[:10]
+			}
+			if parsedTgl, errT := time.Parse("2006-01-02", v); errT == nil {
+				tglLamaStr := ""
+				if !existingBtt.BtttTanggal.IsZero() {
+					tglLamaStr = existingBtt.BtttTanggal.Format("2006-01-02")
+				}
+
+				if tglLamaStr != v {
+					// Cek apakah BTT sudah dibuatkan Invoice aktif
+					var invNo string
+					database.Raw(`
+						SELECT TRIM(h.artih_id)
+						FROM public.art_t_invoiced d
+						JOIN public.art_t_invoiceh h ON TRIM(h.artih_id) = TRIM(d.artid_artihid)
+						WHERE TRIM(d.artid_bttid::varchar) = TRIM(?)
+						  AND COALESCE(h.artih_delete, 'N') <> 'Y'
+						LIMIT 1
+					`, bttID).Scan(&invNo)
+
+					if invNo != "" {
+						c.JSON(http.StatusBadRequest, gin.H{
+							"status":  "error",
+							"message": fmt.Sprintf("Tanggal BTT tidak dapat diubah karena sudah masuk ke Invoice (%s). Keluarkan dari Invoice terlebih dahulu!", invNo),
+						})
+						return
+					}
+
+					// Pertahankan jam/menit/detik asli BTT
+					jamAsli := time.Now()
+					if !existingBtt.BtttTanggal.IsZero() {
+						jamAsli = existingBtt.BtttTanggal
+					}
+					updates["bttt_tanggal"] = time.Date(
+						parsedTgl.Year(), parsedTgl.Month(), parsedTgl.Day(),
+						jamAsli.Hour(), jamAsli.Minute(), jamAsli.Second(), 0, jamAsli.Location(),
+					)
+					tanggalBaruSync = v
+				}
+			}
+		}
+	}
+
+	tx := database.Begin()
+
+	res := tx.Table("public.mkt_t_econote").
 		Where("TRIM(bttt_id) = ?", bttID).
 		Updates(updates)
 
 	if res.Error != nil {
+		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update BTT: " + res.Error.Error()})
 		return
 	}
 	if res.RowsAffected == 0 {
+		tx.Rollback()
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": fmt.Sprintf("Data BTT %s tidak ditemukan di database", bttID)})
 		return
+	}
+
+	// Sinkronkan tanggal ke tabel LSPB (opr_t_transportlspb) jika tanggal berubah
+	if tanggalBaruSync != "" {
+		var lspbExists *string
+		_ = tx.Raw("SELECT to_regclass('public.opr_t_transportlspb')").Scan(&lspbExists).Error
+		if lspbExists != nil && *lspbExists != "" {
+			var lspbDateCols []string
+			tx.Raw(`
+				SELECT column_name
+				FROM information_schema.columns
+				WHERE table_schema = 'public'
+				  AND table_name = 'opr_t_transportlspb'
+				  AND column_name IN ('tanggal_btt', 'tgl_btt', 'tanggal_kirim', 'tgl_kirim', 'tanggal_do', 'tgl_do')
+			`).Scan(&lspbDateCols)
+
+			for _, col := range lspbDateCols {
+				tx.Exec(
+					"UPDATE public.opr_t_transportlspb SET "+col+" = ? WHERE TRIM(nomorbtt::varchar) = TRIM(?) AND "+col+" IS NOT NULL",
+					tanggalBaruSync, bttID,
+				)
+			}
+		}
+	}
+
+	tx.Commit()
+
+	msgSukses := fmt.Sprintf("Data & harga BTT %s berhasil diperbarui!", bttID)
+	if tanggalBaruSync != "" {
+		msgSukses = fmt.Sprintf("Data BTT %s & tanggal LSPB berhasil diperbarui ke %s!", bttID, tanggalBaruSync)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
 		"btt_no":  bttID,
-		"message": fmt.Sprintf("Data & harga BTT %s berhasil diperbarui!", bttID),
+		"message": msgSukses,
 	})
+
 }
 
 func GetBTT(c *gin.Context) {
