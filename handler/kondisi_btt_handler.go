@@ -359,6 +359,21 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 		if pic != "" {
 			ojQuery = ojQuery.Where("c.cust_pic ILIKE ?", "%"+pic+"%")
 		}
+		if sudahInvoice == "Y" {
+			ojQuery = ojQuery.Where(`EXISTS (
+				SELECT 1 FROM public.art_t_invoiced d
+				JOIN public.art_t_invoiceh h ON TRIM(h.artih_id) = TRIM(d.artid_artihid)
+				WHERE TRIM(d.artid_bttid::varchar) = TRIM(o.order_id::varchar)
+				  AND COALESCE(h.artih_delete, 'N') <> 'Y'
+			)`)
+		} else if sudahInvoice == "N" {
+			ojQuery = ojQuery.Where(`NOT EXISTS (
+				SELECT 1 FROM public.art_t_invoiced d
+				JOIN public.art_t_invoiceh h ON TRIM(h.artih_id) = TRIM(d.artid_artihid)
+				WHERE TRIM(d.artid_bttid::varchar) = TRIM(o.order_id::varchar)
+				  AND COALESCE(h.artih_delete, 'N') <> 'Y'
+			)`)
+		}
 
 		if err := ojQuery.Order("o.order_date ASC, o.order_id ASC").Limit(500).Scan(&ojItems).Error; err == nil {
 			allResults = append(allResults, ojItems...)

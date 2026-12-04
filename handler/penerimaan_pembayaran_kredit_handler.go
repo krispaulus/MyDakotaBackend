@@ -311,26 +311,51 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 		newReceiptNo = existingReceipt
 	} else {
 		var agenPrefix string
+		lookupAgen3Digit := func(keyword string) string {
+			clean := strings.TrimSpace(keyword)
+			if clean == "" {
+				return ""
+			}
+			var kode3 string
+			database.Raw(`
+				SELECT CASE
+					WHEN TRIM(agen_id::varchar) ~ '^[0-9]+$' THEN LPAD(TRIM(agen_id::varchar), 3, '0')
+					WHEN TRIM(COALESCE(agen_kode, '')) ~ '^[0-9]+$' THEN LPAD(TRIM(agen_kode), 3, '0')
+					ELSE UPPER(TRIM(COALESCE(NULLIF(agen_kode, ''), agen_id::varchar)))
+				END
+				FROM public.glb_m_agen
+				WHERE UPPER(TRIM(agen_nama)) = UPPER(?)
+				   OR TRIM(agen_id::varchar) = ?
+				   OR UPPER(TRIM(COALESCE(agen_kode, ''))) = UPPER(?)
+				   OR agen_nama ILIKE ?
+				ORDER BY CASE WHEN TRIM(agen_id::varchar) ~ '^[0-9]+$' THEN 0 ELSE 1 END, agen_id ASC
+				LIMIT 1
+			`, clean, clean, clean, "%"+clean+"%").Scan(&kode3)
+			return strings.TrimSpace(kode3)
+		}
+
 		if strings.TrimSpace(input.Cabang) != "" {
-			database.Table("public.glb_m_agen").
-				Select("LPAD(TRIM(agen_id::varchar), 3, '0')").
-				Where("UPPER(TRIM(agen_nama)) = UPPER(TRIM(?)) OR TRIM(agen_id::varchar) = TRIM(?) OR agen_nama ILIKE ?",
-					input.Cabang, input.Cabang, "%"+strings.TrimSpace(input.Cabang)+"%").
-				Limit(1).
-				Scan(&agenPrefix)
+			agenPrefix = lookupAgen3Digit(input.Cabang)
 		}
 		if agenPrefix == "" {
 			if ctxAgen, exists := c.Get("agen_id"); exists && fmt.Sprintf("%v", ctxAgen) != "" {
-				agenPrefix = fmt.Sprintf("%03s", strings.TrimSpace(fmt.Sprintf("%v", ctxAgen)))
+				agenPrefix = lookupAgen3Digit(fmt.Sprintf("%v", ctxAgen))
 			}
 		}
 		if agenPrefix == "" {
-			database.Table("public.glb_m_agen").
-				Select("LPAD(TRIM(agen_id::varchar), 3, '0')").
-				Where("COALESCE(agen_pusatyn, 'N') = 'Y' OR agen_nama ILIKE '%PUSAT%'").
-				Order("agen_id ASC").
-				Limit(1).
-				Scan(&agenPrefix)
+			database.Raw(`
+				SELECT CASE
+					WHEN TRIM(agen_id::varchar) ~ '^[0-9]+$' THEN LPAD(TRIM(agen_id::varchar), 3, '0')
+					WHEN TRIM(COALESCE(agen_kode, '')) ~ '^[0-9]+$' THEN LPAD(TRIM(agen_kode), 3, '0')
+					ELSE UPPER(TRIM(COALESCE(NULLIF(agen_kode, ''), agen_id::varchar)))
+				END
+				FROM public.glb_m_agen
+				ORDER BY
+					CASE WHEN COALESCE(agen_pusatyn, 'N') = 'Y' OR agen_nama ILIKE '%PUSAT%' THEN 0 ELSE 1 END,
+					CASE WHEN TRIM(agen_id::varchar) ~ '^[0-9]+$' THEN 0 ELSE 1 END,
+					agen_id ASC
+				LIMIT 1
+			`).Scan(&agenPrefix)
 		}
 
 		var maxUrut int
@@ -436,13 +461,36 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 	}
 
 	// 3. Simpan Alokasi Invoice (art_t_receiptdd)
+	tx.Exec(`
+		DO $$
+		DECLARE
+			seq_name text;
+			pk_col text;
+		BEGIN
+			SELECT a.attname INTO pk_col
+			FROM pg_index i
+			JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+			WHERE i.indrelid = 'public.art_t_receiptdd'::regclass AND i.indisprimary
+			LIMIT 1;
+
+			IF pk_col IS NOT NULL THEN
+				seq_name := pg_get_serial_sequence('public.art_t_receiptdd', pk_col);
+				IF seq_name IS NOT NULL THEN
+					EXECUTE format(
+						'SELECT setval(%L, COALESCE((SELECT MAX(%I) FROM public.art_t_receiptdd), 0) + 1, false)',
+						seq_name, pk_col
+					);
+				END IF;
+			END IF;
+		END $$;
+	`)
+
 	for _, inv := range input.Invoices {
 		noFP := cleanUTF8BOM(inv.NoFPUM)
 		if noFP == "" {
 			continue
 		}
 
-		// Hapus baris alokasi lama yang berasal dari receipt batal atau receipt yang sama
 		tx.Exec(`
 			DELETE FROM public.art_t_receiptdd
 			WHERE TRIM(trectdd_nofpum) = TRIM(?)
@@ -456,35 +504,19 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 			  )
 		`, noFP, newReceiptNo)
 
-		// Cek apakah tabel punya kolom ID/urut tambahan atau langsung insert
-		var hasIDCol int
-		tx.Raw(`
-			SELECT COUNT(1) FROM information_schema.columns
-			WHERE table_schema = 'public' AND table_name = 'art_t_receiptdd' AND column_name = 'trectdd_id'
-		`).Scan(&hasIDCol)
-
-		if hasIDCol > 0 {
-			var nextID int
-			tx.Raw(`SELECT COALESCE(MAX(trectdd_id), 0) + 1 FROM public.art_t_receiptdd`).Scan(&nextID)
-			if err := tx.Exec(`
-				INSERT INTO public.art_t_receiptdd (
-					trectdd_id, trectdd_trectdtrecthno, trectdd_nofpum, trectdd_tgljt, trectdd_jumlah
-				) VALUES (?, ?, ?, ?, ?)
-			`, nextID, newReceiptNo, noFP, tglParsed.Format("2006-01-02"), inv.Jumlah).Error; err != nil {
-				tx.Rollback()
-				c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan alokasi invoice: " + err.Error()})
-				return
-			}
-		} else {
-			if err := tx.Exec(`
-				INSERT INTO public.art_t_receiptdd (
-					trectdd_trectdtrecthno, trectdd_nofpum, trectdd_tgljt, trectdd_jumlah
-				) VALUES (?, ?, ?, ?)
-			`, newReceiptNo, noFP, tglParsed.Format("2006-01-02"), inv.Jumlah).Error; err != nil {
-				tx.Rollback()
-				c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan alokasi invoice: " + err.Error()})
-				return
-			}
+		if err := tx.Exec(`
+			INSERT INTO public.art_t_receiptdd (
+				trectdd_trectdtrecthno, trectdd_nofpum, trectdd_tgljt, trectdd_jumlah
+			) VALUES (?, ?, ?, ?)
+			ON CONFLICT ON CONSTRAINT art_t_receiptdd_pkey
+			DO UPDATE SET
+				trectdd_trectdtrecthno = EXCLUDED.trectdd_trectdtrecthno,
+				trectdd_tgljt = EXCLUDED.trectdd_tgljt,
+				trectdd_jumlah = EXCLUDED.trectdd_jumlah
+		`, newReceiptNo, noFP, tglParsed.Format("2006-01-02"), inv.Jumlah).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan alokasi invoice: " + err.Error()})
+			return
 		}
 	}
 
@@ -592,7 +624,6 @@ func GetKasBankAccountsHandler(c *gin.Context) {
 }
 
 // 1. GET /api/piutang/penerimaan-pembayaran-kredit/unpaid-invoices
-// GET /api/piutang/penerimaan-pembayaran-kredit/unpaid-invoices
 func GetUnpaidInvoicesHandler(c *gin.Context) {
 	database := getJurnalDB(c)
 	if database == nil {
@@ -622,16 +653,16 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 
 	var list []UnpaidItem
 
-	// Query menggunakan kolom riil: artih_id (No Faktur) dan artih_nokw (No Kwitansi)
+	// Fallback ke artih_id jika artih_nokw kosong, dan cocokkan cust_id maupun cust_name
 	query := `
 		SELECT 
 			CASE 
-				WHEN RIGHT(TRIM(h.artih_nokw), 3) = '/OJ' THEN 'Order Jemput'
-				WHEN RIGHT(TRIM(h.artih_nokw), 3) = 'PCK' THEN 'Packing'
-				WHEN RIGHT(TRIM(h.artih_nokw), 3) = 'ASR' THEN 'Asuransi'
+				WHEN RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) = '/OJ' THEN 'Order Jemput'
+				WHEN RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) = 'PCK' THEN 'Packing'
+				WHEN RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) = 'ASR' THEN 'Asuransi'
 				ELSE 'Invoice'
 			END AS tipe,
-			COALESCE(TRIM(h.artih_nokw), '') AS no_kwitansi,
+			COALESCE(NULLIF(TRIM(h.artih_nokw), ''), TRIM(h.artih_id)) AS no_kwitansi,
 			COALESCE(TRIM(h.artih_id), TRIM(h.artih_nokw)) AS no_invoice,
 			h.artih_tanggal AS tanggal,
 			CASE 
@@ -647,7 +678,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 					SELECT SUM(dd.trectdd_jumlah)
 					FROM public.art_t_receiptdd dd
 					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
-					WHERE TRIM(dd.trectdd_nofpum) = TRIM(h.artih_nokw)
+					WHERE TRIM(dd.trectdd_nofpum) IN (TRIM(COALESCE(h.artih_nokw, '')), TRIM(COALESCE(h.artih_id, '')))
 					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
 				), 0),
 				0
@@ -666,7 +697,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 					SELECT SUM(dd.trectdd_jumlah)
 					FROM public.art_t_receiptdd dd
 					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
-					WHERE TRIM(dd.trectdd_nofpum) = TRIM(h.artih_nokw)
+					WHERE TRIM(dd.trectdd_nofpum) IN (TRIM(COALESCE(h.artih_nokw, '')), TRIM(COALESCE(h.artih_id, '')))
 					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
 				), 0)
 		  ) > 0.01
@@ -678,23 +709,15 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 	// Filter radio tipe dokumen
 	if tipe != "" && tipe != "ALL" && tipe != "SEMUA" {
 		if tipe == "ORDER JEMPUT" || tipe == "OJ" {
-			query += " AND RIGHT(TRIM(h.artih_nokw), 3) = '/OJ'"
+			query += " AND RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) = '/OJ'"
 		} else if tipe == "PACKING" || tipe == "PCK" {
-			query += " AND RIGHT(TRIM(h.artih_nokw), 3) = 'PCK'"
+			query += " AND RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) = 'PCK'"
 		} else if tipe == "ASURANSI" || tipe == "ASR" {
-			query += " AND RIGHT(TRIM(h.artih_nokw), 3) = 'ASR'"
+			query += " AND RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) = 'ASR'"
 		} else if tipe == "INVOICE" {
-			query += " AND RIGHT(TRIM(h.artih_nokw), 3) NOT IN ('/OJ', 'PCK', 'ASR')"
+			query += " AND RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) NOT IN ('/OJ', 'PCK', 'ASR')"
 		}
 	}
-
-	// Filter pencarian dokumen / kwitansi
-	if q != "" {
-		query += " AND (h.artih_nokw ILIKE ? OR h.artih_id ILIKE ?)"
-		args = append(args, "%"+q+"%", "%"+q+"%")
-	}
-
-	query += " ORDER BY h.artih_tanggal DESC LIMIT 100"
 
 	// Filter pencarian dokumen / kwitansi
 	if q != "" {
