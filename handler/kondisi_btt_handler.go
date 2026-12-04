@@ -274,8 +274,17 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 				fb.resolved_pic AS pic,
 				fb.resolved_cab_berwenang AS cabang_berwenang,
 				COALESCE(lspb.is_kembali, 'N') AS btt_kembali_yn,
-				CASE WHEN inv.artih_id IS NOT NULL THEN 'Y' ELSE 'N' END AS sudah_invoice_yn,
-				COALESCE(inv.artih_id, '-') AS no_invoice,
+				CASE
+					WHEN inv.artih_id IS NOT NULL
+					  OR UPPER(TRIM(COALESCE(to_jsonb(fb)->>'bttt_invoiceyn', 'N'))) = 'Y'
+					  OR TRIM(COALESCE(to_jsonb(fb)->>'bttt_noinvoice', to_jsonb(fb)->>'bttt_invoiceid', '')) NOT IN ('', '-')
+					THEN 'Y' ELSE 'N'
+				END AS sudah_invoice_yn,
+				COALESCE(
+					inv.artih_id,
+					NULLIF(TRIM(COALESCE(to_jsonb(fb)->>'bttt_noinvoice', to_jsonb(fb)->>'bttt_invoiceid', '')), ''),
+					'-'
+				) AS no_invoice,
 				CASE
 					WHEN COALESCE(rc.total_bayar, 0) > 0 OR COALESCE(fb.bttt_bayaryn, 'N') = 'Y'
 					THEN 'Y' ELSE 'N'
@@ -285,19 +294,30 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 			`).
 			Joins(`LEFT JOIN (
 				SELECT
-					TRIM(d.artid_bttid::varchar) AS btt_key,
-					MAX(h.artih_id) AS artih_id,
-					MAX(
+					btt_key,
+					MAX(artih_id) AS artih_id,
+					MAX(artih_nokw) AS artih_nokw,
+					MAX(artih_tanggal) AS artih_tanggal
+				FROM (
+					SELECT
+						TRIM(COALESCE(
+							NULLIF(TRIM(COALESCE(to_jsonb(d)->>'artid_bttid', '')), ''),
+							NULLIF(TRIM(COALESCE(to_jsonb(d)->>'artid_nobtt', '')), ''),
+							NULLIF(TRIM(COALESCE(to_jsonb(d)->>'artid_resi', '')), ''),
+							''
+						)) AS btt_key,
+						TRIM(h.artih_id) AS artih_id,
 						CASE
 							WHEN TRIM(COALESCE(h.artih_nokw, '')) <> '' THEN REPLACE(TRIM(h.artih_nokw), '/OTA/', '/001/')
 							ELSE CONCAT(RIGHT(TRIM(h.artih_id), 4), '/DLI/', LPAD(LEFT(TRIM(h.artih_id), 3), 3, '0'), '/', TO_CHAR(h.artih_tanggal, 'MM/YY'))
-						END
-					) AS artih_nokw,
-					MAX(h.artih_tanggal) AS artih_tanggal
-				FROM public.art_t_invoiced d
-				INNER JOIN public.art_t_invoiceh h ON TRIM(h.artih_id) = TRIM(d.artid_artihid)
-				WHERE COALESCE(h.artih_delete, 'N') <> 'Y'
-				GROUP BY TRIM(d.artid_bttid::varchar)
+						END AS artih_nokw,
+						h.artih_tanggal AS artih_tanggal
+					FROM public.art_t_invoiced d
+					INNER JOIN public.art_t_invoiceh h ON TRIM(h.artih_id) = TRIM(d.artid_artihid)
+					WHERE COALESCE(h.artih_delete, 'N') <> 'Y'
+				) sub_inv
+				WHERE btt_key <> ''
+				GROUP BY btt_key
 			) inv ON inv.btt_key = TRIM(fb.bttt_id::varchar)`).
 			Joins(`LEFT JOIN (
 				SELECT
@@ -318,10 +338,15 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 		} else if bttKembali == "N" {
 			finalQuery = finalQuery.Where("COALESCE(lspb.is_kembali, 'N') <> 'Y'")
 		}
+		isInvoicedExpr := `(
+			inv.artih_id IS NOT NULL
+			OR UPPER(TRIM(COALESCE(to_jsonb(fb)->>'bttt_invoiceyn', 'N'))) = 'Y'
+			OR TRIM(COALESCE(to_jsonb(fb)->>'bttt_noinvoice', to_jsonb(fb)->>'bttt_invoiceid', '')) NOT IN ('', '-')
+		)`
 		if sudahInvoice == "Y" {
-			finalQuery = finalQuery.Where("inv.artih_id IS NOT NULL")
+			finalQuery = finalQuery.Where(isInvoicedExpr)
 		} else if sudahInvoice == "N" {
-			finalQuery = finalQuery.Where("inv.artih_id IS NULL")
+			finalQuery = finalQuery.Where("NOT " + isInvoicedExpr)
 		}
 		if bayar == "Y" {
 			finalQuery = finalQuery.Where("(COALESCE(rc.total_bayar, 0) > 0 OR COALESCE(fb.bttt_bayaryn, 'N') = 'Y')")
