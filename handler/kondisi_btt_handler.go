@@ -163,26 +163,63 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 					TRIM(nomorbtt::varchar) AS btt_key,
 					MAX(CASE WHEN COALESCE(grn, 'N') = 'Y' OR tanggal_diterima IS NOT NULL THEN 'Y' ELSE 'N' END) AS is_kembali,
 					MAX(tanggal_diterima)::timestamp AS tgl_kembali,
-					MAX(COALESCE(NULLIF(TRIM(dn_od_sj), ''), '')) AS no_spb
+					MAX(COALESCE(
+						NULLIF(TRIM(COALESCE(to_jsonb(opr_t_transportlspb)->>'no_spb', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(opr_t_transportlspb)->>'nomor_spb', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(opr_t_transportlspb)->>'spb_id', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(opr_t_transportlspb)->>'nospb', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(opr_t_transportlspb)->>'sp_id', '')), ''),
+						''
+					)) AS no_spb
 				FROM public.opr_t_transportlspb
 				WHERE nomorbtt IS NOT NULL AND TRIM(nomorbtt::varchar) <> ''
 				GROUP BY TRIM(nomorbtt::varchar)
 			) lspb ON lspb.btt_key = TRIM(fb.bttt_id::varchar)`
 		}
 
+		hasESPNaik := tableExists(database, "public.opr_t_esp_naik")
 		spbJoin := `LEFT JOIN (SELECT ''::varchar AS btt_key, ''::varchar AS sp_id WHERE 1=0) spb ON spb.btt_key = TRIM(fb.bttt_id::varchar)`
-		if hasESPTurun {
+		if hasESPTurun && hasESPNaik {
+			spbJoin = `LEFT JOIN (
+				SELECT btt_key, MAX(sp_id) AS sp_id FROM (
+					SELECT
+						TRIM(COALESCE(to_jsonb(et)->>'sp_bttid', to_jsonb(et)->>'bttt_id', to_jsonb(et)->>'btt_id', '')) AS btt_key,
+						COALESCE(
+							NULLIF(TRIM(COALESCE(to_jsonb(et)->>'sp_id', '')), ''),
+							NULLIF(TRIM(COALESCE(to_jsonb(et)->>'sp_turunid', '')), ''),
+							NULLIF(TRIM(COALESCE(to_jsonb(et)->>'sp_no', '')), ''),
+							NULLIF(TRIM(COALESCE(to_jsonb(et)->>'spb_id', '')), ''),
+							''
+						) AS sp_id
+					FROM public.opr_t_esp_turun et
+					UNION ALL
+					SELECT
+						TRIM(COALESCE(to_jsonb(en)->>'sp_bttid', to_jsonb(en)->>'bttt_id', to_jsonb(en)->>'btt_id', '')) AS btt_key,
+						COALESCE(
+							NULLIF(TRIM(COALESCE(to_jsonb(en)->>'sp_id', '')), ''),
+							NULLIF(TRIM(COALESCE(to_jsonb(en)->>'sp_naikid', '')), ''),
+							NULLIF(TRIM(COALESCE(to_jsonb(en)->>'sp_no', '')), ''),
+							NULLIF(TRIM(COALESCE(to_jsonb(en)->>'spb_id', '')), ''),
+							''
+						) AS sp_id
+					FROM public.opr_t_esp_naik en
+				) u
+				WHERE btt_key <> '' AND sp_id <> ''
+				GROUP BY btt_key
+			) spb ON spb.btt_key = TRIM(fb.bttt_id::varchar)`
+		} else if hasESPTurun {
 			spbJoin = `LEFT JOIN (
 				SELECT
-					TRIM(COALESCE(to_jsonb(et)->>'sp_bttid', to_jsonb(et)->>'bttt_id', '')) AS btt_key,
+					TRIM(COALESCE(to_jsonb(et)->>'sp_bttid', to_jsonb(et)->>'bttt_id', to_jsonb(et)->>'btt_id', '')) AS btt_key,
 					MAX(COALESCE(
 						NULLIF(TRIM(COALESCE(to_jsonb(et)->>'sp_id', '')), ''),
-						NULLIF(TRIM(COALESCE(to_jsonb(et)->>'sp_no', '')), ''),
 						NULLIF(TRIM(COALESCE(to_jsonb(et)->>'sp_turunid', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(et)->>'sp_no', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(et)->>'spb_id', '')), ''),
 						''
 					)) AS sp_id
 				FROM public.opr_t_esp_turun et
-				GROUP BY TRIM(COALESCE(to_jsonb(et)->>'sp_bttid', to_jsonb(et)->>'bttt_id', ''))
+				GROUP BY TRIM(COALESCE(to_jsonb(et)->>'sp_bttid', to_jsonb(et)->>'bttt_id', to_jsonb(et)->>'btt_id', ''))
 			) spb ON spb.btt_key = TRIM(fb.bttt_id::varchar)`
 		}
 
@@ -225,7 +262,10 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 				COALESCE(fb.bttt_tujuankecamatan, '') AS kecamatan,
 				COALESCE(fb.bttt_tujuannama, '') AS penerima,
 				lspb.tgl_kembali AS tgl_btt_kembali,
-				COALESCE(NULLIF(spb.sp_id, ''), lspb.no_spb, '') AS no_spb,
+				CASE
+					WHEN COALESCE(NULLIF(spb.sp_id, ''), lspb.no_spb, '') = TRIM(COALESCE(fb.bttt_nosuratjalan, '')) THEN ''
+					ELSE COALESCE(NULLIF(spb.sp_id, ''), lspb.no_spb, '')
+				END AS no_spb,
 				CASE
 					WHEN lspb.is_kembali = 'Y' THEN NULL
 					ELSE GREATEST(EXTRACT(DAY FROM (NOW() - fb.bttt_tanggal))::int, 0)
