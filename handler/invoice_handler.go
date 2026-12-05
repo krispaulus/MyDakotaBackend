@@ -232,14 +232,12 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 	}
 	invoiceID = strings.TrimPrefix(invoiceID, "/")
 
-	// 🎯 Dukung pencarian nomor format resmi /FP (contoh: 0010001/10/2026/FP)
+	// Hanya konversi ke format 11-digit jika parameter BUKAN format /FP
 	cleanSearchID := invoiceID
-	if strings.Contains(cleanSearchID, "/FP") {
+	if !strings.Contains(invoiceID, "/FP") {
 		d := regexp.MustCompile(`\D`).ReplaceAllString(cleanSearchID, "")
 		if len(d) >= 11 {
-			cleanSearchID = fmt.Sprintf("%s%s%s%s", d[:3], d[7:9], d[11:13], d[3:7])
-		} else if len(d) >= 7 {
-			cleanSearchID = d[:7]
+			cleanSearchID = d
 		}
 	}
 
@@ -295,9 +293,12 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 		Joins("LEFT JOIN public.mkt_m_customer_nopo po ON TRIM(LOWER(po.cust_id)) = TRIM(LOWER(h.artih_custid))").
 		Joins("LEFT JOIN public.mkt_m_customer_nopo po2 ON TRIM(LOWER(po2.cust_id)) = TRIM(LOWER(c.cust_id))").
 		Joins("LEFT JOIN public.glb_m_agen a ON a.agen_id::varchar = LPAD(LEFT(h.artih_id, 3), 3, '0')").
-		Where("TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) OR TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) OR TRIM(LOWER(h.artih_nokw)) = TRIM(LOWER(?))",
-			invoiceID, cleanSearchID, invoiceID).
-		Order(gorm.Expr("CASE WHEN TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) THEN 1 WHEN TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) THEN 2 ELSE 3 END", invoiceID, cleanSearchID)).
+		Where(`COALESCE(h.artih_delete, 'N') <> 'Y' AND (
+			TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?))
+			OR (NOT ? LIKE '%/FP' AND TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)))
+			OR (NOT ? LIKE '%/FP' AND TRIM(LOWER(h.artih_nokw)) = TRIM(LOWER(?)))
+		)`, invoiceID, invoiceID, cleanSearchID, invoiceID, invoiceID).
+		Order(gorm.Expr("CASE WHEN TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) THEN 1 ELSE 2 END", invoiceID)).
 		Take(&header).Error
 
 	if err != nil {
