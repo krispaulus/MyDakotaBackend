@@ -306,6 +306,16 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 		return
 	}
 
+	// Siapkan varian ID format /FP dan format 11-digit agar detail BTT selalu ditemukan
+	realHeaderID := strings.TrimSpace(fmt.Sprintf("%v", header["artih_id"]))
+	altHeaderID := realHeaderID
+	if strings.Contains(realHeaderID, "/FP") {
+		d := regexp.MustCompile(`\D`).ReplaceAllString(realHeaderID, "")
+		if len(d) >= 11 {
+			altHeaderID = fmt.Sprintf("%s%s%s%s", d[:3], d[7:9], d[11:13], d[3:7])
+		}
+	}
+
 	// 2. Query Detail BTT (Lengkap untuk Cetak Faktur & Print All BTT)
 	var bttList []InvoiceBTTDetailRow
 	err = database.Table("public.art_t_invoiced d").
@@ -364,7 +374,7 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 		Joins("LEFT JOIN public.glb_m_agen ag2 ON TRIM(ag2.agen_id::varchar) = TRIM(e.bttt_tujuanagenid::varchar)").
 		Joins("LEFT JOIN public.pck_t_packing p ON TRIM(p.pck_id::varchar) = TRIM(e.bttt_packingid::varchar)").
 		Joins("LEFT JOIN public.mkt_t_asuransi asr ON TRIM(asr.bttt_id::varchar) = TRIM(d.artid_bttid::varchar)").
-		Where("TRIM(LOWER(d.artid_artihid::varchar)) = TRIM(LOWER(?))", strings.TrimSpace(header["artih_id"].(string))).
+		Where("TRIM(LOWER(d.artid_artihid::varchar)) IN (TRIM(LOWER(?)), TRIM(LOWER(?)))", realHeaderID, altHeaderID).
 		Order("COALESCE(e.bttt_tanggal, NOW()) ASC, d.artid_bttid ASC").
 		Scan(&bttList).Error
 
