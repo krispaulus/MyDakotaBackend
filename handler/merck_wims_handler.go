@@ -19,7 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// Struct sesuai 7 kolom recuring_data.csv
+// Struct sesuai 7 kolom CSV WIMS Merck
 type MerckWimsRow struct {
 	DeliveryNo            string `gorm:"column:delivery_no"`
 	BillOfLoading         string `gorm:"column:bill_of_loading"`
@@ -149,7 +149,7 @@ func RunMerckWimsSync() (string, error) {
 			CASE 
 				WHEN is_gagal = 1 THEN 'Failed'
 				WHEN dt_diterima IS NOT NULL THEN 'Success'
-				ELSE 'In Transit'
+				ELSE 'In Progress'
 			END AS status,
 			nama_penerima AS receiver,
 			COALESCE(TO_CHAR(dt_diterima, 'YYYYMMDD'), '') AS received_date
@@ -230,25 +230,37 @@ func RunMerckWimsSync() (string, error) {
 	}
 	defer client.Close()
 
-	// 4. UPLOAD & OVERWRITE recuring_data.csv
-	remoteFilePath := fmt.Sprintf("%s/recuring_data.csv", remoteDir)
-	remoteFile, err := client.Create(remoteFilePath)
+	// 4. UPLOAD & OVERWRITE KE SFTP MERCK
+	// Format nama file sesuai permintaan UAT: "UAT_File transfer to WIMS_DDMMYYYY.csv"
+	tanggalFile := time.Now().Format("02012006")
+	uatFileName := fmt.Sprintf("UAT_File transfer to WIMS_%s.csv", tanggalFile)
+	remoteUatPath := fmt.Sprintf("%s/%s", remoteDir, uatFileName)
+
+	// Upload file dengan nama format tanggal UAT
+	remoteFileUat, err := client.Create(remoteUatPath)
 	if err != nil {
-		return "", fmt.Errorf("gagal buat file remote %s: %w", remoteFilePath, err)
+		return "", fmt.Errorf("gagal buat file remote %s: %w", remoteUatPath, err)
 	}
-	defer remoteFile.Close()
+	defer remoteFileUat.Close()
 
-	if _, err := remoteFile.Write(csvBytes); err != nil {
-		return "", fmt.Errorf("gagal menulis data ke SFTP: %w", err)
+	if _, err := remoteFileUat.Write(csvBytes); err != nil {
+		return "", fmt.Errorf("gagal menulis data ke SFTP (%s): %w", remoteUatPath, err)
 	}
 
-	// Kirim notifikasi & lampiran recuring_data.csv ke email tujuan
-	if errMail := sendMerckWimsEmail(len(rows), remoteFilePath, csvBytes); errMail != nil {
+	// Tetap timpa recuring_data.csv jika scheduler WIMS masih membaca file default ini
+	remoteDefaultPath := fmt.Sprintf("%s/recuring_data.csv", remoteDir)
+	if remoteFileDef, err := client.Create(remoteDefaultPath); err == nil {
+		_, _ = remoteFileDef.Write(csvBytes)
+		_ = remoteFileDef.Close()
+	}
+
+	// Kirim notifikasi & lampiran ke email tujuan dengan nama file yang sama
+	if errMail := sendMerckWimsEmail(len(rows), remoteUatPath, uatFileName, csvBytes); errMail != nil {
 		log.Printf("[MERCK-WIMS EMAIL ERROR] File SFTP terkirim, namun email gagal: %v", errMail)
-		return fmt.Sprintf("Sukses kirim %d baris ke %s (Peringatan: email gagal terkirim: %v)", len(rows), remoteFilePath, errMail), nil
+		return fmt.Sprintf("Sukses kirim %d baris ke %s (Peringatan: email gagal terkirim: %v)", len(rows), remoteUatPath, errMail), nil
 	}
 
-	msg := fmt.Sprintf("Sukses kirim %d baris (%d bytes) ke %s & laporan email terkirim!", len(rows), len(csvBytes), remoteFilePath)
+	msg := fmt.Sprintf("Sukses kirim %d baris (%d bytes) ke %s & laporan email terkirim!", len(rows), len(csvBytes), remoteUatPath)
 	log.Println("[MERCK-WIMS]", msg)
 	return msg, nil
 }
@@ -271,8 +283,8 @@ func TriggerMerckWimsSync(c *gin.Context) {
 	})
 }
 
-// Helper kirim laporan & lampiran recuring_data.csv via SMTP (Mendukung SSL Port 465 & STARTTLS Port 587)
-func sendMerckWimsEmail(rowCount int, remotePath string, csvBytes []byte) error {
+// Helper kirim laporan & lampiran CSV via SMTP (Mendukung SSL Port 465 & STARTTLS Port 587)
+func sendMerckWimsEmail(rowCount int, remotePath string, fileName string, csvBytes []byte) error {
 	smtpHost := os.Getenv("SMTP_HOST")
 	smtpPort := os.Getenv("SMTP_PORT")
 	smtpUser := os.Getenv("SMTP_USER")
@@ -302,9 +314,9 @@ func sendMerckWimsEmail(rowCount int, remotePath string, csvBytes []byte) error 
 			"- Jumlah Data : %d baris (30 hari terakhir)\r\n"+
 			"- Tujuan SFTP : %s\r\n"+
 			"- Ukuran File : %d bytes\r\n\r\n"+
-			"Terlampir salinan file recuring_data.csv yang dikirimkan.\r\n\r\n"+
+			"Terlampir salinan file %s yang dikirimkan.\r\n\r\n"+
 			"Terima kasih,\r\nSistem Otomatis Dakota Cargo",
-		waktuKirim, rowCount, remotePath, len(csvBytes),
+		waktuKirim, rowCount, remotePath, len(csvBytes), fileName,
 	)
 
 	// Susun email MIME Multipart (Body Teks + Lampiran CSV)
@@ -322,11 +334,11 @@ func sendMerckWimsEmail(rowCount int, remotePath string, csvBytes []byte) error 
 	mailBuf.WriteString("Content-Type: text/plain; charset=utf-8\r\n\r\n")
 	mailBuf.WriteString(bodyText + "\r\n\r\n")
 
-	// Bagian 2: Attachment recuring_data.csv
+	// Bagian 2: Attachment dinamis sesuai nama file
 	mailBuf.WriteString(fmt.Sprintf("--%s\r\n", boundary))
-	mailBuf.WriteString("Content-Type: text/csv; name=\"recuring_data.csv\"\r\n")
+	mailBuf.WriteString(fmt.Sprintf("Content-Type: text/csv; name=\"%s\"\r\n", fileName))
 	mailBuf.WriteString("Content-Transfer-Encoding: base64\r\n")
-	mailBuf.WriteString("Content-Disposition: attachment; filename=\"recuring_data.csv\"\r\n\r\n")
+	mailBuf.WriteString(fmt.Sprintf("Content-Disposition: attachment; filename=\"%s\"\r\n\r\n", fileName))
 
 	encodedCSV := base64.StdEncoding.EncodeToString(csvBytes)
 	for i := 0; i < len(encodedCSV); i += 76 {
@@ -345,7 +357,7 @@ func sendMerckWimsEmail(rowCount int, remotePath string, csvBytes []byte) error 
 	// Jika menggunakan port 465 (Implicit SSL/TLS seperti mail.dakotacargo.co.id)
 	if smtpPort == "465" {
 		tlsConfig := &tls.Config{
-			InsecureSkipVerify: true, // Aman untuk mail server internal/self-signed cert
+			InsecureSkipVerify: true,
 			ServerName:         smtpHost,
 		}
 
