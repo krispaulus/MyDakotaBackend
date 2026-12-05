@@ -261,6 +261,9 @@ func main() {
 			authorized.GET("/operasional/laporan-lspb/list", handler.GetLSPBReportList)
 			authorized.GET("/operasional/laporan-lspb", handler.GetLSPBReportList)
 			authorized.GET("/operasional/laporan-lspb/customers", handler.GetLSPBCustomers)
+
+			authorized.GET("/operasional/laporan-lspb/penerima-history", handler.GetLSPBPenerimaHistory)
+
 			authorized.POST("/operasional/laporan-lspb/save", handler.SaveLSPB)
 			authorized.DELETE("/operasional/laporan-lspb/delete/:nodo", handler.DeleteLSPB)
 

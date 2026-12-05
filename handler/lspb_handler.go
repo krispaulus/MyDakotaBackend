@@ -191,7 +191,7 @@ func GetLSPBReportList(c *gin.Context) {
 					ELSE NULL
 				END AS dt_dokumen_kembali,
 				COALESCE(NULLIF(TRIM(t.spb_id), ''), v.spb_id, '') AS spb_id,
-				COALESCE(v.artih_nokw, '') AS artih_nokw,
+				COALESCE(NULLIF(inv.artih_nokw, ''), NULLIF(TRIM(v.artih_nokw), ''), '') AS artih_nokw,
 				COALESCE(NULLIF(TRIM(c.nomobil), ''), '') AS no_mobil,
 
 				COALESCE(SPLIT_PART(COALESCE(t.tanggal_berangkat::text, v."Tanggal_berangkat"::text, ''), ' ', 1), '') AS tanggal_berangkat,
@@ -214,6 +214,21 @@ func GetLSPBReportList(c *gin.Context) {
 				ON e.bttt_id = t.nomorbtt
 			LEFT JOIN vw_transport_lspb v
 				ON v."DN_OD_SJ" = t.dn_od_sj
+			LEFT JOIN (
+				SELECT
+					TRIM(d.artid_bttid::varchar) AS btt_key,
+					MAX(
+						CASE
+							WHEN TRIM(COALESCE(h.artih_nokw, '')) <> '' THEN REPLACE(TRIM(h.artih_nokw), '/OTA/', '/001/')
+							ELSE CONCAT(RIGHT(TRIM(h.artih_id), 4), '/DLI/', LPAD(LEFT(TRIM(h.artih_id), 3), 3, '0'), '/', TO_CHAR(h.artih_tanggal, 'MM/YY'))
+						END
+					) AS artih_nokw
+				FROM public.art_t_invoiced d
+				INNER JOIN public.art_t_invoiceh h ON TRIM(h.artih_id) = TRIM(d.artid_artihid)
+				WHERE COALESCE(h.artih_delete, 'N') <> 'Y'
+				GROUP BY TRIM(d.artid_bttid::varchar)
+			) inv ON inv.btt_key = TRIM(t.nomorbtt::varchar)
+
 			LEFT JOIN public.mkt_m_service s
 				ON s.serv_id::text = COALESCE(e.bttt_servid::text, v."bttt_servid"::text, '')
 			LEFT JOIN public.mkt_m_customer m 
@@ -675,4 +690,51 @@ func DeleteLSPB(c *gin.Context) {
 	database.Exec(`DELETE FROM public.opr_t_transportlspbwithcarinoutanddatetime WHERE TRIM(nodo) = ?`, nodo)
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "message": "Data lspb berhasil dihapus"})
+}
+
+// GET /api/operasional/laporan-lspb/penerima-history?q=
+func GetLSPBPenerimaHistory(c *gin.Context) {
+	ptID, exists := c.Get("pt_id")
+	if !exists || fmt.Sprintf("%v", ptID) == "" {
+		ptID = c.Query("pt_id")
+		if ptID == "" {
+			ptID = "C"
+		}
+	}
+	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))
+	if !ok {
+		database = db.DB
+	}
+
+	q := strings.TrimSpace(c.Query("q"))
+
+	type PenerimaItem struct {
+		NamaPenerima string `json:"nama_penerima" gorm:"column:nama_penerima"`
+		TotalDipakai int    `json:"total_dipakai" gorm:"column:total_dipakai"`
+	}
+
+	var list []PenerimaItem
+	sqlQuery := database.Table("public.opr_t_transportlspb").
+		Select("UPPER(TRIM(nama_penerima)) AS nama_penerima, COUNT(*) AS total_dipakai").
+		Where("nama_penerima IS NOT NULL AND TRIM(nama_penerima) <> '' AND TRIM(nama_penerima) <> '-'")
+
+	if q != "" {
+		sqlQuery = sqlQuery.Where("UPPER(TRIM(nama_penerima)) ILIKE ?", "%"+strings.ToUpper(q)+"%")
+	}
+
+	err := sqlQuery.
+		Group("UPPER(TRIM(nama_penerima))").
+		Order("COUNT(*) DESC, UPPER(TRIM(nama_penerima)) ASC").
+		Limit(30).
+		Scan(&list).Error
+
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status": "success",
+		"data":   list,
+	})
 }

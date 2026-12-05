@@ -9,19 +9,17 @@ import (
 )
 
 func TestSendEmailOnly(t *testing.T) {
-	if err := godotenv.Load("../.env"); err != nil {
-		t.Fatalf("Gagal load .env: %v", err)
-	}
+	_ = godotenv.Load("../.env")
 	if err := db.ConnectAll(); err != nil {
-		t.Fatalf("Gagal koneksi database: %v", err)
+		t.Fatalf("Gagal koneksi DB: %v", err)
 	}
 
-	// Ganti dengan alamat email tujuan testing Anda (agar tidak masuk ke email pihak luar)
+	// Ganti dengan email kamu sendiri untuk tes
 	os.Setenv("MERCK_EMAIL_TO", "paulelono@gmail.com")
 
 	msg, err := RunMerckWimsSync()
 	if err != nil {
-		t.Fatalf("Test gagal: %v", err)
+		t.Fatalf("Gagal: %v", err)
 	}
-	t.Logf("Berhasil: %s", msg)
+	t.Logf("SUKSES: %s", msg)
 }
