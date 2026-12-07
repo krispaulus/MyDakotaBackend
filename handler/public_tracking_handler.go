@@ -10,7 +10,41 @@ import (
 	"gorm.io/gorm"
 )
 
-// GET /api/public/track-resi?resi=001082026C002314
+// Mapping fallback deskripsi status Dakota jika tabel public.mkt_m_ebttstat tidak tersedia di DB
+func resolveDefaultStatKeterangan(statUrut int) string {
+	switch statUrut {
+	case 0:
+		return "Barang diterima di loket"
+	case 1:
+		return "Barang berangkat dari"
+	case 2:
+		return "Barang tiba di cabang"
+	case 3:
+		return "Barang transit di"
+	case 4:
+		return "Barang berangkat menuju tujuan dari"
+	case 5:
+		return "Barang tiba di cabang tujuan"
+	case 6:
+		return "Barang diterima di gudang"
+	case 7:
+		return "Barang sedang dalam proses pengantaran (Loper)"
+	case 8:
+		return "Pengiriman tertunda / gagal antar"
+	case 9:
+		return "Barang dalam pengantaran ulang"
+	case 14, 15, 16, 17:
+		return "Update operasional kiriman"
+	case 299:
+		return "Paket telah diterima oleh penerima"
+	case 300:
+		return "Paket telah diambil sendiri oleh penerima"
+	default:
+		return "Proses operasional kiriman"
+	}
+}
+
+// GET /api/public/track-resi?resi=001122026C000465
 func PublicTrackResiHandler(c *gin.Context) {
 	rawInput := strings.ToUpper(strings.TrimSpace(c.Query("resi")))
 	if rawInput == "" {
@@ -21,7 +55,6 @@ func PublicTrackResiHandler(c *gin.Context) {
 		return
 	}
 
-	// Validasi dasar dari result.asp (minimal 2 digit awal angka & maksimal 30 karakter untuk nomor SJ/resi)
 	if len(rawInput) > 30 || rawInput[0] < '0' || rawInput[0] > '9' {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"status":  "error",
@@ -30,10 +63,7 @@ func PublicTrackResiHandler(c *gin.Context) {
 		return
 	}
 
-	// 1. Deteksi PT dari karakter ke-10 nomor resi (persis result.asp: mid(btt, 10, 1))
-	// A = PT. Dakota Buana Semesta (DBS)
-	// B = PT. Dakota Lintas Buana (DLB)
-	// C = PT. Dakota Logistik Indonesia (DLI)
+	// 1. Deteksi PT dari karakter ke-10 nomor resi (A = DBS, B = DLB, C = DLI)
 	ptCandidates := []string{"C", "A", "B"}
 	if len(rawInput) >= 10 {
 		code10 := string(rawInput[9])
@@ -78,7 +108,7 @@ func PublicTrackResiHandler(c *gin.Context) {
 	matchedPT := "C"
 	resolvedResi := rawInput
 
-	// 2. Cari BTT di database PT kandidat (cek BTTT_ID terlebih dahulu, lalu fallback BTTT_NoSuratJalan sesuai result.asp)
+	// 2. Cari BTT di database PT kandidat (BTTT_ID maupun BTTT_NoSuratJalan)
 	for _, pt := range ptCandidates {
 		database, ok := db.ResolveDB(pt)
 		if !ok || database == nil {
@@ -123,12 +153,11 @@ func PublicTrackResiHandler(c *gin.Context) {
 		}
 	}
 
-	// Jika belum ditemukan di mkt_t_econote, tetap cek langsung di mkt_t_ehistory (jika resi lama / history)
 	if matchedDB == nil {
 		matchedDB, _ = db.ResolveDB("C")
 	}
 
-	// 3. Ambil Riwayat Perjalanan dari public.mkt_t_ehistory (sesuai result.asp)
+	// 3. Ambil Riwayat Perjalanan dari public.mkt_t_ehistory secara aman (cek keberadaan tabel opsional)
 	type HistRow struct {
 		HistBTTID      string `gorm:"column:hist_bttid"`
 		HistTanggal    string `gorm:"column:hist_tanggal"`
@@ -143,31 +172,54 @@ func PublicTrackResiHandler(c *gin.Context) {
 
 	var histRows []HistRow
 	if matchedDB != nil {
-		_ = matchedDB.Raw(`
-			SELECT
-				TRIM(h.hist_bttid) AS hist_bttid,
-				TO_CHAR(h.hist_tanggal::timestamp, 'DD/MM/YYYY') AS hist_tanggal,
-				TO_CHAR(h.hist_tanggal::timestamp, 'HH24:MI:SS') AS hist_jam,
-				COALESCE(h.hist_staturut, 0) AS hist_staturut,
-				COALESCE(s.stat_keterangan, '') AS stat_keterangan,
-				COALESCE(a.agen_nama, '') AS agen_nama,
-				COALESCE(a.agen_kota, '') AS agen_kota,
-				COALESCE(h.hist_ket, '') AS hist_ket,
-				COALESCE(r.reason_lokal, '') AS reason_lokal
-			FROM public.mkt_t_ehistory h
-			LEFT JOIN public.mkt_m_ebttstat s
-				ON s.stat_urut = h.hist_staturut
-			LEFT JOIN public.glb_m_agen a
-				ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(h.hist_agenid::varchar, '')), 3, '0')
-			LEFT JOIN public.opr_m_reason r
-				ON TRIM(r.reason_id::varchar) = TRIM(COALESCE(h.hist_ket, ''))
-			WHERE COALESCE(h.hist_staturut, 0) NOT BETWEEN 100 AND 101
-			  AND (
-				UPPER(TRIM(h.hist_bttid)) = ?
-				OR UPPER(TRIM(COALESCE(h.hist_suratjalan, ''))) = ?
-			  )
-			ORDER BY h.hist_tanggal DESC, h.hist_staturut DESC
-		`, resolvedResi, rawInput).Scan(&histRows).Error
+		var hasHistoryTbl *string
+		_ = matchedDB.Raw("SELECT to_regclass('public.mkt_t_ehistory')").Scan(&hasHistoryTbl).Error
+
+		if hasHistoryTbl != nil && *hasHistoryTbl != "" {
+			var hasStatTbl, hasReasonTbl *string
+			_ = matchedDB.Raw("SELECT to_regclass('public.mkt_m_ebttstat')").Scan(&hasStatTbl).Error
+			_ = matchedDB.Raw("SELECT to_regclass('public.opr_m_reason')").Scan(&hasReasonTbl).Error
+
+			statSelect := "'' AS stat_keterangan,"
+			statJoin := ""
+			if hasStatTbl != nil && *hasStatTbl != "" {
+				statSelect = "COALESCE(s.stat_keterangan, '') AS stat_keterangan,"
+				statJoin = "LEFT JOIN public.mkt_m_ebttstat s ON s.stat_urut = h.hist_staturut"
+			}
+
+			reasonSelect := "'' AS reason_lokal"
+			reasonJoin := ""
+			if hasReasonTbl != nil && *hasReasonTbl != "" {
+				reasonSelect = "COALESCE(r.reason_lokal, '') AS reason_lokal"
+				reasonJoin = "LEFT JOIN public.opr_m_reason r ON TRIM(r.reason_id::varchar) = TRIM(COALESCE(h.hist_ket, ''))"
+			}
+
+			histSQL := fmt.Sprintf(`
+				SELECT
+					TRIM(h.hist_bttid) AS hist_bttid,
+					TO_CHAR(h.hist_tanggal::timestamp, 'DD/MM/YYYY') AS hist_tanggal,
+					TO_CHAR(h.hist_tanggal::timestamp, 'HH24:MI:SS') AS hist_jam,
+					COALESCE(h.hist_staturut, 0) AS hist_staturut,
+					%s
+					COALESCE(a.agen_nama, '') AS agen_nama,
+					COALESCE(a.agen_kota, '') AS agen_kota,
+					COALESCE(h.hist_ket, '') AS hist_ket,
+					%s
+				FROM public.mkt_t_ehistory h
+				%s
+				LEFT JOIN public.glb_m_agen a
+					ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(h.hist_agenid::varchar, '')), 3, '0')
+				%s
+				WHERE COALESCE(h.hist_staturut, 0) NOT BETWEEN 100 AND 101
+				  AND (
+					UPPER(TRIM(h.hist_bttid)) = ?
+					OR UPPER(TRIM(COALESCE(h.hist_suratjalan, ''))) = ?
+				  )
+				ORDER BY h.hist_tanggal DESC, h.hist_staturut DESC
+			`, statSelect, reasonSelect, statJoin, reasonJoin)
+
+			_ = matchedDB.Raw(histSQL, resolvedResi, rawInput).Scan(&histRows).Error
+		}
 	}
 
 	if foundBtt == nil && len(histRows) == 0 {
@@ -178,7 +230,7 @@ func PublicTrackResiHandler(c *gin.Context) {
 		return
 	}
 
-	// 4. Format setiap baris riwayat mengikuti aturan tampilan result.asp
+	// 4. Format setiap baris riwayat
 	type TimelineItem struct {
 		Tanggal     string `json:"tanggal"`
 		Jam         string `json:"jam"`
@@ -191,7 +243,7 @@ func PublicTrackResiHandler(c *gin.Context) {
 	ptLabel := ptNameMap[matchedPT]
 	alamatTujuanStr := ""
 	if foundBtt != nil {
-		parts := []string{}
+		var parts []string
 		if strings.TrimSpace(foundBtt.TujuanAlamat) != "" {
 			parts = append(parts, strings.TrimSpace(foundBtt.TujuanAlamat))
 		}
@@ -206,13 +258,18 @@ func PublicTrackResiHandler(c *gin.Context) {
 
 	var timeline []TimelineItem
 	for _, r := range histRows {
-		ket := strings.TrimSpace(r.StatKeterangan)
+		baseStatKet := strings.TrimSpace(r.StatKeterangan)
+		if baseStatKet == "" {
+			baseStatKet = resolveDefaultStatKeterangan(r.HistStatUrut)
+		}
+
+		ket := baseStatKet
 		posisi := strings.TrimSpace(r.AgenKota)
 		isDelivered := false
 
 		switch r.HistStatUrut {
 		case 0:
-			ket = strings.TrimSpace(fmt.Sprintf("%s %s, %s", r.StatKeterangan, r.AgenNama, ptLabel))
+			ket = strings.TrimSpace(fmt.Sprintf("%s %s, %s", baseStatKet, r.AgenNama, ptLabel))
 			if alamatTujuanStr != "" {
 				ket += ". Untuk Tujuan : " + alamatTujuanStr
 			}
@@ -221,35 +278,35 @@ func PublicTrackResiHandler(c *gin.Context) {
 			if len(hk) > 15 {
 				prefixKet := strings.TrimSpace(hk[:len(hk)-15])
 				noSP := strings.TrimSpace(hk[len(hk)-15:])
-				ket = fmt.Sprintf("%s %s, Dengan Nomor SP : %s", r.StatKeterangan, prefixKet, noSP)
+				ket = fmt.Sprintf("%s %s, Dengan Nomor SP : %s", baseStatKet, prefixKet, noSP)
 			} else if hk != "" {
-				ket = fmt.Sprintf("%s %s", r.StatKeterangan, hk)
+				ket = fmt.Sprintf("%s %s", baseStatKet, hk)
 			}
 			posisi = "Dalam Perjalanan"
 		case 2, 6:
-			ket = strings.TrimSpace(fmt.Sprintf("%s %s", r.StatKeterangan, r.AgenNama))
+			ket = strings.TrimSpace(fmt.Sprintf("%s %s", baseStatKet, r.AgenNama))
 		case 7, 9:
-			ket = strings.TrimSpace(fmt.Sprintf("%s %s", r.StatKeterangan, r.HistKet))
+			ket = strings.TrimSpace(fmt.Sprintf("%s %s", baseStatKet, r.HistKet))
 			posisi = "Dalam Proses Pengantaran"
 		case 8:
 			if r.ReasonLokal != "" {
-				ket = fmt.Sprintf("%s (%s)", r.StatKeterangan, r.ReasonLokal)
+				ket = fmt.Sprintf("%s (%s)", baseStatKet, r.ReasonLokal)
 			}
 		case 14, 17:
-			ket = r.StatKeterangan
+			ket = baseStatKet
 			posisi = r.HistKet
 		case 15, 16:
-			ket = r.StatKeterangan
+			ket = baseStatKet
 		case 299:
-			ket = strings.TrimSpace(fmt.Sprintf("%s %s", r.StatKeterangan, r.HistKet))
+			ket = strings.TrimSpace(fmt.Sprintf("%s %s", baseStatKet, r.HistKet))
 			posisi = "DITERIMA"
 			isDelivered = true
 		case 300:
-			ket = strings.TrimSpace(fmt.Sprintf("%s %s", r.StatKeterangan, r.HistKet))
+			ket = strings.TrimSpace(fmt.Sprintf("%s %s", baseStatKet, r.HistKet))
 			posisi = "DIAMBIL SENDIRI"
 			isDelivered = true
 		default:
-			ket = strings.TrimSpace(fmt.Sprintf("%s %s %s", r.StatKeterangan, r.AgenNama, r.HistKet))
+			ket = strings.TrimSpace(fmt.Sprintf("%s %s %s", baseStatKet, r.AgenNama, r.HistKet))
 		}
 
 		timeline = append(timeline, TimelineItem{
@@ -262,7 +319,7 @@ func PublicTrackResiHandler(c *gin.Context) {
 		})
 	}
 
-	// Jika BTT baru dibuat (belum masuk tabel history), tampilkan status awal dari mkt_t_econote
+	// Jika BTT baru dibuat (belum ada record di mkt_t_ehistory), tampilkan status awal dari mkt_t_econote
 	if len(timeline) == 0 && foundBtt != nil {
 		ketAwal := fmt.Sprintf("Barang diterima di loket %s, %s", foundBtt.AgenAsalNama, ptLabel)
 		if alamatTujuanStr != "" {
@@ -284,7 +341,11 @@ func PublicTrackResiHandler(c *gin.Context) {
 	}
 
 	var phones []string
+	agenAsal := ""
+	isActive := true
 	if foundBtt != nil {
+		agenAsal = foundBtt.AgenAsalNama
+		isActive = foundBtt.BtttAktifYN != "N"
 		for _, p := range []string{foundBtt.AgenAsalPhone1, foundBtt.AgenAsalPhone2, foundBtt.AgenAsalPhone3} {
 			if strings.TrimSpace(p) != "" && strings.TrimSpace(p) != "-" {
 				phones = append(phones, strings.TrimSpace(p))
@@ -296,8 +357,8 @@ func PublicTrackResiHandler(c *gin.Context) {
 		"status":      "success",
 		"resi":        resolvedResi,
 		"corporate":   ptLabel,
-		"is_active":   foundBtt == nil || foundBtt.BtttAktifYN != "N",
-		"agen_asal":   foundBtt.AgenAsalNama,
+		"is_active":   isActive,
+		"agen_asal":   agenAsal,
 		"agen_phones": phones,
 		"summary":     foundBtt,
 		"timeline":    timeline,

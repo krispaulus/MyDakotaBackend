@@ -1,9 +1,13 @@
 package handler
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"dakotagroup/business-insight-be/db"
 
@@ -123,19 +127,23 @@ func resolveDriverIdentity(c *gin.Context, database *gorm.DB) DriverProfileDTO {
 		}
 	}
 
-	// 4. Validasi Lapis 3 (Fallback): Cocokkan Nama Lengkap pada karyawan jabatan sopir
+	// 4. Validasi Lapis 3 (Fallback): Cocokkan Nama Lengkap + Prioritaskan Cabang User
 	if kry.NIP == "" && webUser.RealName != "" {
 		database.Raw(`
 			SELECT TRIM(k.kry_nip) AS nip, COALESCE(NULLIF(TRIM(s.supir_nama), ''), TRIM(k.kry_nama)) AS nama
 			FROM public.hrd_m_karyawan k
 			LEFT JOIN public.opr_m_supir s ON TRIM(s.supir_id) = TRIM(k.kry_nip)
 			WHERE (TRIM(k.kry_jabcode) IN ('30', '31') OR s.supir_id IS NOT NULL)
+			  AND COALESCE(TRIM(k.kry_aktifyn), 'Y') = 'Y'
 			  AND (
 			      UPPER(TRIM(k.kry_nama)) = UPPER(TRIM(?))
 			      OR UPPER(TRIM(?)) LIKE UPPER(TRIM(k.kry_nama)) || '%'
 			  )
+			ORDER BY 
+				CASE WHEN TRIM(COALESCE(k.kry_agenid::varchar, '')) = TRIM(?) THEN 0 ELSE 1 END,
+				k.kry_nip DESC
 			LIMIT 1
-		`, webUser.RealName, webUser.RealName).Scan(&kry)
+		`, webUser.RealName, webUser.RealName, webUser.KodeCbg).Scan(&kry)
 	}
 
 	supirNama := kry.Nama
@@ -383,6 +391,7 @@ func DeliverLoperResiHandler(c *gin.Context) {
 		StatusAntar     string   `json:"status_antar"` // TERKIRIM / DITOLAK_OLEH_PENERIMA / dll.
 		ScannedKoliList []string `json:"scanned_koli"`
 		KoordinatGPS    string   `json:"gps"`
+		PhotoBase64     string   `json:"photo_base64"` // Foto bukti sampai lokasi (Base64 JPEG)
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -396,13 +405,51 @@ func DeliverLoperResiHandler(c *gin.Context) {
 		statusKode = "TERKIRIM"
 	}
 
-	// Tentukan TerimaYN ('Y' jika TERKIRIM, 'N' jika kendala/gagal)
+	// Validasi Mandatory Foto Bukti Sampai Lokasi
+	rawPhoto := strings.TrimSpace(req.PhotoBase64)
+	if rawPhoto == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": "Foto bukti barang sampai di lokasi wajib diambil terlebih dahulu!",
+		})
+		return
+	}
+
+	// Decode & Simpan Foto ke folder uploads/pod
+	b64Data := rawPhoto
+	if idx := strings.Index(rawPhoto, ","); idx != -1 {
+		b64Data = rawPhoto[idx+1:]
+	}
+	imgBytes, errDecode := base64.StdEncoding.DecodeString(b64Data)
+	if errDecode != nil || len(imgBytes) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": "Format foto tidak valid, silakan ambil ulang foto!",
+		})
+		return
+	}
+
+	podDir := filepath.Join("uploads", "pod")
+	_ = os.MkdirAll(podDir, 0755)
+	fileName := fmt.Sprintf("POD_%s_%d.jpg", cleanBTT, time.Now().Unix())
+	fullPath := filepath.Join(podDir, fileName)
+	if errWrite := os.WriteFile(fullPath, imgBytes, 0644); errWrite != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"status":  "error",
+			"message": "Gagal menyimpan file foto POD: " + errWrite.Error(),
+		})
+		return
+	}
+	photoURL := "/uploads/pod/" + fileName
+
+	// Pastikan kolom bbl_foto tersedia di opr_t_ebbl (aman jika sudah ada)
+	database.Exec(`ALTER TABLE public.opr_t_ebbl ADD COLUMN IF NOT EXISTS bbl_foto VARCHAR(255)`)
+
 	terimaYN := "N"
 	if statusKode == "TERKIRIM" {
 		terimaYN = "Y"
 	}
 
-	// Cari No. Loper asli (loper_eid) & AgenID Loper jika req.NoLoper masih berupa ID Loading
 	var loperInfo struct {
 		LoperID string `gorm:"column:loper_eid"`
 		AgenID  string `gorm:"column:loper_agenid"`
@@ -429,13 +476,11 @@ func DeliverLoperResiHandler(c *gin.Context) {
 		agenID = "1"
 	}
 
-	// Pastikan UpdateID berisi 10 digit angka NIP Sopir agar valid untuk kolom Diinput Oleh & Insentif
 	updateID10 := strings.TrimSpace(driver.SupirNIP)
 	if len(updateID10) != 10 {
 		updateID10 = strings.TrimSpace(driver.Username)
 	}
 
-	// 1. Update opr_t_eloperdetail
 	if realNoLoper != "" {
 		res := database.Exec(`
 			UPDATE public.opr_t_eloperdetail
@@ -452,7 +497,6 @@ func DeliverLoperResiHandler(c *gin.Context) {
 			`, realNoLoper, cleanBTT, statusKode, req.KoordinatGPS)
 		}
 
-		// 2. INSERT / UPDATE ke public.opr_t_ebbl agar kolom STATUS, JAM, DIINPUT OLEH, dan INSENTIF terisi
 		resBBL := database.Exec(`
 			UPDATE public.opr_t_ebbl
 			SET bbl_terimayn = ?,
@@ -461,14 +505,14 @@ func DeliverLoperResiHandler(c *gin.Context) {
 			    bbl_menitditerima = TO_CHAR(CURRENT_TIMESTAMP, 'MI'),
 			    bbl_penerima = UPPER(?),
 			    bbl_keterangan = ?,
+			    bbl_foto = ?,
 			    bbl_updateid = ?,
 			    bbl_updatetime = CURRENT_TIMESTAMP,
 			    bbl_aktifyn = 'Y'
 			WHERE TRIM(bbl_noloper) = TRIM(?) AND LEFT(TRIM(bbl_bttid), 16) = TRIM(?)
-		`, terimaYN, req.NamaPenerima, statusKode, updateID10, realNoLoper, cleanBTT)
+		`, terimaYN, req.NamaPenerima, statusKode, photoURL, updateID10, realNoLoper, cleanBTT)
 
 		if resBBL.RowsAffected == 0 {
-			// Generate bbl_eid unik (misal: BBL + tanggal + 4 digit akhir BTT)
 			newBBLEID := fmt.Sprintf("BBL%s", cleanBTT)
 			if len(newBBLEID) > 20 {
 				newBBLEID = newBBLEID[:20]
@@ -477,23 +521,22 @@ func DeliverLoperResiHandler(c *gin.Context) {
 				INSERT INTO public.opr_t_ebbl (
 					bbl_eid, bbl_agenid, bbl_noloper, bbl_bttid, bbl_tanggal,
 					bbl_jamditerima, bbl_menitditerima, bbl_terimayn, bbl_penerima,
-					bbl_keterangan, bbl_updateid, bbl_updatetime, bbl_aktifyn
+					bbl_keterangan, bbl_foto, bbl_updateid, bbl_updatetime, bbl_aktifyn
 				)
 				VALUES (
 					?, ?, ?, ?, CURRENT_TIMESTAMP,
 					TO_CHAR(CURRENT_TIMESTAMP, 'HH24'), TO_CHAR(CURRENT_TIMESTAMP, 'MI'), ?, UPPER(?),
-					?, ?, CURRENT_TIMESTAMP, 'Y'
+					?, ?, ?, CURRENT_TIMESTAMP, 'Y'
 				)
-			`, newBBLEID, agenID, realNoLoper, cleanBTT, terimaYN, req.NamaPenerima, statusKode, updateID10)
+			`, newBBLEID, agenID, realNoLoper, cleanBTT, terimaYN, req.NamaPenerima, statusKode, photoURL, updateID10)
 		}
 	}
 
-	// 3. Catat keterangan riwayat pada mkt_t_econote
 	scanSummary := ""
 	if len(req.ScannedKoliList) > 0 {
 		scanSummary = fmt.Sprintf(" [Scan Turun: %d Koli (%s)]", len(req.ScannedKoliList), strings.Join(req.ScannedKoliList, ", "))
 	}
-	ketLog := fmt.Sprintf("[%s] Penerima: %s (Sopir: %s)%s", statusKode, strings.ToUpper(req.NamaPenerima), driver.SupirNama, scanSummary)
+	ketLog := fmt.Sprintf("[%s] Penerima: %s (Sopir: %s) [Foto: %s]%s", statusKode, strings.ToUpper(req.NamaPenerima), driver.SupirNama, photoURL, scanSummary)
 	database.Exec(`
 		UPDATE public.mkt_t_econote
 		SET bttt_keterangan = COALESCE(NULLIF(TRIM(bttt_keterangan), ''), '') || ' | ' || ?
@@ -501,8 +544,9 @@ func DeliverLoperResiHandler(c *gin.Context) {
 	`, ketLog, cleanBTT)
 
 	c.JSON(http.StatusOK, gin.H{
-		"status":  "success",
-		"message": fmt.Sprintf("Status Resi %s (%s) berhasil diperbarui!", cleanBTT, statusKode),
+		"status":    "success",
+		"photo_url": photoURL,
+		"message":   fmt.Sprintf("Status Resi %s (%s) & Foto Bukti berhasil disimpan!", cleanBTT, statusKode),
 	})
 }
 
