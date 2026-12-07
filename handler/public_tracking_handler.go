@@ -107,22 +107,23 @@ func PublicTrackResiHandler(c *gin.Context) {
 		tglDiterimaExpr := "''"
 		namaPenerimaExpr := "''"
 		ketLspbExpr := "''"
+		daftarSJExpr := "COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_nosuratjalan'), ''), '')"
 
 		if hasLspbTbl != nil && *hasLspbTbl != "" {
 			lspbJoin = `
 				LEFT JOIN LATERAL (
 					SELECT
-						t.tanggal_handover,
-						t.tanggal_berangkat,
-						t.tanggal_diterima,
-						t.nama_penerima,
-						t.keterangan,
-						t.customerid
+						MAX(t.tanggal_handover) AS tanggal_handover,
+						MAX(t.tanggal_berangkat) AS tanggal_berangkat,
+						MAX(t.tanggal_diterima) AS tanggal_diterima,
+						MAX(NULLIF(TRIM(t.nama_penerima), '')) AS nama_penerima,
+						MAX(NULLIF(TRIM(t.keterangan), '')) AS keterangan,
+						MAX(NULLIF(TRIM(t.customerid), '')) AS customerid,
+						STRING_AGG(DISTINCT TRIM(t.dn_od_sj), ', ' ORDER BY TRIM(t.dn_od_sj))
+							FILTER (WHERE NULLIF(TRIM(t.dn_od_sj), '') IS NOT NULL) AS list_sj
 					FROM public.opr_t_transportlspb t
 					WHERE UPPER(TRIM(COALESCE(t.nomorbtt, ''))) = UPPER(TRIM(e.bttt_id))
 					   OR (COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', '') <> '' AND UPPER(TRIM(COALESCE(t.dn_od_sj, ''))) = UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))))
-					ORDER BY t.tanggal_diterima DESC NULLS LAST, t.tanggal_berangkat DESC NULLS LAST
-					LIMIT 1
 				) l ON TRUE
 			`
 			tglHandoverExpr = `COALESCE(
@@ -146,6 +147,11 @@ func PublicTrackResiHandler(c *gin.Context) {
 					WHEN NULLIF(SPLIT_PART(COALESCE(l.tanggal_diterima::text, ''), ' ', 1), '') IS NOT NULL THEN TO_CHAR(SPLIT_PART(l.tanggal_diterima::text, ' ', 1)::date, 'DD/MM/YYYY')
 					ELSE ''
 				END, ''
+			)`
+			daftarSJExpr = `COALESCE(
+				NULLIF(TRIM(l.list_sj), ''),
+				NULLIF(TRIM(to_jsonb(e)->>'bttt_nosuratjalan'), ''),
+				''
 			)`
 			namaPenerimaExpr = `COALESCE(TRIM(l.nama_penerima), '')`
 			ketLspbExpr = `COALESCE(TRIM(l.keterangan), '')`
@@ -216,6 +222,16 @@ func PublicTrackResiHandler(c *gin.Context) {
 			END
 		`, tglHandoverExpr, tglHandoverExpr, tglHandoverExpr, leadDaysExpr, liburCondition, leadDaysExpr, tglHandoverExpr, leadDaysExpr)
 
+		sjWhereClause := `OR UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))) = ?`
+		if lspbJoin != "" {
+			sjWhereClause = `OR UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))) = ?
+			   OR EXISTS (
+					SELECT 1 FROM public.opr_t_transportlspb t2
+					WHERE UPPER(TRIM(COALESCE(t2.nomorbtt, ''))) = UPPER(TRIM(e.bttt_id))
+					  AND UPPER(TRIM(COALESCE(t2.dn_od_sj, ''))) = ?
+			   )`
+		}
+
 		queryBtt := fmt.Sprintf(`
 			SELECT
 				TRIM(e.bttt_id) AS bttt_id,
@@ -237,7 +253,7 @@ func PublicTrackResiHandler(c *gin.Context) {
 				COALESCE(to_jsonb(e)->>'bttt_tujuankecamatan', '') AS tujuan_kecamatan,
 				COALESCE(NULLIF(to_jsonb(e)->>'bttt_jmlunit', '')::int, 1) AS jml_unit,
 				COALESCE(to_jsonb(e)->>'bttt_berat', '0') AS berat,
-				COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', '') AS no_surat_jalan,
+				%s AS no_surat_jalan,
 				UPPER(COALESCE(to_jsonb(a)->>'agen_nama', 'DLI PUSAT')) AS agen_asal_nama,
 				COALESCE(to_jsonb(a)->>'agen_phone1', to_jsonb(a)->>'agen_phone', '') AS agen_asal_phone1,
 				COALESCE(to_jsonb(a)->>'agen_phone2', '') AS agen_asal_phone2,
@@ -249,13 +265,18 @@ func PublicTrackResiHandler(c *gin.Context) {
 			%s
 			%s
 			WHERE UPPER(TRIM(e.bttt_id)) = ?
-			   OR UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))) = ?
+			   %s
 			ORDER BY CASE WHEN UPPER(TRIM(e.bttt_id)) = ? THEN 0 ELSE 1 END ASC
 			LIMIT 1
-		`, tglHandoverExpr, tglBerangkatExpr, estimasiExpr, tglDiterimaExpr, namaPenerimaExpr, ketLspbExpr, servNameExpr, lspbJoin, servJoin, leadJoin)
+		`, tglHandoverExpr, tglBerangkatExpr, estimasiExpr, tglDiterimaExpr, namaPenerimaExpr, ketLspbExpr, servNameExpr, daftarSJExpr, lspbJoin, servJoin, leadJoin, sjWhereClause)
 
 		var rows []map[string]interface{}
-		err := database.Raw(queryBtt, rawInput, rawInput, rawInput).Scan(&rows).Error
+		var err error
+		if lspbJoin != "" {
+			err = database.Raw(queryBtt, rawInput, rawInput, rawInput, rawInput).Scan(&rows).Error
+		} else {
+			err = database.Raw(queryBtt, rawInput, rawInput, rawInput).Scan(&rows).Error
+		}
 
 		if err != nil {
 			continue
