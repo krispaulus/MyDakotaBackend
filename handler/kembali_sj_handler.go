@@ -1008,14 +1008,20 @@ func SendEmailKembaliSJ(c *gin.Context) {
 	// 4. Susun MIME Multipart (HTML Body + Attachment Excel)
 	boundary := fmt.Sprintf("DLI_BOUNDARY_%d", time.Now().UnixNano())
 	fileName := fmt.Sprintf("PENGEMBALIAN_SJ_%s.xls", header.ID)
+	fromName := getParam("SMTP_From_Name", "SMTP_FROM_NAME")
+	if fromName == "" {
+		fromName = "Dakota Cargo"
+	}
 
 	var msgBuf bytes.Buffer
-	msgBuf.WriteString(fmt.Sprintf("From: %s\r\n", smtpUser))
+	msgBuf.WriteString(fmt.Sprintf("From: \"%s\" <%s>\r\n", fromName, smtpUser))
 	msgBuf.WriteString(fmt.Sprintf("To: %s\r\n", toEmail))
 	if ccEmail != "" {
 		msgBuf.WriteString(fmt.Sprintf("Cc: %s\r\n", ccEmail))
 	}
 	msgBuf.WriteString(fmt.Sprintf("Subject: %s\r\n", subject))
+	msgBuf.WriteString(fmt.Sprintf("Date: %s\r\n", time.Now().Format(time.RFC1123Z)))
+	msgBuf.WriteString(fmt.Sprintf("Message-ID: <%d.%s@dakotacargo.co.id>\r\n", time.Now().UnixNano(), header.ID))
 	msgBuf.WriteString("MIME-Version: 1.0\r\n")
 	msgBuf.WriteString(fmt.Sprintf("Content-Type: multipart/mixed; boundary=\"%s\"\r\n\r\n", boundary))
 
