@@ -491,29 +491,34 @@ func GetBTT(c *gin.Context) {
 		IsiKiriman       string `json:"isi_kiriman" gorm:"column:isi_kiriman"`
 		BtttIsiKiriman   string `json:"bttt_isikiriman" gorm:"column:isi_kiriman"`
 
-		JumlahKoli         int     `json:"jumlah_koli" gorm:"column:jumlah_koli"`
-		BtttJmlKoli        int     `json:"bttt_jmlkoli" gorm:"column:jumlah_koli"`
-		Berat              float64 `json:"berat" gorm:"column:berat"`
-		BtttBerat          float64 `json:"bttt_berat" gorm:"column:berat"`
-		BeratVolume        float64 `json:"berat_volume" gorm:"column:berat_volume"`
-		BtttBeratVol       float64 `json:"bttt_beratvol" gorm:"column:berat_volume"`
-		Kubikasi           float64 `json:"kubikasi" gorm:"column:kubikasi"`
-		BiayaPenerus       float64 `json:"biaya_penerus" gorm:"column:biaya_penerus"`
-		BiayaPacking       float64 `json:"biaya_packing" gorm:"column:biaya_packing"`
-		MetodePembayaran   string  `json:"metode_pembayaran" gorm:"column:metode_pembayaran"`
-		JenisLayanan       string  `json:"jenis_layanan" gorm:"column:jenis_layanan"`
-		AgenNama           string  `json:"agen_nama" gorm:"column:agen_nama"`
-		AsalAgenID         string  `json:"asal_agen_id" gorm:"column:asal_agen_id"`
-		BtttAsalAgenID     string  `json:"bttt_asalagenid" gorm:"column:asal_agen_id"`
-		TujuanAgenID       string  `json:"tujuan_agen_id" gorm:"column:tujuan_agen_id"`
-		BtttTujuanAgenID   string  `json:"bttt_tujuanagenid" gorm:"column:tujuan_agen_id"`
-		TujuanAgenNama     string  `json:"tujuan_agen_nama" gorm:"column:tujuan_agen_nama"`
-		BtttPaketYN        string  `json:"bttt_paketyn" gorm:"column:bttt_paketyn"`
-		BtttCharterJnsKend string  `json:"bttt_charterjnskend" gorm:"column:bttt_charterjnskend"`
-		StorageCode        string  `json:"storagecode" gorm:"column:storagecode"`
-		KetDOKembali       string  `json:"ket_do_kembali" gorm:"column:ket_do_kembali"`
-		AktifYN            string  `json:"aktif_yn" gorm:"column:aktif_yn"`
-		Status             string  `json:"status" gorm:"column:status_label"`
+		JumlahKoli       int     `json:"jumlah_koli" gorm:"column:jumlah_koli"`
+		BtttJmlKoli      int     `json:"bttt_jmlkoli" gorm:"column:jumlah_koli"`
+		Berat            float64 `json:"berat" gorm:"column:berat"`
+		BtttBerat        float64 `json:"bttt_berat" gorm:"column:berat"`
+		BeratVolume      float64 `json:"berat_volume" gorm:"column:berat_volume"`
+		BtttBeratVol     float64 `json:"bttt_beratvol" gorm:"column:berat_volume"`
+		Kubikasi         float64 `json:"kubikasi" gorm:"column:kubikasi"`
+		BiayaPenerus     float64 `json:"biaya_penerus" gorm:"column:biaya_penerus"`
+		BiayaPacking     float64 `json:"biaya_packing" gorm:"column:biaya_packing"`
+		MetodePembayaran string  `json:"metode_pembayaran" gorm:"column:metode_pembayaran"`
+		JenisLayanan     string  `json:"jenis_layanan" gorm:"column:jenis_layanan"`
+
+		AgenNama   string `json:"agen_nama" gorm:"column:agen_nama"`
+		AgenAlamat string `json:"agen_alamat" gorm:"column:agen_alamat"`
+		AgenKota   string `json:"agen_kota" gorm:"column:agen_kota"`
+		AgenTelp   string `json:"agen_telp" gorm:"column:agen_telp"`
+
+		AsalAgenID         string `json:"asal_agen_id" gorm:"column:asal_agen_id"`
+		BtttAsalAgenID     string `json:"bttt_asalagenid" gorm:"column:asal_agen_id"`
+		TujuanAgenID       string `json:"tujuan_agen_id" gorm:"column:tujuan_agen_id"`
+		BtttTujuanAgenID   string `json:"bttt_tujuanagenid" gorm:"column:tujuan_agen_id"`
+		TujuanAgenNama     string `json:"tujuan_agen_nama" gorm:"column:tujuan_agen_nama"`
+		BtttPaketYN        string `json:"bttt_paketyn" gorm:"column:bttt_paketyn"`
+		BtttCharterJnsKend string `json:"bttt_charterjnskend" gorm:"column:bttt_charterjnskend"`
+		StorageCode        string `json:"storagecode" gorm:"column:storagecode"`
+		KetDOKembali       string `json:"ket_do_kembali" gorm:"column:ket_do_kembali"`
+		AktifYN            string `json:"aktif_yn" gorm:"column:aktif_yn"`
+		Status             string `json:"status" gorm:"column:status_label"`
 	}
 
 	query := database.Table("public.mkt_t_econote e").

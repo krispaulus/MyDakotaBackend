@@ -1054,7 +1054,7 @@ func ProsesUangMukaBPLKHandler(c *gin.Context) {
 	}
 	newNoJurnal := fmt.Sprintf("%s%05d", prefixJurnal, nextUrutJurnal)
 
-	keteranganJurnal := fmt.Sprintf("BPLK UANG MUKA %s %s", req.SJHID, sj.KendID)
+	keteranganJurnal := strings.TrimSpace(fmt.Sprintf("BPLK UANG MUKA %s %s", req.SJHID, sj.KendID))
 
 	// 3. Simpan Header Kas/Bank (gl_t_cashbank)
 	cbHeader := map[string]interface{}{
@@ -1098,35 +1098,27 @@ func ProsesUangMukaBPLKHandler(c *gin.Context) {
 	}
 
 	// 5. Simpan Relasi Surat Jalan ke Kas (opr_t_esuratjalancashbank)
-	// Jika sudah ada relasi untuk Surat Jalan & Jenis ini, perbarui sjc_cbid ke nomor kas yang baru
 	cleanSJHID := strings.TrimSpace(req.SJHID)
-	var existingSJC int64
+	var existingCount int64
 	tx.Table("public.opr_t_esuratjalancashbank").
-		Where("TRIM(sjc_sjhid) = ? AND TRIM(sjc_jenis) = '1'", cleanSJHID).
-		Count(&existingSJC)
+		Where("TRIM(sjc_sjhid) = ?", cleanSJHID).
+		Count(&existingCount)
 
-	if existingSJC > 0 {
-		if err := tx.Exec(`
-			UPDATE public.opr_t_esuratjalancashbank
-			SET sjc_cbid = ?, sjc_primary = 'Y'
-			WHERE TRIM(sjc_sjhid) = ? AND TRIM(sjc_jenis) = '1'
-		`, newCBID, cleanSJHID).Error; err != nil {
-			tx.Rollback()
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update relasi ST-Kas: " + err.Error()})
-			return
-		}
-	} else {
-		sjcRow := map[string]interface{}{
-			"sjc_sjhid":   cleanSJHID,
-			"sjc_cbid":    newCBID,
-			"sjc_jenis":   "1",
-			"sjc_primary": "Y",
-		}
-		if err := tx.Table("public.opr_t_esuratjalancashbank").Create(&sjcRow).Error; err != nil {
-			tx.Rollback()
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan relasi ST-Kas: " + err.Error()})
-			return
-		}
+	primaryFlag := "Y"
+	if existingCount > 0 {
+		primaryFlag = "N"
+	}
+
+	sjcRow := map[string]interface{}{
+		"sjc_sjhid":   cleanSJHID,
+		"sjc_cbid":    newCBID,
+		"sjc_jenis":   "1",
+		"sjc_primary": primaryFlag,
+	}
+	if err := tx.Table("public.opr_t_esuratjalancashbank").Create(&sjcRow).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan relasi ST-Kas: " + err.Error()})
+		return
 	}
 
 	// 6. Simpan Header Jurnal Memorial (gl_t_jurnalh)
