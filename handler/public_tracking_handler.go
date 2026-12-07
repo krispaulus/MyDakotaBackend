@@ -109,6 +109,12 @@ func PublicTrackResiHandler(c *gin.Context) {
 	resolvedResi := rawInput
 
 	// 2. Cari BTT di database PT kandidat (BTTT_ID maupun BTTT_NoSuratJalan)
+	if testDB, ok := db.ResolveDB("C"); ok && testDB != nil {
+		var currentDB, currentAddr string
+		testDB.Raw("SELECT current_database(), COALESCE(inet_server_addr()::text, 'localhost')").Row().Scan(&currentDB, &currentAddr)
+		fmt.Printf("[DEBUG TRACKING DB C] Host=%s | Database=%s\n", currentAddr, currentDB)
+	}
+
 	for _, pt := range ptCandidates {
 		database, ok := db.ResolveDB(pt)
 		if !ok || database == nil {
@@ -120,36 +126,33 @@ func PublicTrackResiHandler(c *gin.Context) {
 			SELECT
 				TRIM(e.bttt_id) AS bttt_id,
 				COALESCE(TO_CHAR(e.bttt_tanggal, 'DD/MM/YYYY HH24:MI'), '-') AS bttt_tanggal,
-				UPPER(TRIM(COALESCE(e.bttt_aktifyn, 'Y'))) AS bttt_aktifyn,
-				COALESCE(e.bttt_asalname, '-') AS asal_name,
-				COALESCE(e.bttt_asalkota, '-') AS asal_kota,
-				COALESCE(e.bttt_tujuannama, '-') AS tujuan_nama,
-				COALESCE(e.bttt_tujuanalamat, '') AS tujuan_alamat,
-				COALESCE(e.bttt_tujuankota, '') AS tujuan_kota,
-				COALESCE(e.bttt_tujuankelurahan, '') AS tujuan_kelurahan,
-				COALESCE(e.bttt_tujuankecamatan, '') AS tujuan_kecamatan,
-				COALESCE(e.bttt_jmlunit, 1) AS jml_unit,
-				COALESCE(e.bttt_berat::text, '0') AS berat,
-				COALESCE(e.bttt_nosuratjalan, '') AS no_surat_jalan,
-				UPPER(COALESCE(a.agen_nama, 'DLI PUSAT')) AS agen_asal_nama,
-				COALESCE(a.agen_phone1, '') AS agen_asal_phone1,
-				COALESCE(a.agen_phone2, '') AS agen_asal_phone2,
-				COALESCE(a.agen_phone3, '') AS agen_asal_phone3
+				UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_aktifyn', 'Y'))) AS bttt_aktifyn,
+				COALESCE(to_jsonb(e)->>'bttt_asalname', '-') AS asal_name,
+				COALESCE(to_jsonb(e)->>'bttt_asalkota', '-') AS asal_kota,
+				COALESCE(to_jsonb(e)->>'bttt_tujuannama', '-') AS tujuan_nama,
+				COALESCE(to_jsonb(e)->>'bttt_tujuanalamat', '') AS tujuan_alamat,
+				COALESCE(to_jsonb(e)->>'bttt_tujuankota', '') AS tujuan_kota,
+				COALESCE(to_jsonb(e)->>'bttt_tujuankelurahan', '') AS tujuan_kelurahan,
+				COALESCE(to_jsonb(e)->>'bttt_tujuankecamatan', '') AS tujuan_kecamatan,
+				COALESCE(NULLIF(to_jsonb(e)->>'bttt_jmlunit', '')::int, 1) AS jml_unit,
+				COALESCE(to_jsonb(e)->>'bttt_berat', '0') AS berat,
+				COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', '') AS no_surat_jalan,
+				UPPER(COALESCE(to_jsonb(a)->>'agen_nama', 'DLI PUSAT')) AS agen_asal_nama,
+				COALESCE(to_jsonb(a)->>'agen_phone1', to_jsonb(a)->>'agen_phone', '') AS agen_asal_phone1,
+				COALESCE(to_jsonb(a)->>'agen_phone2', '') AS agen_asal_phone2,
+				COALESCE(to_jsonb(a)->>'agen_phone3', '') AS agen_asal_phone3
 			FROM public.mkt_t_econote e
 			LEFT JOIN public.glb_m_agen a
-				ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(e.bttt_asalagenid::varchar, '')), 3, '0')
+				ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(to_jsonb(e)->>'bttt_asalagenid', '')), 3, '0')
 			WHERE UPPER(TRIM(e.bttt_id)) = ?
-			   OR UPPER(TRIM(COALESCE(e.bttt_nosuratjalan, ''))) = ?
+			   OR UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))) = ?
 			ORDER BY CASE WHEN UPPER(TRIM(e.bttt_id)) = ? THEN 0 ELSE 1 END ASC
 			LIMIT 1
 		`, rawInput, rawInput, rawInput).Scan(&info).Error
 
-		if err == nil && info.BtttID != "" {
-			foundBtt = &info
-			matchedDB = database
-			matchedPT = pt
-			resolvedResi = info.BtttID
-			break
+		if err != nil {
+			fmt.Printf("[PUBLIC-TRACKING ERROR PT %s] %v\n", pt, err)
+			continue
 		}
 	}
 
@@ -184,41 +187,43 @@ func PublicTrackResiHandler(c *gin.Context) {
 			statJoin := ""
 			if hasStatTbl != nil && *hasStatTbl != "" {
 				statSelect = "COALESCE(s.stat_keterangan, '') AS stat_keterangan,"
-				statJoin = "LEFT JOIN public.mkt_m_ebttstat s ON s.stat_urut = h.hist_staturut"
+				statJoin = "LEFT JOIN public.mkt_m_ebttstat s ON s.stat_urut = COALESCE(NULLIF(to_jsonb(h)->>'hist_staturut', '')::int, 0)"
 			}
 
 			reasonSelect := "'' AS reason_lokal"
 			reasonJoin := ""
 			if hasReasonTbl != nil && *hasReasonTbl != "" {
 				reasonSelect = "COALESCE(r.reason_lokal, '') AS reason_lokal"
-				reasonJoin = "LEFT JOIN public.opr_m_reason r ON TRIM(r.reason_id::varchar) = TRIM(COALESCE(h.hist_ket, ''))"
+				reasonJoin = "LEFT JOIN public.opr_m_reason r ON TRIM(r.reason_id::varchar) = TRIM(COALESCE(to_jsonb(h)->>'hist_ket', ''))"
 			}
 
 			histSQL := fmt.Sprintf(`
 				SELECT
-					TRIM(h.hist_bttid) AS hist_bttid,
-					TO_CHAR(h.hist_tanggal::timestamp, 'DD/MM/YYYY') AS hist_tanggal,
-					TO_CHAR(h.hist_tanggal::timestamp, 'HH24:MI:SS') AS hist_jam,
-					COALESCE(h.hist_staturut, 0) AS hist_staturut,
+					TRIM(COALESCE(to_jsonb(h)->>'hist_bttid', '')) AS hist_bttid,
+					COALESCE(TO_CHAR((to_jsonb(h)->>'hist_tanggal')::timestamp, 'DD/MM/YYYY'), '') AS hist_tanggal,
+					COALESCE(TO_CHAR((to_jsonb(h)->>'hist_tanggal')::timestamp, 'HH24:MI:SS'), '') AS hist_jam,
+					COALESCE(NULLIF(to_jsonb(h)->>'hist_staturut', '')::int, 0) AS hist_staturut,
 					%s
-					COALESCE(a.agen_nama, '') AS agen_nama,
-					COALESCE(a.agen_kota, '') AS agen_kota,
-					COALESCE(h.hist_ket, '') AS hist_ket,
+					COALESCE(to_jsonb(a)->>'agen_nama', '') AS agen_nama,
+					COALESCE(to_jsonb(a)->>'agen_kota', '') AS agen_kota,
+					COALESCE(to_jsonb(h)->>'hist_ket', '') AS hist_ket,
 					%s
 				FROM public.mkt_t_ehistory h
 				%s
 				LEFT JOIN public.glb_m_agen a
-					ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(h.hist_agenid::varchar, '')), 3, '0')
+					ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(to_jsonb(h)->>'hist_agenid', '')), 3, '0')
 				%s
-				WHERE COALESCE(h.hist_staturut, 0) NOT BETWEEN 100 AND 101
+				WHERE COALESCE(NULLIF(to_jsonb(h)->>'hist_staturut', '')::int, 0) NOT BETWEEN 100 AND 101
 				  AND (
-					UPPER(TRIM(h.hist_bttid)) = ?
-					OR UPPER(TRIM(COALESCE(h.hist_suratjalan, ''))) = ?
+					UPPER(TRIM(COALESCE(to_jsonb(h)->>'hist_bttid', ''))) = ?
+					OR UPPER(TRIM(COALESCE(to_jsonb(h)->>'hist_suratjalan', to_jsonb(h)->>'hist_nosj', ''))) = ?
 				  )
-				ORDER BY h.hist_tanggal DESC, h.hist_staturut DESC
+				ORDER BY (to_jsonb(h)->>'hist_tanggal')::timestamp DESC, COALESCE(NULLIF(to_jsonb(h)->>'hist_staturut', '')::int, 0) DESC
 			`, statSelect, reasonSelect, statJoin, reasonJoin)
 
-			_ = matchedDB.Raw(histSQL, resolvedResi, rawInput).Scan(&histRows).Error
+			if errHist := matchedDB.Raw(histSQL, resolvedResi, rawInput).Scan(&histRows).Error; errHist != nil {
+				fmt.Printf("[PUBLIC-TRACKING HIST ERROR] %v\n", errHist)
+			}
 		}
 	}
 
