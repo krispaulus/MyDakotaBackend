@@ -79,6 +79,7 @@ func main() {
 	{
 		api.POST("/login", handler.LoginHandler)
 		api.GET("/public/login-banner", handler.GetLoginBannerHandler)
+		api.GET("/public/track-resi", handler.PublicTrackResiHandler)
 		api.POST("/request-otp", handler.RequestOTPHandler)
 		api.POST("/verify-otp", handler.VerifyAndSaveEmailHandler)
 		api.GET("/health", handler.HealthHandler)
