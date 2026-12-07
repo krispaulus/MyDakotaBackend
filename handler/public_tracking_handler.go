@@ -83,49 +83,150 @@ func PublicTrackResiHandler(c *gin.Context) {
 		"C": "PT. DAKOTA LOGISTIK INDONESIA (DLI)",
 	}
 
-	type BttInfo struct {
-		BtttID          string `gorm:"column:bttt_id"`
-		BtttTanggal     string `gorm:"column:bttt_tanggal"`
-		BtttAktifYN     string `gorm:"column:bttt_aktifyn"`
-		AsalName        string `gorm:"column:asal_name"`
-		AsalKota        string `gorm:"column:asal_kota"`
-		TujuanNama      string `gorm:"column:tujuan_nama"`
-		TujuanAlamat    string `gorm:"column:tujuan_alamat"`
-		TujuanKota      string `gorm:"column:tujuan_kota"`
-		TujuanKelurahan string `gorm:"column:tujuan_kelurahan"`
-		TujuanKecamatan string `gorm:"column:tujuan_kecamatan"`
-		JmlUnit         int    `gorm:"column:jml_unit"`
-		Berat           string `gorm:"column:berat"`
-		NoSuratJalan    string `gorm:"column:no_surat_jalan"`
-		AgenAsalNama    string `gorm:"column:agen_asal_nama"`
-		AgenAsalPhone1  string `gorm:"column:agen_asal_phone1"`
-		AgenAsalPhone2  string `gorm:"column:agen_asal_phone2"`
-		AgenAsalPhone3  string `gorm:"column:agen_asal_phone3"`
-	}
-
-	var foundBtt *BttInfo
+	var foundBtt map[string]interface{}
 	var matchedDB *gorm.DB
 	matchedPT := "C"
 	resolvedResi := rawInput
 
-	// 2. Cari BTT di database PT kandidat (BTTT_ID maupun BTTT_NoSuratJalan)
-	if testDB, ok := db.ResolveDB("C"); ok && testDB != nil {
-		var currentDB, currentAddr string
-		testDB.Raw("SELECT current_database(), COALESCE(inet_server_addr()::text, 'localhost')").Row().Scan(&currentDB, &currentAddr)
-		fmt.Printf("[DEBUG TRACKING DB C] Host=%s | Database=%s\n", currentAddr, currentDB)
-	}
-
+	// 2. Cari BTT di database PT kandidat + Hitung Estimasi Sampai, Tgl Sampai di Dakota, Tgl Dikirim, & Tgl Diterima
 	for _, pt := range ptCandidates {
 		database, ok := db.ResolveDB(pt)
 		if !ok || database == nil {
 			continue
 		}
 
-		var info BttInfo
-		err := database.Raw(`
+		var hasLspbTbl, hasLeadTbl, hasLiburTbl, hasServTbl *string
+		_ = database.Raw("SELECT to_regclass('public.opr_t_transportlspb')").Scan(&hasLspbTbl).Error
+		_ = database.Raw("SELECT to_regclass('public.opr_t_transportplanningleadtime')").Scan(&hasLeadTbl).Error
+		_ = database.Raw("SELECT to_regclass('public.opr_m_harilibur')").Scan(&hasLiburTbl).Error
+		_ = database.Raw("SELECT to_regclass('public.mkt_m_service')").Scan(&hasServTbl).Error
+
+		lspbJoin := ""
+		tglHandoverExpr := "e.bttt_tanggal::date"
+		tglBerangkatExpr := "''"
+		tglDiterimaExpr := "''"
+		namaPenerimaExpr := "''"
+		ketLspbExpr := "''"
+
+		if hasLspbTbl != nil && *hasLspbTbl != "" {
+			lspbJoin = `
+				LEFT JOIN LATERAL (
+					SELECT
+						t.tanggal_handover,
+						t.tanggal_berangkat,
+						t.tanggal_diterima,
+						t.nama_penerima,
+						t.keterangan,
+						t.customerid
+					FROM public.opr_t_transportlspb t
+					WHERE UPPER(TRIM(COALESCE(t.nomorbtt, ''))) = UPPER(TRIM(e.bttt_id))
+					   OR (COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', '') <> '' AND UPPER(TRIM(COALESCE(t.dn_od_sj, ''))) = UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))))
+					ORDER BY t.tanggal_diterima DESC NULLS LAST, t.tanggal_berangkat DESC NULLS LAST
+					LIMIT 1
+				) l ON TRUE
+			`
+			tglHandoverExpr = `COALESCE(
+				e.bttt_tanggal::date,
+				CASE
+					WHEN l.tanggal_handover::text LIKE '%/%/%' THEN TO_DATE(SPLIT_PART(l.tanggal_handover::text, ' ', 1), 'MM/DD/YYYY')
+					WHEN NULLIF(SPLIT_PART(COALESCE(l.tanggal_handover::text, ''), ' ', 1), '') IS NOT NULL THEN SPLIT_PART(l.tanggal_handover::text, ' ', 1)::date
+					ELSE NULL
+				END
+			)`
+			tglBerangkatExpr = `COALESCE(
+				CASE
+					WHEN l.tanggal_berangkat::text LIKE '%/%/%' THEN TO_CHAR(TO_DATE(SPLIT_PART(l.tanggal_berangkat::text, ' ', 1), 'MM/DD/YYYY'), 'DD/MM/YYYY')
+					WHEN NULLIF(SPLIT_PART(COALESCE(l.tanggal_berangkat::text, ''), ' ', 1), '') IS NOT NULL THEN TO_CHAR(SPLIT_PART(l.tanggal_berangkat::text, ' ', 1)::date, 'DD/MM/YYYY')
+					ELSE ''
+				END, ''
+			)`
+			tglDiterimaExpr = `COALESCE(
+				CASE
+					WHEN l.tanggal_diterima::text LIKE '%/%/%' THEN TO_CHAR(TO_DATE(SPLIT_PART(l.tanggal_diterima::text, ' ', 1), 'MM/DD/YYYY'), 'DD/MM/YYYY')
+					WHEN NULLIF(SPLIT_PART(COALESCE(l.tanggal_diterima::text, ''), ' ', 1), '') IS NOT NULL THEN TO_CHAR(SPLIT_PART(l.tanggal_diterima::text, ' ', 1)::date, 'DD/MM/YYYY')
+					ELSE ''
+				END, ''
+			)`
+			namaPenerimaExpr = `COALESCE(TRIM(l.nama_penerima), '')`
+			ketLspbExpr = `COALESCE(TRIM(l.keterangan), '')`
+		}
+
+		servJoin := ""
+		servNameExpr := "'DARAT'"
+		if hasServTbl != nil && *hasServTbl != "" {
+			servJoin = `LEFT JOIN public.mkt_m_service s ON s.serv_id::text = COALESCE(to_jsonb(e)->>'bttt_servid', '')`
+			servNameExpr = `UPPER(COALESCE(NULLIF(TRIM(s.serv_name), ''), 'DARAT'))`
+		}
+
+		leadJoin := ""
+		leadDaysExpr := "3" // Fallback default 3 hari kerja jika kota tujuan belum terdaftar di master leadtime
+		if hasLeadTbl != nil && *hasLeadTbl != "" {
+			custMatch := `COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_asalcustid'), ''), '')`
+			if lspbJoin != "" {
+				custMatch = `COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_asalcustid'), ''), TRIM(l.customerid), '')`
+			}
+			leadJoin = fmt.Sprintf(`
+				LEFT JOIN LATERAL (
+					SELECT lt.darat, lt.laut, lt.udara
+					FROM public.opr_t_transportplanningleadtime lt
+					WHERE (lt.customer_id = %s OR %s = '')
+					  AND (
+						  UPPER(lt.kota_tujuan) = UPPER(COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_tujuankota'), ''), ''))
+						  OR UPPER(lt.kabupaten) = UPPER(COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_tujuankota'), ''), ''))
+						  OR REGEXP_REPLACE(UPPER(lt.kota_tujuan), '^(KAB\.|KABUPATEN|KOTA)\s+', '') = REGEXP_REPLACE(UPPER(COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_tujuankota'), ''), '')), '^(KAB\.|KABUPATEN|KOTA)\s+', '')
+					  )
+					ORDER BY
+						CASE WHEN lt.customer_id = %s AND %s <> '' THEN 0 ELSE 1 END ASC,
+						CASE WHEN UPPER(lt.kota_asal) = UPPER(COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_asalkota'), ''), 'BEKASI')) THEN 0 ELSE 1 END ASC
+					LIMIT 1
+				) lt ON TRUE
+			`, custMatch, custMatch, custMatch, custMatch)
+
+			leadDaysExpr = fmt.Sprintf(`
+				CASE
+					WHEN %s = 'LAUT' AND COALESCE(lt.laut, 0) > 0 THEN lt.laut
+					WHEN %s = 'UDARA' AND COALESCE(lt.udara, 0) > 0 THEN lt.udara
+					WHEN COALESCE(lt.darat, 0) > 0 THEN lt.darat
+					ELSE GREATEST(COALESCE(lt.darat, 0), COALESCE(lt.laut, 0), COALESCE(lt.udara, 0), 3)
+				END
+			`, servNameExpr, servNameExpr)
+		}
+
+		liburCondition := ""
+		if hasLiburTbl != nil && *hasLiburTbl != "" {
+			liburCondition = `AND NOT EXISTS (SELECT 1 FROM public.opr_m_harilibur hl WHERE hl.tanggal = gs::date)`
+		}
+
+		estimasiExpr := fmt.Sprintf(`
+			CASE
+				WHEN %s IS NULL THEN ''
+				ELSE TO_CHAR(COALESCE((
+					SELECT gs::date
+					FROM generate_series(
+						%s + 1,
+						%s + ((%s) * 3) + 15,
+						'1 day'::interval
+					) gs
+					WHERE EXTRACT(ISODOW FROM gs) NOT IN (6, 7)
+					  %s
+					ORDER BY gs ASC
+					OFFSET GREATEST((%s) - 1, 0)
+					LIMIT 1
+				), %s + (%s)), 'DD/MM/YYYY')
+			END
+		`, tglHandoverExpr, tglHandoverExpr, tglHandoverExpr, leadDaysExpr, liburCondition, leadDaysExpr, tglHandoverExpr, leadDaysExpr)
+
+		queryBtt := fmt.Sprintf(`
 			SELECT
 				TRIM(e.bttt_id) AS bttt_id,
 				COALESCE(TO_CHAR(e.bttt_tanggal, 'DD/MM/YYYY HH24:MI'), '-') AS bttt_tanggal,
+				COALESCE(TO_CHAR(%s, 'DD/MM/YYYY'), '-') AS tgl_sampai_dakota,
+				%s AS tgl_dikirim,
+				%s AS estimasi_tiba,
+				%s AS tgl_diterima,
+				%s AS nama_penerima,
+				%s AS ket_lspb,
+				%s AS service_name,
 				UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_aktifyn', 'Y'))) AS bttt_aktifyn,
 				COALESCE(to_jsonb(e)->>'bttt_asalname', '-') AS asal_name,
 				COALESCE(to_jsonb(e)->>'bttt_asalkota', '-') AS asal_kota,
@@ -144,15 +245,27 @@ func PublicTrackResiHandler(c *gin.Context) {
 			FROM public.mkt_t_econote e
 			LEFT JOIN public.glb_m_agen a
 				ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(to_jsonb(e)->>'bttt_asalagenid', '')), 3, '0')
+			%s
+			%s
+			%s
 			WHERE UPPER(TRIM(e.bttt_id)) = ?
 			   OR UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))) = ?
 			ORDER BY CASE WHEN UPPER(TRIM(e.bttt_id)) = ? THEN 0 ELSE 1 END ASC
 			LIMIT 1
-		`, rawInput, rawInput, rawInput).Scan(&info).Error
+		`, tglHandoverExpr, tglBerangkatExpr, estimasiExpr, tglDiterimaExpr, namaPenerimaExpr, ketLspbExpr, servNameExpr, lspbJoin, servJoin, leadJoin)
+
+		var rows []map[string]interface{}
+		err := database.Raw(queryBtt, rawInput, rawInput, rawInput).Scan(&rows).Error
 
 		if err != nil {
-			fmt.Printf("[PUBLIC-TRACKING ERROR PT %s] %v\n", pt, err)
 			continue
+		}
+		if len(rows) > 0 && fmt.Sprintf("%v", rows[0]["bttt_id"]) != "" {
+			foundBtt = rows[0]
+			matchedDB = database
+			matchedPT = pt
+			resolvedResi = strings.TrimSpace(fmt.Sprintf("%v", rows[0]["bttt_id"]))
+			break
 		}
 	}
 
@@ -160,7 +273,7 @@ func PublicTrackResiHandler(c *gin.Context) {
 		matchedDB, _ = db.ResolveDB("C")
 	}
 
-	// 3. Ambil Riwayat Perjalanan dari public.mkt_t_ehistory secara aman (cek keberadaan tabel opsional)
+	// 3. Ambil Riwayat Perjalanan dari public.mkt_t_ehistory secara aman
 	type HistRow struct {
 		HistBTTID      string `gorm:"column:hist_bttid"`
 		HistTanggal    string `gorm:"column:hist_tanggal"`
@@ -221,9 +334,7 @@ func PublicTrackResiHandler(c *gin.Context) {
 				ORDER BY (to_jsonb(h)->>'hist_tanggal')::timestamp DESC, COALESCE(NULLIF(to_jsonb(h)->>'hist_staturut', '')::int, 0) DESC
 			`, statSelect, reasonSelect, statJoin, reasonJoin)
 
-			if errHist := matchedDB.Raw(histSQL, resolvedResi, rawInput).Scan(&histRows).Error; errHist != nil {
-				fmt.Printf("[PUBLIC-TRACKING HIST ERROR] %v\n", errHist)
-			}
+			_ = matchedDB.Raw(histSQL, resolvedResi, rawInput).Scan(&histRows).Error
 		}
 	}
 
@@ -245,23 +356,36 @@ func PublicTrackResiHandler(c *gin.Context) {
 		IsDelivered bool   `json:"is_delivered"`
 	}
 
+	getStr := func(m map[string]interface{}, key string) string {
+		if m == nil {
+			return ""
+		}
+		if v, ok := m[key]; ok && v != nil {
+			s := strings.TrimSpace(fmt.Sprintf("%v", v))
+			if s != "<nil>" {
+				return s
+			}
+		}
+		return ""
+	}
+
 	ptLabel := ptNameMap[matchedPT]
 	alamatTujuanStr := ""
 	if foundBtt != nil {
 		var parts []string
-		if strings.TrimSpace(foundBtt.TujuanAlamat) != "" {
-			parts = append(parts, strings.TrimSpace(foundBtt.TujuanAlamat))
-		}
-		if strings.TrimSpace(foundBtt.TujuanKota) != "" {
-			parts = append(parts, strings.TrimSpace(foundBtt.TujuanKota))
-		}
-		if strings.TrimSpace(foundBtt.TujuanKelurahan) != "" {
-			parts = append(parts, strings.TrimSpace(foundBtt.TujuanKelurahan))
+		for _, k := range []string{"tujuan_alamat", "tujuan_kota", "tujuan_kelurahan"} {
+			if val := getStr(foundBtt, k); val != "" {
+				parts = append(parts, val)
+			}
 		}
 		alamatTujuanStr = strings.Join(parts, ", ")
 	}
 
 	var timeline []TimelineItem
+	hasStat0 := false
+	hasStatDepart := false
+	hasStatDelivered := false
+
 	for _, r := range histRows {
 		baseStatKet := strings.TrimSpace(r.StatKeterangan)
 		if baseStatKet == "" {
@@ -274,11 +398,13 @@ func PublicTrackResiHandler(c *gin.Context) {
 
 		switch r.HistStatUrut {
 		case 0:
+			hasStat0 = true
 			ket = strings.TrimSpace(fmt.Sprintf("%s %s, %s", baseStatKet, r.AgenNama, ptLabel))
 			if alamatTujuanStr != "" {
 				ket += ". Untuk Tujuan : " + alamatTujuanStr
 			}
 		case 1, 3, 4:
+			hasStatDepart = true
 			hk := strings.TrimSpace(r.HistKet)
 			if len(hk) > 15 {
 				prefixKet := strings.TrimSpace(hk[:len(hk)-15])
@@ -303,10 +429,12 @@ func PublicTrackResiHandler(c *gin.Context) {
 		case 15, 16:
 			ket = baseStatKet
 		case 299:
+			hasStatDelivered = true
 			ket = strings.TrimSpace(fmt.Sprintf("%s %s", baseStatKet, r.HistKet))
 			posisi = "DITERIMA"
 			isDelivered = true
 		case 300:
+			hasStatDelivered = true
 			ket = strings.TrimSpace(fmt.Sprintf("%s %s", baseStatKet, r.HistKet))
 			posisi = "DIAMBIL SENDIRI"
 			isDelivered = true
@@ -324,36 +452,105 @@ func PublicTrackResiHandler(c *gin.Context) {
 		})
 	}
 
-	// Jika BTT baru dibuat (belum ada record di mkt_t_ehistory), tampilkan status awal dari mkt_t_econote
-	if len(timeline) == 0 && foundBtt != nil {
-		ketAwal := fmt.Sprintf("Barang diterima di loket %s, %s", foundBtt.AgenAsalNama, ptLabel)
-		if alamatTujuanStr != "" {
-			ketAwal += ". Untuk Tujuan : " + alamatTujuanStr
+	// Lengkapi milestone otomatis dari econote & LSPB jika mkt_t_ehistory belum mencatat tahapan tersebut
+	if foundBtt != nil {
+		var autoItems []TimelineItem
+
+		// 1) Milestone Diterima Penerima (dari opr_t_transportlspb)
+		tglDiterima := getStr(foundBtt, "tgl_diterima")
+		namaPenerima := getStr(foundBtt, "nama_penerima")
+		if !hasStatDelivered && tglDiterima != "" {
+			ketTerima := "Paket telah diterima"
+			if namaPenerima != "" {
+				ketTerima += " oleh " + namaPenerima
+			}
+			autoItems = append(autoItems, TimelineItem{
+				Tanggal:     tglDiterima,
+				Jam:         "",
+				StatUrut:    299,
+				Keterangan:  ketTerima,
+				Posisi:      "DITERIMA",
+				IsDelivered: true,
+			})
 		}
-		tglOnly := foundBtt.BtttTanggal
-		jamOnly := ""
-		if spParts := strings.Split(foundBtt.BtttTanggal, " "); len(spParts) == 2 {
-			tglOnly = spParts[0]
-			jamOnly = spParts[1]
+
+		// 2) Milestone Berangkat / Dikirim (dari opr_t_transportlspb)
+		tglDikirim := getStr(foundBtt, "tgl_dikirim")
+		tujuanKota := getStr(foundBtt, "tujuan_kota")
+		if !hasStatDepart && tglDikirim != "" {
+			ketKirim := fmt.Sprintf("Barang berangkat dikirim dari %s menuju %s", getStr(foundBtt, "agen_asal_nama"), tujuanKota)
+			autoItems = append(autoItems, TimelineItem{
+				Tanggal:    tglDikirim,
+				Jam:        "",
+				StatUrut:   4,
+				Keterangan: strings.TrimSpace(ketKirim),
+				Posisi:     "Dalam Perjalanan",
+			})
 		}
-		timeline = append(timeline, TimelineItem{
-			Tanggal:    tglOnly,
-			Jam:        jamOnly,
-			StatUrut:   0,
-			Keterangan: ketAwal,
-			Posisi:     foundBtt.AgenAsalNama,
-		})
+
+		// 3) Milestone Sampai / Diterima di Loket Dakota
+		if !hasStat0 {
+			ketAwal := fmt.Sprintf("Barang sampai & diterima di loket %s, %s", getStr(foundBtt, "agen_asal_nama"), ptLabel)
+			if alamatTujuanStr != "" {
+				ketAwal += ". Untuk Tujuan : " + alamatTujuanStr
+			}
+			btttTgl := getStr(foundBtt, "bttt_tanggal")
+			tglOnly := btttTgl
+			jamOnly := ""
+			if spParts := strings.Split(btttTgl, " "); len(spParts) == 2 {
+				tglOnly = spParts[0]
+				jamOnly = spParts[1]
+			}
+			autoItems = append(autoItems, TimelineItem{
+				Tanggal:    tglOnly,
+				Jam:        jamOnly,
+				StatUrut:   0,
+				Keterangan: ketAwal,
+				Posisi:     getStr(foundBtt, "agen_asal_nama"),
+			})
+		}
+
+		// Gabungkan: milestone terbaru di atas, status diterima loket di paling bawah
+		if len(timeline) == 0 {
+			timeline = autoItems
+		} else {
+			for _, ai := range autoItems {
+				if ai.StatUrut == 0 {
+					timeline = append(timeline, ai)
+				} else if ai.StatUrut == 299 {
+					timeline = append([]TimelineItem{ai}, timeline...)
+				}
+			}
+		}
+
+		// Isi otomatis tgl_dikirim jika kosong tapi ada di ehistory
+		if getStr(foundBtt, "tgl_dikirim") == "" {
+			for _, item := range timeline {
+				if item.StatUrut == 1 || item.StatUrut == 4 {
+					foundBtt["tgl_dikirim"] = item.Tanggal
+					break
+				}
+			}
+		}
+		if getStr(foundBtt, "tgl_diterima") == "" {
+			for _, item := range timeline {
+				if item.IsDelivered {
+					foundBtt["tgl_diterima"] = item.Tanggal
+					break
+				}
+			}
+		}
 	}
 
 	var phones []string
 	agenAsal := ""
 	isActive := true
 	if foundBtt != nil {
-		agenAsal = foundBtt.AgenAsalNama
-		isActive = foundBtt.BtttAktifYN != "N"
-		for _, p := range []string{foundBtt.AgenAsalPhone1, foundBtt.AgenAsalPhone2, foundBtt.AgenAsalPhone3} {
-			if strings.TrimSpace(p) != "" && strings.TrimSpace(p) != "-" {
-				phones = append(phones, strings.TrimSpace(p))
+		agenAsal = getStr(foundBtt, "agen_asal_nama")
+		isActive = getStr(foundBtt, "bttt_aktifyn") != "N"
+		for _, k := range []string{"agen_asal_phone1", "agen_asal_phone2", "agen_asal_phone3"} {
+			if p := getStr(foundBtt, k); p != "" && p != "-" {
+				phones = append(phones, p)
 			}
 		}
 	}
