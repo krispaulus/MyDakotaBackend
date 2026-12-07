@@ -271,6 +271,40 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 	var rejectedRows []TransportPlanningRejectedRow
 	rowIndex := 0
 
+	// Pemetaan indeks kolom dinamis berdasarkan header baris 1
+	colIdx := map[string]int{
+		"tanggal":         1,
+		"dn":              3,
+		"colly":           5,
+		"invoice_req":     7,
+		"consignee":       8,
+		"address":         9,
+		"storagecode":     10,
+		"weight":          11,
+		"volume":          12,
+		"dalam_kota":      13,
+		"up":              14,
+		"telephone":       15,
+		"servid":          16,
+		"layananid":       17,
+		"packing":         18,
+		"isi_kiriman":     19,
+		"keterangan":      20,
+		"kode_kendaraan":  21,
+		"harga":           22,
+		"is_dg":           23,
+		"is_multidrop":    24,
+		"kode_packing":    25,
+		"kodegroupcarter": 26,
+	}
+
+	getCol := func(rec []string, key string) string {
+		if idx, ok := colIdx[key]; ok && idx >= 0 && idx < len(rec) {
+			return strings.TrimSpace(rec[idx])
+		}
+		return ""
+	}
+
 	for {
 		record, err := reader.Read()
 		if err == io.EOF {
@@ -281,118 +315,115 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 		}
 		rowIndex++
 		if rowIndex == 1 {
-			continue // Lewati Header Baris 1
-		}
-
-		invoiceReq := ""
-		if len(record) > 7 {
-			invoiceReq = strings.TrimSpace(record[7])
-		}
-
-		if len(record) < 14 {
+			for idx, h := range record {
+				cleanH := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(h, "\uFEFF")))
+				switch cleanH {
+				case "tanggal", "createdate":
+					colIdx["tanggal"] = idx
+				case "dn":
+					colIdx["dn"] = idx
+				case "colly":
+					colIdx["colly"] = idx
+				case "invoice_req":
+					colIdx["invoice_req"] = idx
+				case "consignee":
+					colIdx["consignee"] = idx
+				case "address":
+					colIdx["address"] = idx
+				case "storagecode":
+					colIdx["storagecode"] = idx
+				case "weight":
+					colIdx["weight"] = idx
+				case "volume":
+					colIdx["volume"] = idx
+				case "dalam kota / luar kota":
+					colIdx["dalam_kota"] = idx
+				case "up":
+					colIdx["up"] = idx
+				case "telephone":
+					colIdx["telephone"] = idx
+				case "servid":
+					colIdx["servid"] = idx
+				case "layananid":
+					colIdx["layananid"] = idx
+				case "packing":
+					colIdx["packing"] = idx
+				case "isi kiriman":
+					colIdx["isi_kiriman"] = idx
+				case "keterangan":
+					colIdx["keterangan"] = idx
+				case "kode_kendaraan":
+					colIdx["kode_kendaraan"] = idx
+				case "harga":
+					colIdx["harga"] = idx
+				case "is_dg":
+					colIdx["is_dg"] = idx
+				case "is_multidrop":
+					colIdx["is_multidrop"] = idx
+				case "kode_packing":
+					colIdx["kode_packing"] = idx
+				case "kodegroupcarter":
+					colIdx["kodegroupcarter"] = idx
+				}
+			}
 			continue
 		}
 
-		consignee := strings.TrimSpace(record[8])
+		//start
+		invoiceReq := getCol(record, "invoice_req")
+		consignee := getCol(record, "consignee")
 		if consignee == "" {
 			continue
 		}
 
-		dn := strings.TrimSpace(record[3])
-		colly := parseInt(record[5])
-		originalAddress := strings.TrimSpace(record[9])
+		dn := getCol(record, "dn")
+		colly := parseInt(getCol(record, "colly"))
+		originalAddress := getCol(record, "address")
 		address := originalAddress
-		rawWeight := parseIndonesianFloat(record[11])
-		rawVolume := parseIndonesianFloat(record[12])
-		dalamKota := strings.ToUpper(strings.TrimSpace(record[13]))
+		rawWeight := parseIndonesianFloat(getCol(record, "weight"))
+		rawVolume := parseIndonesianFloat(getCol(record, "volume"))
+		dalamKota := strings.ToUpper(getCol(record, "dalam_kota"))
 		if dalamKota == "" {
 			dalamKota = "DALAM KOTA"
 		}
 
-		// 🌟 Chargeable Weight per Baris (Sesuai ASP Lawas: Ambil Max lalu bulatkan ke atas per resi jika colly terpisah)
-		// lineWeight := rawWeight
-		// if rawVolume > lineWeight {
-		// 	lineWeight = rawVolume
-		// }
-		// Pembulatan per baris resi
-		// roundedLineWeight := math.Ceil(lineWeight)
-		// if roundedLineWeight <= 0 {
-		// 	roundedLineWeight = 1
-		// }
-		// 🌟 Pembacaan Kolom Tambahan dari CSV
-
-		// Pembacaan Kolom Tambahan dari CSV (Format Baru 27 Kolom)
-		up := ""
-		if len(record) > 14 {
-			up = strings.TrimSpace(record[14])
+		up := getCol(record, "up")
+		telp := getCol(record, "telephone")
+		servID := getCol(record, "servid")
+		if servID == "" {
+			servID = "1"
 		}
-		telp := ""
-		if len(record) > 15 {
-			telp = strings.TrimSpace(record[15])
-		}
-		servID := "1"
-		if len(record) > 16 && strings.TrimSpace(record[16]) != "" {
-			servID = strings.TrimSpace(record[16])
-		}
-		layananID := "R"
-		if len(record) > 17 && strings.TrimSpace(record[17]) != "" {
-			layananID = strings.TrimSpace(record[17])
+		layananID := getCol(record, "layananid")
+		if layananID == "" {
+			layananID = "R"
 		}
 
-		// 1. Ambil StorageCode (Kolom K / index 10) & Validasi invoice_req (Kolom H / index 7)
-		storageCode := ""
-		if len(record) > 10 {
-			storageCode = strings.TrimSpace(record[10])
-		}
+		storageCode := getCol(record, "storagecode")
 		ketDOKembaliAtas := ""
 		if invoiceReq != "" {
 			ketDOKembaliAtas = MapStorageCodeToDOKembali(invoiceReq)
 		}
 
-		// 2. Ambil Biaya Packing dari Kolom S (index 18)
-		packing := 0.0
-		if len(record) > 18 {
-			packing = parseIndonesianFloat(record[18])
-		}
+		packing := parseIndonesianFloat(getCol(record, "packing"))
+		isiKiriman := strings.ToUpper(getCol(record, "isi_kiriman"))
+		keterangan := getCol(record, "keterangan")
+		kodeKendaraan := getCol(record, "kode_kendaraan")
+		harga := parseIndonesianFloat(getCol(record, "harga"))
 
-		// 3. Ambil Isi Kiriman dari Kolom T (index 19)
-		isiKiriman := ""
-		if len(record) > 19 {
-			isiKiriman = strings.ToUpper(strings.TrimSpace(record[19]))
-		}
-
-		// 4. Ambil Keterangan dari Kolom U (index 20)
-		keterangan := ""
-		if len(record) > 20 {
-			keterangan = strings.TrimSpace(record[20])
-		}
-
-		kodeKendaraan := ""
-		if len(record) > 21 {
-			kodeKendaraan = strings.TrimSpace(record[21])
-		}
-		harga := 0.0
-		if len(record) > 22 {
-			harga = parseIndonesianFloat(record[22])
-		}
 		isDG := "N"
-		if len(record) > 23 && strings.ToUpper(strings.TrimSpace(record[23])) == "Y" {
+		if strings.ToUpper(getCol(record, "is_dg")) == "Y" {
 			isDG = "Y"
 		}
 		isMultidrop := "N"
-		if len(record) > 24 {
-			md := strings.ToUpper(strings.TrimSpace(record[24]))
-			if md == "Y" || md == "E" {
-				isMultidrop = md
-			}
+		if md := strings.ToUpper(getCol(record, "is_multidrop")); md == "Y" || md == "E" {
+			isMultidrop = md
 		}
-		kodePacking := ""
-		if len(record) > 25 {
-			kodePacking = strings.TrimSpace(record[25])
-		}
-		kodeGroupCarter := ""
-		if len(record) > 26 {
-			kodeGroupCarter = strings.TrimSpace(record[26])
+		kodePacking := getCol(record, "kode_packing")
+		kodeGroupCarter := getCol(record, "kodegroupcarter")
+		//end
+
+		if len(record) < 14 {
+			continue
 		}
 
 		// Validasi consignee...
@@ -468,6 +499,22 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 					existing.DNList = existing.DNList + ", " + dn
 				}
 			}
+
+			if isiKiriman != "" {
+				if existing.IsiKiriman == "" {
+					existing.IsiKiriman = isiKiriman
+				} else if !strings.Contains(existing.IsiKiriman, isiKiriman) {
+					existing.IsiKiriman = existing.IsiKiriman + ", " + isiKiriman
+				}
+			}
+			if keterangan != "" {
+				if existing.Keterangan == "" {
+					existing.Keterangan = keterangan
+				} else if !strings.Contains(existing.Keterangan, keterangan) {
+					existing.Keterangan = existing.Keterangan + ", " + keterangan
+				}
+			}
+
 		} else {
 			// =========================================================================
 			// 📍 AUTO-LOOKUP WILAYAH BERLAPIS (PRIORITAS 1: MASTER HISTORI MERCK TERBARU)
@@ -559,10 +606,7 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 			}
 
 			// Ambil tanggal dari CSV (Kolom B / index 1)
-			tglCSV := ""
-			if len(record) > 1 {
-				tglCSV = strings.TrimSpace(record[1])
-			}
+			tglCSV := getCol(record, "tanggal")
 
 			newItem := &TransportPlanningGroupedRow{
 				Key:             groupKey,
@@ -651,6 +695,7 @@ func CalculatePreview2(c *gin.Context) {
 	// 1. Cek Duplikasi DN dari Database (Hanya cari DN yang diunggah)
 	mapExistingDN := make(map[string]string)
 	var allDNs []string
+
 	for _, r := range req.Rows {
 		if r.DNList != "" {
 			for _, d := range strings.Split(r.DNList, ",") {
@@ -1288,6 +1333,7 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 
 	savedCount := 0
 	seqPerPrefix := make(map[string]int) // Menyimpan counter urutan BTT per bulan/tahun (misal "001112026C")
+	var createdBTTs []map[string]interface{}
 
 	for _, r := range req.Rows {
 		if r.IsDuplicate {
@@ -1490,6 +1536,73 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 				}
 			}
 		}
+
+		// Ambil info agen asal untuk keperluan cetak langsung
+		var agenInfo struct {
+			AgenNama   string `gorm:"column:agen_nama"`
+			AgenAlamat string `gorm:"column:agen_alamat"`
+			AgenKota   string `gorm:"column:agen_kota"`
+			AgenTelp   string `gorm:"column:agen_telp"`
+		}
+		database.Raw(`
+			SELECT
+				COALESCE(NULLIF(TRIM(agen_nama), ''), 'DLI PUSAT') AS agen_nama,
+				COALESCE(NULLIF(TRIM(agen_alamat), ''), '') AS agen_alamat,
+				COALESCE(NULLIF(TRIM(agen_kota), ''), '') AS agen_kota,
+				COALESCE(NULLIF(TRIM(CONCAT_WS(' / ',
+					NULLIF(TRIM(COALESCE(to_jsonb(a)->>'agen_phone1', to_jsonb(a)->>'agen_telp1', to_jsonb(a)->>'agen_telp', '')), ''),
+					NULLIF(TRIM(COALESCE(to_jsonb(a)->>'agen_phone2', to_jsonb(a)->>'agen_telp2', '')), '')
+				)), ''), '') AS agen_telp
+			FROM public.glb_m_agen a
+			WHERE LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')
+			LIMIT 1
+		`, agenID).Scan(&agenInfo)
+
+		createdBTTs = append(createdBTTs, map[string]interface{}{
+			"id":                  newBTTNo,
+			"bttt_id":             newBTTNo,
+			"tanggal":             tglBTT.Format("2006-01-02 15:04:05"),
+			"bttt_tanggal":        tglBTT.Format("2006-01-02"),
+			"customer_nama":       req.CustomerName,
+			"asal_custid":         req.CustomerID,
+			"asal_name":           req.CustomerName,
+			"asal_alamat":         sender.Alamat1,
+			"asal_kota":           sender.Kota,
+			"asal_telp":           sender.Telp,
+			"asal_agen_id":        agenID,
+			"agen_nama":           agenInfo.AgenNama,
+			"agen_alamat":         agenInfo.AgenAlamat,
+			"agen_kota":           agenInfo.AgenKota,
+			"agen_telp":           agenInfo.AgenTelp,
+			"tujuan_nama":         r.Consignee,
+			"tujuan_alamat":       r.Address,
+			"tujuan_propinsi":     r.Propinsi,
+			"tujuan_kota":         r.Kota,
+			"tujuan_kecamatan":    r.Kecamatan,
+			"tujuan_kelurahan":    r.Kelurahan,
+			"tujuan_kodepos":      r.Kodepos,
+			"tujuan_telp":         r.Telp,
+			"up":                  strings.TrimSpace(r.Up),
+			"no_surat_jalan":      cleanDNList,
+			"keterangan":          strings.TrimSpace(r.Keterangan),
+			"ket_do_kembali":      strings.TrimSpace(r.KetDOKembali),
+			"isi_kiriman":         isiKirimanFinal,
+			"nama_barang":         isiKirimanFinal,
+			"jumlah_koli":         r.TotalColly,
+			"berat":               r.TotalWeight,
+			"berat_volume":        r.TotalVolume,
+			"kubikasi":            r.TotalVolume,
+			"harga":               r.HargaFinal,
+			"biaya_packing":       r.BiayaPacking,
+			"biaya_penerus":       0,
+			"bttt_servid":         r.ServID,
+			"bttt_paketyn":        paketYN,
+			"bttt_charterjnskend": r.KodeKendaraan,
+			"jenis_layanan":       map[bool]string{true: "CHARTER", false: "REGULER"}[paketYN == "N"],
+			"metode_pembayaran":   "KREDIT",
+			"bttt_pembayaran":     "2",
+			"bttt_jenisharga":     "2",
+		})
 		savedCount++
 	}
 
@@ -1499,9 +1612,10 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"status":   "success",
-		"message":  fmt.Sprintf("Berhasil menerbitkan %d BTT ke database!", savedCount),
-		"batch_id": batchID,
+		"status":       "success",
+		"message":      fmt.Sprintf("Berhasil menerbitkan %d BTT ke database!", savedCount),
+		"batch_id":     batchID,
+		"created_btts": createdBTTs,
 	})
 }
 
