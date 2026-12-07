@@ -612,7 +612,28 @@ func GetBTT(c *gin.Context) {
 				ELSE 'CHARTER'
 			END AS jenis_layanan,
 
-			COALESCE(a.agen_nama, '') AS agen_nama,
+			COALESCE(NULLIF(TRIM(a.agen_nama), ''), '') AS agen_nama,
+			COALESCE(NULLIF(TRIM(a.agen_alamat), ''), '') AS agen_alamat,
+			COALESCE(NULLIF(TRIM(a.agen_kota), ''), '') AS agen_kota,
+			COALESCE(
+				NULLIF(TRIM(CONCAT_WS(' / ',
+					NULLIF(TRIM(COALESCE(
+						to_jsonb(a)->>'agen_phone1',
+						to_jsonb(a)->>'agen_telp1',
+						to_jsonb(a)->>'agen_telp',
+						to_jsonb(a)->>'agen_phone',
+						''
+					)), ''),
+					NULLIF(TRIM(COALESCE(
+						to_jsonb(a)->>'agen_phone2',
+						to_jsonb(a)->>'agen_telp2',
+						''
+					)), '')
+				)), ''),
+				''
+			) AS agen_telp,
+
+
 			COALESCE(e.bttt_asalagenid, '') AS asal_agen_id,
 			TRIM(COALESCE(e.bttt_servid::varchar, '')) AS bttt_servid,
 			UPPER(TRIM(COALESCE(s.serv_name, ''))) AS bttt_via,
@@ -624,7 +645,7 @@ func GetBTT(c *gin.Context) {
 			END AS status_label
 		`).
 		Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(c.cust_id::varchar) = TRIM(e.bttt_asalcustid::varchar)").
-		Joins("LEFT JOIN public.glb_m_agen a ON TRIM(a.agen_id::varchar) = TRIM(e.bttt_asalagenid::varchar)").
+		Joins("LEFT JOIN public.glb_m_agen a ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(NULLIF(TRIM(e.bttt_asalagenid::varchar), ''), LEFT(TRIM(e.bttt_id::varchar), 3))), 3, '0')").
 		Joins("LEFT JOIN public.glb_m_agen a2 ON TRIM(a2.agen_id::varchar) = TRIM(e.bttt_tujuanagenid::varchar)").
 		Joins("LEFT JOIN public.pck_t_packing p ON TRIM(p.pck_id::varchar) = TRIM(e.bttt_packingid::varchar)").
 		Joins("LEFT JOIN public.mkt_m_service s ON TRIM(s.serv_id::varchar) = TRIM(e.bttt_servid::varchar)")
