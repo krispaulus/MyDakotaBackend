@@ -1029,7 +1029,8 @@ func SendEmailKembaliSJ(c *gin.Context) {
 	msgBuf.WriteString(fmt.Sprintf("--%s\r\n", boundary))
 	msgBuf.WriteString("Content-Type: text/html; charset=\"UTF-8\"\r\n")
 	msgBuf.WriteString("Content-Transfer-Encoding: 8bit\r\n\r\n")
-	msgBuf.WriteString(htmlBody + "\r\n\r\n")
+	msgBuf.WriteString(htmlBody)
+	msgBuf.WriteString("\r\n\r\n")
 
 	// Part 2: Attachment Excel (Base64 terlipat rapi per 76 karakter sesuai standar RFC 2045)
 	msgBuf.WriteString(fmt.Sprintf("--%s\r\n", boundary))
@@ -1043,7 +1044,8 @@ func SendEmailKembaliSJ(c *gin.Context) {
 		if end > len(encodedExcel) {
 			end = len(encodedExcel)
 		}
-		msgBuf.WriteString(encodedExcel[i:end] + "\r\n")
+		msgBuf.WriteString(encodedExcel[i:end])
+		msgBuf.WriteString("\r\n")
 	}
 	msgBuf.WriteString(fmt.Sprintf("\r\n--%s--\r\n", boundary))
 
