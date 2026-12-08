@@ -12,14 +12,13 @@ import (
 )
 
 // =========================================================================
-// 🔍 1. ENDPOINT AJAX PREVIEW: DETEKSI DOKUMEN & MULTI-DB CHECKER
+// 🔍 1. ENDPOINT AJAX PREVIEW: DETEKSI DOKUMEN & MULTI-DB CHECKER (get-DetailSP.asp)
 // =========================================================================
 func GetDetailSPNaik(c *gin.Context) {
-	// Ambil tenant active dari token context
 	ptID, _ := c.Get("pt_id")
 	currentTenant := fmt.Sprintf("%v", ptID)
 	if currentTenant == "<nil>" || currentTenant == "" {
-		currentTenant = "A"
+		currentTenant = "C"
 	}
 
 	spID := strings.ToUpper(strings.TrimSpace(c.Query("sp_id")))
@@ -28,69 +27,80 @@ func GetDetailSPNaik(c *gin.Context) {
 		return
 	}
 
-	// 🎯 ATURAN BISNIS 8.1 & 8.2: Identifikasi Database Asal via Karakter ke-2 Nomor SP
-	dbCode := string(spID[1]) // Misal: S'D'BS... atau S'A'BS...
+	// Identifikasi Database Asal via Karakter ke-2 Nomor SP (A=DBS, B=DLB, C=DLI)
+	dbCode := string(spID[1])
 	var targetDB string
-
 	switch dbCode {
 	case "A":
-		targetDB = "A" // dbs
+		targetDB = "A"
 	case "B":
-		targetDB = "B" // dlb
+		targetDB = "B"
 	case "C":
-		targetDB = "C" // logistik
+		targetDB = "C"
 	default:
-		targetDB = currentTenant // Fallback ke tenant saat ini
+		targetDB = currentTenant
 	}
 
-	// Koneksi ke Database Asal Dokumen SP
 	sourceDatabase, ok := db.ResolveDB(targetDB)
 	if !ok {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal terhubung ke database asal SP: " + targetDB})
 		return
 	}
 
-	// Koneksi ke Database Tenant saat ini (Penerima) untuk cek proteksi lokal
 	currentDatabase, _ := db.ResolveDB(currentTenant)
 
-	// Ambil Informasi Header SP Naik dari Database Asal
+	// 1. Ambil Header SP Naik dari Database Asal
 	var headerSP map[string]interface{}
-	sourceDatabase.Table("public.opr_t_esp_terima").
-		Select("spt_eid, spt_asalagenid, spt_tujuanagenid, spt_nomobil, spt_namasopir, spt_surattugas, spt_transityn").
-		Where("spt_eid = ? AND spt_aktifyn = 'Y'", spID).
-		Take(&headerSP)
+	sourceDatabase.Raw(`
+		SELECT 
+			TRIM(h.spt_eid) AS spt_eid,
+			TRIM(h.spt_asalagenid) AS spt_asalagenid,
+			COALESCE(a1.agen_nama, h.spt_asalagenid, '-') AS cabang_pengirim,
+			TRIM(h.spt_tujuanagenid) AS spt_tujuanagenid,
+			COALESCE(a2.agen_nama, h.spt_tujuanagenid, '-') AS tujuan_pengiriman,
+			TO_CHAR(h.spt_tanggal::timestamp, 'YYYY-MM-DD') AS tgl_berangkat,
+			COALESCE(h.spt_nomobil, '-') AS spt_nomobil,
+			COALESCE(k.kry_nama, h.spt_namasopir, '-') AS spt_namasopir,
+			COALESCE(h.spt_surattugas, '-') AS spt_surattugas,
+			COALESCE(h.spt_transityn, 'N') AS spt_transityn,
+			COALESCE(h.spt_boronganyn, 'N') AS spt_boronganyn
+		FROM public.opr_t_esp_terima h
+		LEFT JOIN public.glb_m_agen a1 ON TRIM(a1.agen_id::varchar) = TRIM(h.spt_asalagenid::varchar)
+		LEFT JOIN public.glb_m_agen a2 ON TRIM(a2.agen_id::varchar) = TRIM(h.spt_tujuanagenid::varchar)
+		LEFT JOIN public.hrd_m_karyawan k ON TRIM(k.kry_nip::varchar) = TRIM(h.spt_nipsopir::varchar)
+		WHERE TRIM(h.spt_eid) = TRIM(?) AND COALESCE(h.spt_aktifyn, 'Y') = 'Y'
+		LIMIT 1
+	`, spID).Scan(&headerSP)
 
 	if len(headerSP) == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Dokumen SP Naik tidak ditemukan di cluster database kargo!"})
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": fmt.Sprintf("Dokumen SP [%s] tidak ditemukan atau belum diproses!", spID)})
 		return
 	}
 
-	// Ambil Rincian Baris Resi BTT dari Database Asal
+	// 2. Ambil Rincian Baris Resi BTT dari Database Asal
 	var detailsBTT []map[string]interface{}
 	sourceDatabase.Table("public.opr_t_esp_terimadetil").
-		Select("sptd_bttid AS btt_id").
-		Where("sptd_esptid = ?", spID).
+		Select("TRIM(sptd_bttid) AS btt_id, COALESCE(sptd_jml, 1) AS jml_berangkat").
+		Where("TRIM(sptd_esptid) = TRIM(?)", spID).
 		Find(&detailsBTT)
 
-	// 🎯 ATURAN BISNIS 8.3: Filter Proteksi dengan Tabel Berita Acara Barang Lebih (BBL)
+	// 3. Filter Proteksi dengan Tabel BBL (opr_t_ebbl)
 	var finalBTTList []map[string]interface{}
 	for _, btt := range detailsBTT {
-		bttID := fmt.Sprintf("%v", btt["btt_id"])
+		bttID := strings.TrimSpace(fmt.Sprintf("%v", btt["btt_id"]))
 
 		var isBBLCount int64
 		currentDatabase.Table("public.opr_t_ebbl").
-			Where("bbl_bttid = ? AND bbl_aktifyn = 'Y' AND bbl_terimayn = 'Y'", bttID).
+			Where("TRIM(bbl_bttid) = ? AND COALESCE(bbl_aktifyn, 'Y') = 'Y' AND bbl_terimayn = 'Y'", bttID).
 			Count(&isBBLCount)
 
-		// Jika sudah diproses BBL Terima Y, lewati resi ini dari manifest
 		if isBBLCount > 0 {
 			continue
 		}
 
-		// Cek apakah resi ini sudah pernah di-SP Turun-kan sebelumnya
 		var isAlreadyTurun int64
 		currentDatabase.Table("public.opr_t_esp_turun").
-			Where("sp_eid = ? AND sp_bttid = ? AND sp_aktifyn = 'Y'", spID, bttID).
+			Where("TRIM(sp_eid) = ? AND TRIM(sp_bttid) = ? AND COALESCE(sp_aktifyn, 'Y') = 'Y'", spID, bttID).
 			Count(&isAlreadyTurun)
 
 		btt["sudah_turun"] = isAlreadyTurun > 0
@@ -105,18 +115,22 @@ func GetDetailSPNaik(c *gin.Context) {
 }
 
 // =========================================================================
-// 📥 2. ENDPOINT INITIAL SAVER: COPY MANIFEST KE TABEL SP TURUN
+// 📥 2. ENDPOINT INITIAL SAVER: COPY MANIFEST KE TABEL SP TURUN (p-opr_t_sp_turun_a.asp)
 // =========================================================================
 func SaveInitialSPTurun(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
 	currentTenant := fmt.Sprintf("%v", ptID)
+	if currentTenant == "<nil>" || currentTenant == "" {
+		currentTenant = "C"
+	}
 	currentDatabase, _ := db.ResolveDB(currentTenant)
 
 	type InitialInput struct {
-		SPEID     string   `json:"sp_eid" binding:"required"`
-		AgenID    int      `json:"sp_agenid" binding:"required"`
-		TransitYN string   `json:"spt_transityn"`
-		DaftarBTT []string `json:"daftar_btt" binding:"required"`
+		SPEID      string   `json:"sp_eid" binding:"required"`
+		AgenID     string   `json:"sp_agenid"`
+		TglSPTurun string   `json:"tgl_sp_turun"`
+		TransitYN  string   `json:"spt_transityn"`
+		DaftarBTT  []string `json:"daftar_btt" binding:"required"`
 	}
 
 	var input InitialInput
@@ -126,65 +140,60 @@ func SaveInitialSPTurun(c *gin.Context) {
 	}
 
 	username := "SYSTEM_OPERASIONAL"
-	if claimsVal, exists := c.Get("user_data"); exists {
+	if userCtx, exists := c.Get("username"); exists && fmt.Sprintf("%v", userCtx) != "" && fmt.Sprintf("%v", userCtx) != "<nil>" {
+		username = fmt.Sprintf("%v", userCtx)
+	} else if claimsVal, exists := c.Get("user_data"); exists {
 		if claims, ok := claimsVal.(jwt.MapClaims); ok {
-			if user, ok := claims["username"].(string); ok {
+			if user, ok := claims["username"].(string); ok && user != "" {
 				username = user
 			}
 		}
 	}
 
-	// 🎯 ATURAN BISNIS 8.4: Tentukan status urut tracking eHistory (2 = Transit, 6 = Langsung)
-	statusUrutLogistik := 6
-	statusText := "Barang telah tiba di cabang tujuan"
-	if strings.ToUpper(input.TransitYN) == "Y" {
-		statusUrutLogistik = 2
-		statusText = "Barang singgah di cabang transit"
+	agenStr := strings.TrimSpace(input.AgenID)
+	if agenStr == "" || agenStr == "0" {
+		agenStr = "001"
+	} else if len(agenStr) < 3 {
+		agenStr = fmt.Sprintf("%03s", agenStr)
+	}
+
+	loc, _ := time.LoadLocation("Asia/Jakarta")
+	now := time.Now().In(loc)
+	tglTurun := now
+	if strings.TrimSpace(input.TglSPTurun) != "" {
+		if parsed, errT := time.ParseInLocation("2006-01-02", strings.TrimSpace(input.TglSPTurun), loc); errT == nil {
+			tglTurun = time.Date(parsed.Year(), parsed.Month(), parsed.Day(), now.Hour(), now.Minute(), now.Second(), 0, loc)
+		}
 	}
 
 	tx := currentDatabase.Begin()
 
-	for _, bttID := range input.DaftarBTT {
-		// Cek Duplikasi Baris
+	for _, bttRaw := range input.DaftarBTT {
+		bttID := strings.ToUpper(strings.TrimSpace(bttRaw))
+		if bttID == "" {
+			continue
+		}
+
+		// Cek Duplikasi Baris Aktif
 		var existingCount int64
-		tx.Table("public.opr_t_esp_turun").Where("sp_eid = ? AND sp_bttid = ?", input.SPEID, bttID).Count(&existingCount)
+		tx.Table("public.opr_t_esp_turun").
+			Where("TRIM(sp_eid) = TRIM(?) AND TRIM(sp_bttid) = TRIM(?) AND COALESCE(sp_aktifyn, 'Y') = 'Y'", input.SPEID, bttID).
+			Count(&existingCount)
 
 		if existingCount > 0 {
 			continue
 		}
 
-		// 1. Generate Log Tracking ke Database Sentral ehistorydb
-		historyLog := map[string]interface{}{
-			"hist_bttid":      bttID,
-			"hist_tanggal":    time.Now(),
-			"hist_statusurut": statusUrutLogistik,
-			"hist_agenid":     input.AgenID,
-			"hist_updateid":   username,
-			"hist_keterangan": statusText,
-		}
-
-		if err := tx.Table("public.mkt_t_ehistory").Create(&historyLog).Error; err != nil {
-			tx.Rollback()
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menulis log tracking eHistorySentral: " + err.Error()})
-			return
-		}
-
-		// Ambil ID log yang baru saja ter-insert
-		var latestHistID int64
-		tx.Table("public.mkt_t_ehistory").Select("hist_id").Where("hist_bttid = ?", bttID).Order("hist_id DESC").Limit(1).Row().Scan(&latestHistID)
-
-		// 2. Insert ke Tabel Utama SP Turun Lokal Tenant
 		rowTurun := map[string]interface{}{
-			"sp_eid":        input.SPEID,
+			"sp_eid":        strings.ToUpper(strings.TrimSpace(input.SPEID)),
 			"sp_bttid":      bttID,
-			"sp_agenid":     input.AgenID,
-			"sp_tanggal":    time.Now(),
+			"sp_agenid":     agenStr,
+			"sp_tanggal":    tglTurun,
 			"sp_aktifyn":    "Y",
-			"sp_jmlterima":  0, // Awal muatan diset 0, nanti di-update realtime via AJAX
-			"sp_keterangan": "Bongkar muatan berjalan...",
+			"sp_jmlterima":  0,
+			"sp_keterangan": "",
 			"sp_updateid":   username,
-			"sp_updatetime": time.Now(),
-			"sp_histid":     fmt.Sprintf("%d", latestHistID),
+			"sp_updatetime": now,
 		}
 
 		if err := tx.Table("public.opr_t_esp_turun").Create(&rowTurun).Error; err != nil {
@@ -195,11 +204,11 @@ func SaveInitialSPTurun(c *gin.Context) {
 	}
 
 	tx.Commit()
-	c.JSON(http.StatusOK, gin.H{"status": "success", "message": "Manifes SP Turun resmi dibuka. Silakan lakukan pencatatan fisik koli!"})
+	c.JSON(http.StatusOK, gin.H{"status": "success", "message": "Manifes SP Turun resmi dibuka. Silakan sesuaikan jumlah koli diterima!"})
 }
 
 // =========================================================================
-// ⚡ 3. ENDPOINT REAL-TIME AJAX AUTOSAVE: SIMPAN LANGSUNG PER BARIS RESI
+// ⚡ 3. ENDPOINT REAL-TIME AJAX AUTOSAVE (get-ajx-SP_Turun-jml.asp & ket.asp)
 // =========================================================================
 func AutoSaveRowSPTurun(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
@@ -220,17 +229,12 @@ func AutoSaveRowSPTurun(c *gin.Context) {
 	}
 
 	username := "SYSTEM_OPERASIONAL"
-	if claimsVal, exists := c.Get("user_data"); exists {
-		if claims, ok := claimsVal.(jwt.MapClaims); ok {
-			if user, ok := claims["username"].(string); ok {
-				username = user
-			}
-		}
+	if userCtx, exists := c.Get("username"); exists && fmt.Sprintf("%v", userCtx) != "" && fmt.Sprintf("%v", userCtx) != "<nil>" {
+		username = fmt.Sprintf("%v", userCtx)
 	}
 
-	// 🎯 ATURAN BISNIS 8.7: Update Data Secara Instan Langsung ke Kolom Baris Target via AJAX
 	errUpdate := currentDatabase.Table("public.opr_t_esp_turun").
-		Where("sp_eid = ? AND sp_bttid = ?", input.SPEID, input.SPBTTID).
+		Where("TRIM(sp_eid) = TRIM(?) AND TRIM(sp_bttid) = TRIM(?)", input.SPEID, input.SPBTTID).
 		Updates(map[string]interface{}{
 			"sp_jmlterima":  input.SPJmlTerima,
 			"sp_keterangan": input.SPKeterangan,
@@ -239,7 +243,7 @@ func AutoSaveRowSPTurun(c *gin.Context) {
 		}).Error
 
 	if errUpdate != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal auto-save data manifest baris resi: " + errUpdate.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal auto-save baris resi: " + errUpdate.Error()})
 		return
 	}
 
@@ -251,46 +255,23 @@ func AutoSaveRowSPTurun(c *gin.Context) {
 }
 
 // =========================================================================
-// 🔎 4. ENDPOINT HISTORY LISTER: MENAMPILKAN DATA DENGAN QUERY FILTER DYNAMIC
+// 🔎 4. ENDPOINT HISTORY LISTER (opr_t_sp_turun.asp)
 // =========================================================================
 func GetHistorySPTurun(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
 	currentTenant := fmt.Sprintf("%v", ptID)
+	if currentTenant == "<nil>" || currentTenant == "" {
+		currentTenant = "C"
+	}
 	currentDatabase, _ := db.ResolveDB(currentTenant)
 
-	tglAwal := c.Query("tgl_awal")
-	tglAkhir := c.Query("tgl_akhir")
-
-	// Fallback jika parameter tanggal tidak dikirim dari frontend
+	tglAwal := strings.TrimSpace(c.Query("tgl_awal"))
+	tglAkhir := strings.TrimSpace(c.Query("tgl_akhir"))
 	if tglAwal == "" {
 		tglAwal = "2017-01-01"
 	}
 	if tglAkhir == "" {
 		tglAkhir = time.Now().Format("2006-01-02")
-	}
-
-	query := `SELECT
-            t.sp_eid,
-            TO_CHAR(t.sp_tanggal::timestamp, 'YYYY-MM-DD HH24:MI:SS') AS sp_tanggal,
-            t.sp_aktifyn,
-            COUNT(t.sp_bttid) AS jumlah_btt,
-            COALESCE(h.spt_transityn, 'N') AS spt_transityn,
-            COALESCE(a_asal.agen_nama, 'CABANG ASAL') AS cabang_asal_nama,
-            COALESCE(a_tuj.agen_nama, 'CABANG TUJUAN') AS cabang_tujuan_nama
-         FROM public.opr_t_esp_turun AS t 
-         LEFT JOIN public.opr_t_esp_terima h ON t.sp_eid::text = h.spt_eid::text 
-         LEFT JOIN public.glb_m_agen a_asal ON h.spt_asalagenid::text = a_asal.agen_id::text 
-         LEFT JOIN public.glb_m_agen a_tuj ON t.sp_agenid::text = a_tuj.agen_id::text 
-         WHERE t.sp_tanggal::timestamp::date BETWEEN $1 AND $2 
-         GROUP BY t.sp_eid, t.sp_tanggal, t.sp_aktifyn, h.spt_transityn, a_asal.agen_nama, a_tuj.agen_nama 
-         ORDER BY t.sp_tanggal DESC`
-
-	var results []map[string]interface{}
-	err := currentDatabase.Raw(query, tglAwal, tglAkhir).Scan(&results).Error
-
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
-		return
 	}
 
 	whereExtra := ""
@@ -308,100 +289,46 @@ func GetHistorySPTurun(c *gin.Context) {
 		argIdx++
 	}
 	if noBtt := strings.TrimSpace(c.Query("no_btt")); noBtt != "" {
-		whereExtra += fmt.Sprintf(" AND t.sp_bttid ILIKE $%d", argIdx)
+		whereExtra += fmt.Sprintf(" AND UPPER(t.sp_bttid) LIKE UPPER($%d)", argIdx)
 		args = append(args, "%"+noBtt+"%")
 		argIdx++
 	}
 	if noSp := strings.TrimSpace(c.Query("no_sp")); noSp != "" {
-		whereExtra += fmt.Sprintf(" AND t.sp_eid ILIKE $%d", argIdx)
+		whereExtra += fmt.Sprintf(" AND UPPER(t.sp_eid) LIKE UPPER($%d)", argIdx)
 		args = append(args, "%"+noSp+"%")
 		argIdx++
+	}
+
+	query := fmt.Sprintf(`SELECT
+            TRIM(t.sp_eid) AS sp_eid,
+            TO_CHAR(MAX(t.sp_tanggal::timestamp), 'YYYY-MM-DD HH24:MI:SS') AS sp_tanggal,
+            COALESCE(t.sp_aktifyn, 'Y') AS sp_aktifyn,
+            COUNT(DISTINCT t.sp_bttid) AS jumlah_btt,
+            COALESCE(h.spt_transityn, 'N') AS spt_transityn,
+            COALESCE(a_asal.agen_nama, 'CABANG ASAL') AS cabang_asal_nama,
+            COALESCE(a_tuj.agen_nama, 'CABANG TUJUAN') AS cabang_tujuan_nama
+         FROM public.opr_t_esp_turun AS t 
+         LEFT JOIN public.opr_t_esp_terima h ON TRIM(t.sp_eid::text) = TRIM(h.spt_eid::text) 
+         LEFT JOIN public.glb_m_agen a_asal ON TRIM(h.spt_asalagenid::text) = TRIM(a_asal.agen_id::text) 
+         LEFT JOIN public.glb_m_agen a_tuj ON TRIM(t.sp_agenid::text) = TRIM(a_tuj.agen_id::text) 
+         WHERE COALESCE(t.sp_aktifyn, 'Y') = 'Y'
+           AND t.sp_tanggal::timestamp::date BETWEEN $1 AND $2 %s
+         GROUP BY TRIM(t.sp_eid), COALESCE(t.sp_aktifyn, 'Y'), COALESCE(h.spt_transityn, 'N'), COALESCE(a_asal.agen_nama, 'CABANG ASAL'), COALESCE(a_tuj.agen_nama, 'CABANG TUJUAN') 
+         ORDER BY MAX(t.sp_tanggal::timestamp) DESC`, whereExtra)
+
+	var results []map[string]interface{}
+	err := currentDatabase.Raw(query, args...).Scan(&results).Error
+
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+		return
 	}
 
 	c.JSON(http.StatusOK, results)
 }
 
 // =========================================================================
-// 🖨️ ENDPOINT CETAK MANIFEST: AMBIL DETAIL CETAK SURAT PENGANTAR PENGIRIMAN
-// =========================================================================
-func GetPrintSPDetail(c *gin.Context) {
-	ptID, _ := c.Get("pt_id")
-	currentTenant := fmt.Sprintf("%v", ptID)
-	currentDatabase, _ := db.ResolveDB(currentTenant)
-
-	spID := c.Param("id")
-
-	// 1. Ambil Data Header Manifest SP[cite: 8]
-	var header map[string]interface{}
-	headerQuery := `
-		SELECT 
-			l.spt_eid, l.spt_service, l.spt_surattugas, l.spt_notif,
-			TO_CHAR(l.spt_tanggal::timestamp, 'YYYY-MM-DD HH24:MI:SS') AS tanggal_sp,
-			a_asal.agen_nama AS asal_agen, a_asal.agen_kota AS asal_kota, a_asal.agen_alamat AS asal_alamat,
-			a_tujuan.agen_nama AS tujuan_agen, a_tujuan.agen_kota AS tujuan_kota,
-			COALESCE(k_sopir.kry_nama, l.spt_namasopir) AS sopir_nama,
-			COALESCE(l.spt_nomobil, 'N/A') AS no_mobil
-		FROM public.opr_t_esp_terima l
-		LEFT JOIN public.glb_m_agen a_asal ON l.spt_asalagenid::text = a_asal.agen_id::text
-		LEFT JOIN public.glb_m_agen a_tujuan ON l.spt_tujuanagenid::text = a_tujuan.agen_id::text
-		LEFT JOIN public.hrd_m_karyawan k_sopir ON l.spt_nipsopir::text = k_sopir.kry_nip::text
-		WHERE l.spt_eid = $1`
-
-	if err := currentDatabase.Raw(headerQuery, spID).Scan(&header).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal memuat header cetakan: " + err.Error()})
-		return
-	}
-
-	// 2. Ambil Daftar Baris BTT di Dalam Manifest SP Terkait[cite: 8]
-	var items []map[string]interface{}
-	itemsQuery := `
-		SELECT 
-			d.sptd_bttid AS btt_id,
-			COALESCE(c.bttt_nosuratjalan, '-') AS no_surat_jalan,
-			COALESCE(c.bttt_tagihtujuan::numeric, 0) AS nilai_cod,
-			CASE 
-				WHEN c.bttt_pembayaran = 1 THEN 'TUNAI'
-				WHEN c.bttt_pembayaran = 2 THEN 'KREDIT'
-				WHEN c.bttt_pembayaran = 3 THEN 'TAGIH TUJUAN'
-				WHEN c.bttt_pembayaran = 6 THEN 'TRANSFER'
-				ELSE 'N/A'
-			END AS tipe_pembayaran,
-			CASE 
-				WHEN c.bttt_servid = 1 THEN 'Darat'
-				WHEN c.bttt_servid = 2 THEN 'Laut'
-				WHEN c.bttt_servid = 3 THEN 'Udara'
-				ELSE 'N/A'
-			END AS jenis_layanan,
-			COALESCE(c.bttt_asalname, '-') AS nama_pengirim,
-			COALESCE(c.bttt_tujuannama, '-') AS nama_penerima,
-			COALESCE(c.bttt_tujuankota, '-') AS kota_penerima,
-			COALESCE(c.bttt_jmlunit::integer, 0) AS koli,
-			-- Aturan Bisnis: Ambil nilai tertinggi antara berat asli vs berat volume[cite: 8]
-			CASE 
-				WHEN COALESCE(c.bttt_berat::numeric, 0) > COALESCE(c.bttt_beratvol::numeric, 0) THEN COALESCE(c.bttt_berat::numeric, 0)
-				ELSE COALESCE(c.bttt_beratvol::numeric, 0)
-			END AS berat_tertinggi,
-			COALESCE(c.bttt_harga::numeric, 0) + COALESCE(c.bttt_biayapenerus::numeric, 0) AS biaya_kirim
-		FROM public.opr_t_esp_terimadetil d
-		LEFT JOIN public.mkt_t_econote c ON d.sptd_bttid::text = c.bttt_id::text
-		WHERE d.sptd_esptid = $1
-		ORDER BY d.sptd_bttid ASC`
-
-	if err := currentDatabase.Raw(itemsQuery, spID).Scan(&items).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal memuat item cetakan: " + err.Error()})
-		return
-	}
-
-	// 3. Gabungkan Output Response[cite: 8]
-	c.JSON(http.StatusOK, gin.H{
-		"header": header,
-		"items":  items,
-	})
-}
-
-// =========================================================================
-// 📋 5. ENDPOINT DETAIL EDIT SP TURUN (SESUAI FILE ASP LAWAS opr_t_sp_turun_e.asp)
-// GET /operasional/sp-turun/detail?sp_eid=SC0061120260002
+// 📋 5. ENDPOINT DETAIL EDIT SP TURUN (opr_t_sp_turun_e.asp)
 // =========================================================================
 func GetSPTurunDetailEdit(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
@@ -417,7 +344,6 @@ func GetSPTurunDetailEdit(c *gin.Context) {
 		return
 	}
 
-	// Deteksi cluster DB asal SP berdasarkan karakter ke-2 (A=DBS, B=DLB, C=DLI)
 	targetDB := currentTenant
 	if len(spID) >= 2 {
 		switch string(spID[1]) {
@@ -434,11 +360,10 @@ func GetSPTurunDetailEdit(c *gin.Context) {
 		sourceDB = currentDatabase
 	}
 
-	// 1. Ambil Header SP dari DB Asal + Tanggal SP Turun dari lokal
 	var header map[string]interface{}
 	sourceDB.Raw(`
 		SELECT 
-			h.spt_eid AS no_sp,
+			TRIM(h.spt_eid) AS no_sp,
 			COALESCE(a1.agen_nama, h.spt_asalagenid, '-') AS cabang_pengirim,
 			COALESCE(a2.agen_nama, h.spt_tujuanagenid, '-') AS tujuan_pengiriman,
 			TO_CHAR(h.spt_tanggal::timestamp, 'YYYY-MM-DD') AS tgl_berangkat,
@@ -469,22 +394,20 @@ func GetSPTurunDetailEdit(c *gin.Context) {
 		}
 	}
 
-	// Ambil tanggal SP Turun lokal
 	var tglSPTurun string
 	currentDatabase.Raw(`
 		SELECT TO_CHAR(sp_tanggal::timestamp, 'YYYY-MM-DD')
 		FROM public.opr_t_esp_turun
-		WHERE TRIM(sp_eid) = TRIM(?) AND sp_aktifyn = 'Y'
+		WHERE TRIM(sp_eid) = TRIM(?) AND COALESCE(sp_aktifyn, 'Y') = 'Y'
 		ORDER BY sp_tanggal DESC LIMIT 1
 	`, spID).Scan(&tglSPTurun)
 	header["tgl_sp_turun"] = tglSPTurun
 
-	// 2. Ambil daftar resi dari opr_t_esp_turun lokal
 	type TurunRow struct {
-		SpEID        string `gorm:"column:sp_eid" json:"sp_eid"`
-		SpBttID      string `gorm:"column:sp_bttid" json:"no_btt"`
-		SpJmlTerima  int    `gorm:"column:sp_jmlterima" json:"jml_diterima"`
-		SpKeterangan string `gorm:"column:sp_keterangan" json:"keterangan"`
+		SpEID        string `gorm:"column:sp_eid"`
+		SpBttID      string `gorm:"column:sp_bttid"`
+		SpJmlTerima  int    `gorm:"column:sp_jmlterima"`
+		SpKeterangan string `gorm:"column:sp_keterangan"`
 	}
 	var localRows []TurunRow
 	currentDatabase.Raw(`
@@ -494,33 +417,51 @@ func GetSPTurunDetailEdit(c *gin.Context) {
 			COALESCE(sp_jmlterima, 0) AS sp_jmlterima,
 			COALESCE(sp_keterangan, '') AS sp_keterangan
 		FROM public.opr_t_esp_turun
-		WHERE TRIM(sp_eid) = TRIM(?) AND sp_aktifyn = 'Y'
+		WHERE TRIM(sp_eid) = TRIM(?) AND COALESCE(sp_aktifyn, 'Y') = 'Y'
 		ORDER BY sp_bttid ASC
 	`, spID).Scan(&localRows)
 
-	// Lengkapi informasi BTT (Tanggal BTT, Pengirim, Penerima, Jml Asli, Jml Berangkat) dari DB Asal
 	var items []map[string]interface{}
 	for _, r := range localRows {
+		isBDB := len(r.SpBttID) >= 12 && strings.ToUpper(r.SpBttID[9:12]) == "BDB"
 		var bttMeta map[string]interface{}
-		sourceDB.Raw(`
-			SELECT 
-				TO_CHAR(e.bttt_tanggal::timestamp, 'YYYY-MM-DD') AS tgl_btt,
-				COALESCE(NULLIF(TRIM(c.cust_name), ''), NULLIF(TRIM(e.bttt_asalname), ''), 'UMUM') AS pengirim,
-				COALESCE(e.bttt_tujuannama, '-') AS penerima,
-				COALESCE(NULLIF(e.bttt_jmlunit, 0), 1) AS jml_asli,
-				COALESCE(d.sptd_jml, COALESCE(NULLIF(e.bttt_jmlunit, 0), 1)) AS jml_berangkat
-			FROM public.mkt_t_econote e
-			LEFT JOIN public.mkt_m_customer c ON TRIM(c.cust_id::varchar) = TRIM(e.bttt_asalcustid::varchar)
-			LEFT JOIN public.opr_t_esp_terimadetil d ON TRIM(d.sptd_esptid) = TRIM(?) AND TRIM(d.sptd_bttid) = TRIM(e.bttt_id)
-			WHERE TRIM(e.bttt_id) = TRIM(?)
-			LIMIT 1
-		`, spID, r.SpBttID).Scan(&bttMeta)
+
+		if isBDB {
+			sourceDB.Raw(`
+				SELECT 
+					TO_CHAR(bdb_tanggal::timestamp, 'YYYY-MM-DD') AS tgl_btt,
+					COALESCE(bdb_namapengirim, '-') AS pengirim,
+					COALESCE(bdb_tujuannama, '-') || ' (' || COALESCE(bdb_up, '') || ')' AS penerima,
+					COALESCE(NULLIF(bdb_jmlunit, 0), 1) AS jml_asli,
+					COALESCE(NULLIF(bdb_jmlunit, 0), 1) AS jml_berangkat,
+					COALESCE(bdb_ket, '') AS bdb_ket
+				FROM public.mkt_t_ebdb
+				WHERE TRIM(bdb_id) = TRIM(?)
+				LIMIT 1
+			`, r.SpBttID).Scan(&bttMeta)
+		} else {
+			sourceDB.Raw(`
+				SELECT 
+					TO_CHAR(e.bttt_tanggal::timestamp, 'YYYY-MM-DD') AS tgl_btt,
+					COALESCE(NULLIF(TRIM(c.cust_name), ''), NULLIF(TRIM(e.bttt_asalname), ''), 'UMUM') AS pengirim,
+					COALESCE(e.bttt_tujuannama, '-') AS penerima,
+					COALESCE(NULLIF(e.bttt_jmlunit, 0), 1) AS jml_asli,
+					COALESCE(d.sptd_jml, COALESCE(NULLIF(e.bttt_jmlunit, 0), 1)) AS jml_berangkat
+				FROM public.mkt_t_econote e
+				LEFT JOIN public.mkt_m_customer c ON TRIM(c.cust_id::varchar) = TRIM(e.bttt_asalcustid::varchar)
+				LEFT JOIN public.opr_t_esp_terimadetil d ON TRIM(d.sptd_esptid) = TRIM(?) AND TRIM(d.sptd_bttid) = TRIM(e.bttt_id)
+				WHERE TRIM(e.bttt_id) = TRIM(?)
+				LIMIT 1
+			`, spID, r.SpBttID).Scan(&bttMeta)
+		}
 
 		jmlAsli := 1
 		jmlBerangkat := 1
 		tglBtt := "-"
 		pengirim := "-"
 		penerima := "-"
+		ketFinal := r.SpKeterangan
+		jmlTerimaFinal := r.SpJmlTerima
 
 		if len(bttMeta) > 0 {
 			if v, ok := bttMeta["tgl_btt"]; ok && v != nil {
@@ -538,17 +479,24 @@ func GetSPTurunDetailEdit(c *gin.Context) {
 			if v, ok := bttMeta["jml_berangkat"]; ok && v != nil {
 				fmt.Sscanf(fmt.Sprintf("%v", v), "%d", &jmlBerangkat)
 			}
+			if isBDB {
+				jmlTerimaFinal = jmlAsli
+				if v, ok := bttMeta["bdb_ket"]; ok && v != nil {
+					ketFinal = fmt.Sprintf("%v", v)
+				}
+			}
 		}
 
 		items = append(items, map[string]interface{}{
 			"no_btt":        r.SpBttID,
+			"is_bdb":        isBDB,
 			"tgl_btt":       tglBtt,
 			"pengirim":      pengirim,
 			"penerima":      penerima,
 			"jml_asli":      jmlAsli,
 			"jml_berangkat": jmlBerangkat,
-			"jml_diterima":  r.SpJmlTerima,
-			"keterangan":    r.SpKeterangan,
+			"jml_diterima":  jmlTerimaFinal,
+			"keterangan":    ketFinal,
 		})
 	}
 
@@ -560,8 +508,7 @@ func GetSPTurunDetailEdit(c *gin.Context) {
 }
 
 // =========================================================================
-// 🗑️ 6. ENDPOINT HAPUS / NON-AKTIFKAN SP TURUN
-// DELETE /operasional/sp-turun/delete?sp_eid=SC0061120260002
+// 🗑️ 6. ENDPOINT HAPUS / NON-AKTIFKAN SP TURUN (p-opr_t_sp_turun_h.asp)
 // =========================================================================
 func DeleteSPTurun(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
