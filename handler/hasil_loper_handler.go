@@ -424,7 +424,29 @@ func CreateHasilLoper(c *gin.Context) {
 
 	bblID := strings.TrimSpace(req.BBLeID)
 	if bblID == "" {
-		bblID = fmt.Sprintf("BBL%s%s%04d", agenKode, now.Format("200601"), now.Unix()%10000)
+		// Format standar Dakota: BBL + 001 + YYYYMM + 6 digit urut murni angka
+		prefixBBL := fmt.Sprintf("BBL%s%s", agenKode, now.Format("200601")) // Contoh: BBL001202612
+		var maxUrut int
+		database.Raw(`
+			SELECT COALESCE(MAX(
+				CAST(NULLIF(REGEXP_REPLACE(SUBSTR(TRIM(bbl_eid), ?), '[^0-9]', '', 'g'), '') AS BIGINT)
+			), 0)
+			FROM public.opr_t_ebbl
+			WHERE TRIM(bbl_eid) LIKE ?
+		`, len(prefixBBL)+1, prefixBBL+"%").Scan(&maxUrut)
+
+		nextUrut := maxUrut + 1
+		bblID = fmt.Sprintf("%s%06d", prefixBBL, nextUrut)
+
+		// Guard loop anti-duplikasi
+		for {
+			var cnt int64
+			if errCnt := database.Table("public.opr_t_ebbl").Where("TRIM(bbl_eid) = ?", bblID).Count(&cnt).Error; errCnt != nil || cnt == 0 {
+				break
+			}
+			nextUrut++
+			bblID = fmt.Sprintf("%s%06d", prefixBBL, nextUrut)
+		}
 	}
 
 	userStr := fmt.Sprintf("%v", username)
@@ -437,7 +459,12 @@ func CreateHasilLoper(c *gin.Context) {
 		terimaYN = "Y"
 	}
 
-	// 1. Insert ke tabel utama public.opr_t_ebbl
+	reasonIDStr := ""
+	if req.BBLReasonID > 0 {
+		reasonIDStr = strconv.Itoa(req.BBLReasonID)
+	}
+
+	// Insert ke tabel utama public.opr_t_ebbl
 	rowBBL := map[string]interface{}{
 		"bbl_eid":           bblID,
 		"bbl_agenid":        agenKode,
@@ -448,7 +475,7 @@ func CreateHasilLoper(c *gin.Context) {
 		"bbl_penerima":      strings.ToUpper(strings.TrimSpace(req.BBLPenerima)),
 		"bbl_jamditerima":   jam,
 		"bbl_menitditerima": menit,
-		"bbl_reasonid":      req.BBLReasonID,
+		"bbl_reasonid":      reasonIDStr,
 		"bbl_keterangan":    strings.ToUpper(strings.TrimSpace(req.BBLKeterangan)),
 		"bbl_latitude":      strings.TrimSpace(req.BBLLatitude),
 		"bbl_longitude":     strings.TrimSpace(req.BBLLongitude),
@@ -461,22 +488,6 @@ func CreateHasilLoper(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal merekam Hasil Loper: " + err.Error()})
 		return
 	}
-
-	// 2. Catat Log Tracking ke mkt_t_ehistory (Status 8 = Diterima, Status 9 = Gagal Loper)
-	statusUrut := 8
-	ketHist := fmt.Sprintf("Paket diterima oleh %s (%s:%s)", strings.ToUpper(req.BBLPenerima), jam, menit)
-	if terimaYN == "N" {
-		statusUrut = 9
-		ketHist = fmt.Sprintf("Gagal kirim loper: %s", req.BBLKeterangan)
-	}
-	database.Table("public.mkt_t_ehistory").Create(map[string]interface{}{
-		"hist_bttid":      strings.ToUpper(strings.TrimSpace(req.BBLBTTID)),
-		"hist_tanggal":    now,
-		"hist_statusurut": statusUrut,
-		"hist_agenid":     agenKode,
-		"hist_updateid":   userStr,
-		"hist_keterangan": ketHist,
-	})
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -515,12 +526,17 @@ func UpdateHasilLoper(c *gin.Context) {
 		userStr = "OPERASIONAL"
 	}
 
+	reasonIDStr := ""
+	if req.BBLReasonID > 0 {
+		reasonIDStr = strconv.Itoa(req.BBLReasonID)
+	}
+
 	err := database.Table("public.opr_t_ebbl").
 		Where("TRIM(bbl_eid) = TRIM(?)", req.BBLeID).
 		Updates(map[string]interface{}{
 			"bbl_noloper":       strings.ToUpper(strings.TrimSpace(req.BBLNoLoper)),
 			"bbl_penerima":      strings.ToUpper(strings.TrimSpace(req.BBLPenerima)),
-			"bbl_reasonid":      req.BBLReasonID,
+			"bbl_reasonid":      reasonIDStr, // ✅ String / VARCHAR
 			"bbl_keterangan":    strings.ToUpper(strings.TrimSpace(req.BBLKeterangan)),
 			"bbl_jamditerima":   strings.TrimSpace(req.BBLJamDiterima),
 			"bbl_menitditerima": strings.TrimSpace(req.BBLMenitTerima),
@@ -612,10 +628,9 @@ func UploadCSVHasilLoper(c *gin.Context) {
 		if len(record) > 3 {
 			penerima = strings.ToUpper(strings.TrimSpace(record[3]))
 		}
-		reasonID := 0
+		reasonIDStr := ""
 		if len(record) > 4 {
-			cleanR := regexp.MustCompile(`\D`).ReplaceAllString(record[4], "")
-			reasonID, _ = strconv.Atoi(cleanR)
+			reasonIDStr = regexp.MustCompile(`\D`).ReplaceAllString(record[4], "")
 		}
 		ket := ""
 		if len(record) > 5 {
@@ -633,7 +648,7 @@ func UploadCSVHasilLoper(c *gin.Context) {
 			"bbl_penerima":      penerima,
 			"bbl_jamditerima":   now.Format("15"),
 			"bbl_menitditerima": now.Format("04"),
-			"bbl_reasonid":      reasonID,
+			"bbl_reasonid":      reasonIDStr,
 			"bbl_keterangan":    ket,
 			"bbl_aktifyn":       "Y",
 			"bbl_updateid":      userStr,
