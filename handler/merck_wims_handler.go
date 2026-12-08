@@ -332,7 +332,7 @@ func sendMerckWimsEmail(rowCount int, remotePath string, fileName string, csvByt
 	// Bagian 1: Isi Email
 	mailBuf.WriteString(fmt.Sprintf("--%s\r\n", boundary))
 	mailBuf.WriteString("Content-Type: text/plain; charset=utf-8\r\n\r\n")
-	mailBuf.WriteString(bodyText + "\r\n\r\n")
+	fmt.Fprintf(&mailBuf, "%s\r\n\r\n", bodyText)
 
 	// Bagian 2: Attachment dinamis sesuai nama file
 	mailBuf.WriteString(fmt.Sprintf("--%s\r\n", boundary))
@@ -346,7 +346,7 @@ func sendMerckWimsEmail(rowCount int, remotePath string, fileName string, csvByt
 		if end > len(encodedCSV) {
 			end = len(encodedCSV)
 		}
-		mailBuf.WriteString(encodedCSV[i:end] + "\r\n")
+		fmt.Fprintf(&mailBuf, "%s\r\n", encodedCSV[i:end])
 	}
 
 	mailBuf.WriteString(fmt.Sprintf("--%s--\r\n", boundary))

@@ -252,6 +252,14 @@ func main() {
 			authorized.PUT("/operasional/hasil-loper-update", handler.UpdateHasilLoper)
 			authorized.DELETE("/operasional/hasil-loper-delete", handler.DeleteHasilLoper)
 
+			authorized.GET("/operasional/hasil-loper/lookup-btt", handler.LookupBTTForBBL)
+			authorized.GET("/operasional/hasil-loper/by-loper", handler.GetLoperManifestForBBL)
+			authorized.POST("/operasional/hasil-loper/upload-csv", handler.UploadCSVHasilLoper)
+
+			// 🚚 MARKETING / OPERASIONAL: UPLOAD CSV DATA LOPERAN SUPIR
+			authorized.POST("/marketing/hasil-loper/parse-csv", handler.ParseHasilLoperCSV)
+			authorized.POST("/marketing/hasil-loper/save-batch", handler.SaveHasilLoperBatch)
+
 			// 📄 OPERASIONAL: RETUR BTT / BARANG BERMASALAH
 			authorized.GET("/operasional/retur-btt-list", handler.GetListReturBTT)
 			authorized.POST("/operasional/retur-btt-create", handler.CreateReturBTT)
@@ -842,10 +850,6 @@ func main() {
 			// 📑 MARKETING / UPLOAD DN/OJ
 			authorized.GET("/marketing/dn-upload/outstanding", handler.GetDNBelumMasukLSPB)
 			authorized.POST("/marketing/dn-upload/upload", handler.UploadDNCSV)
-
-			// 🚚 MARKETING / OPERASIONAL: UPLOAD CSV DATA LOPERAN SUPIR
-			authorized.POST("/marketing/hasil-loper/parse-csv", handler.ParseHasilLoperCSV)
-			authorized.POST("/marketing/hasil-loper/save-batch", handler.SaveHasilLoperBatch)
 
 			authorized.GET("/settings/operasional", handler.GetSettingOperasionalHandler)
 			authorized.POST("/settings/operasional", handler.SaveSettingOperasionalHandler)
