@@ -1992,12 +1992,16 @@ func GetBTTBarcodeKoli(c *gin.Context) {
 			COALESCE(e.bttt_tujuannama, '') AS bttt_tujuannama,
 			COALESCE(e.bttt_tujuankota, '') AS bttt_tujuankota,
 			COALESCE(e.bttt_tujuanalamat, '') AS bttt_tujuanalamat,
-			COALESCE(e.bttt_asalagenid, '001') AS bttt_asalagenid,
-			COALESCE(a1.agen_nama, 'DLI PUSAT') AS agen_asal,
-			COALESCE(a2.agen_nama, e.bttt_tujuankota, 'DLI PUSAT') AS agen_tujuan
+			COALESCE(NULLIF(TRIM(e.bttt_asalagenid::varchar), ''), LEFT(TRIM(e.bttt_id::varchar), 3), '') AS bttt_asalagenid,
+			COALESCE(NULLIF(TRIM(a1.agen_nama), ''), '') AS agen_asal,
+			COALESCE(NULLIF(TRIM(a2.agen_nama), ''), NULLIF(TRIM(e.bttt_tujuankota), ''), '') AS agen_tujuan
 		`).
-		Joins("LEFT JOIN public.glb_m_agen a1 ON TRIM(a1.agen_id::varchar) = TRIM(e.bttt_asalagenid::varchar)").
-		Joins("LEFT JOIN public.glb_m_agen a2 ON TRIM(a2.agen_id::varchar) = TRIM(e.bttt_tujuanagenid::varchar)").
+		Joins(`LEFT JOIN public.glb_m_agen a1 ON 
+			LPAD(TRIM(a1.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(NULLIF(TRIM(e.bttt_asalagenid::varchar), ''), LEFT(TRIM(e.bttt_id::varchar), 3))), 3, '0')
+			OR LPAD(TRIM(COALESCE(a1.agen_kode::varchar, '')), 3, '0') = LPAD(TRIM(COALESCE(NULLIF(TRIM(e.bttt_asalagenid::varchar), ''), LEFT(TRIM(e.bttt_id::varchar), 3))), 3, '0')`).
+		Joins(`LEFT JOIN public.glb_m_agen a2 ON 
+			LPAD(TRIM(a2.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(e.bttt_tujuanagenid::varchar, '')), 3, '0')
+			OR TRIM(a2.agen_id::varchar) = TRIM(e.bttt_tujuanagenid::varchar)`).
 		Where("TRIM(e.bttt_id) = ?", bttID).
 		Scan(&bttInfo).Error
 
