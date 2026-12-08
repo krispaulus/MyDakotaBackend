@@ -1264,12 +1264,16 @@ func CreateBTT(c *gin.Context) {
 		return
 	}
 
-	for idx := 1; idx <= jmlKoliInt; idx++ {
-		koliID := fmt.Sprintf("%s%04d", cleanStringVal(bttIDStr), idx)
-		database.Table("public.mkt_t_econote_koli_temp").Create(map[string]interface{}{
-			"bttt_id":     cleanStringVal(bttIDStr),
-			"bttt_koliid": koliID,
-		})
+	var koliTempExists *string
+	_ = database.Raw("SELECT to_regclass('public.mkt_t_econote_koli_temp')").Scan(&koliTempExists).Error
+	if koliTempExists != nil && *koliTempExists != "" {
+		for idx := 1; idx <= jmlKoliInt; idx++ {
+			koliID := fmt.Sprintf("%s%04d", cleanStringVal(bttIDStr), idx)
+			database.Table("public.mkt_t_econote_koli_temp").Create(map[string]interface{}{
+				"bttt_id":     cleanStringVal(bttIDStr),
+				"bttt_koliid": koliID,
+			})
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -2032,11 +2036,15 @@ func GetBTTBarcodeKoli(c *gin.Context) {
 	}
 
 	var tempKoliIDs []string
-	database.Table("public.mkt_t_econote_koli_temp").
-		Select("TRIM(bttt_koliid)").
-		Where("TRIM(bttt_id) = ?", bttID).
-		Order("bttt_koliid ASC").
-		Scan(&tempKoliIDs)
+	var koliTempExists *string
+	_ = database.Raw("SELECT to_regclass('public.mkt_t_econote_koli_temp')").Scan(&koliTempExists).Error
+	if koliTempExists != nil && *koliTempExists != "" {
+		database.Table("public.mkt_t_econote_koli_temp").
+			Select("TRIM(bttt_koliid)").
+			Where("TRIM(bttt_id) = ?", bttID).
+			Order("bttt_koliid ASC").
+			Scan(&tempKoliIDs)
+	}
 
 	var items []KoliItem
 	for idx := fromKoli; idx <= toKoli; idx++ {
