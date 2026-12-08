@@ -3,6 +3,7 @@ package handler
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,8 +13,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 🔍 1. LIST DATA PENGISIAN BBM
-func GetIsiBBMList(c *gin.Context) {
+// 1. LIST DATA PENGISIAN BBM
+func GetPengisianBBMList(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
 	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))
 	if !ok {
@@ -43,22 +44,23 @@ func GetIsiBBMList(c *gin.Context) {
 
 	queryStr := fmt.Sprintf(`
 		SELECT 
-			COALESCE(b.bbm_id, '-') AS bbm_id,
+			COALESCE(NULLIF(TRIM(b.bbm_id), ''), '-') AS bbm_id,
 			TO_CHAR(b.bbm_date, 'YYYY-MM-DD HH24:MI:SS') AS bbm_date,
-			COALESCE(b.bbm_kendid, '-') AS bbm_kendid,
+			COALESCE(TRIM(b.bbm_kendid), '-') AS bbm_kendid,
 			COALESCE(b.bbm_km, 0) AS bbm_km,
 			COALESCE(b.bbm_isi, 0) AS bbm_isi,
 			COALESCE(b.bbm_harga, 0) AS bbm_harga,
-			COALESCE(b.bbm_voucherid, '-') AS bbm_voucherid,
-			COALESCE(a.agen_nama, b.bbm_agenid, '-') AS agen_nama,
-			COALESCE(b.bbm_jenis, '-') AS bbm_jenis,
-			COALESCE(b.bbm_lokasipengisian, '-') AS bbm_lokasipengisian,
-			COALESCE(b.bbm_aktifyn, 'Y') AS bbm_aktifyn,
-			CASE WHEN COALESCE(b.bbm_aktifyn, 'Y') = 'Y' THEN 'YA' ELSE 'TIDAK' END AS aktifjd
+			COALESCE(TRIM(b.bbm_voucherid), '-') AS bbm_voucherid,
+			COALESCE(a.agen_nama, TRIM(b.bbm_agenid), '-') AS agen_nama,
+			COALESCE(TRIM(b.bbm_jenis), '-') AS bbm_jenis,
+			COALESCE(TRIM(b.bbm_lokasipengisian), '-') AS bbm_lokasipengisian,
+			COALESCE(TRIM(b.bbm_aktifyn), 'Y') AS bbm_aktifyn,
+			CASE WHEN COALESCE(TRIM(b.bbm_aktifyn), 'Y') = 'Y' THEN 'YA' ELSE 'TIDAK' END AS aktifjd
 		FROM public.opr_t_isibbm b
-		LEFT OUTER JOIN public.glb_m_agen a ON CAST(b.bbm_agenid AS VARCHAR) = CAST(a.agen_id AS VARCHAR)
+		LEFT OUTER JOIN public.glb_m_agen a ON TRIM(b.bbm_agenid::varchar) = TRIM(a.agen_id::varchar)
 		WHERE 1=1 %s
 		ORDER BY b.bbm_date DESC, b.bbm_id DESC
+		LIMIT 500
 	`, filterClause)
 
 	type RawResult struct {
@@ -78,7 +80,7 @@ func GetIsiBBMList(c *gin.Context) {
 
 	var rawList []RawResult
 	if err := database.Raw(queryStr).Scan(&rawList).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal query isi BBM: " + err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal query pengisian BBM: " + err.Error()})
 		return
 	}
 
@@ -89,8 +91,8 @@ func GetIsiBBMList(c *gin.Context) {
 	})
 }
 
-// 💾 2. CREATE PENGISIAN BBM
-func CreateIsiBBM(c *gin.Context) {
+// 2. CREATE PENGISIAN BBM
+func CreatePengisianBBM(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
 	username, _ := c.Get("username")
 	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))
@@ -106,6 +108,44 @@ func CreateIsiBBM(c *gin.Context) {
 	}
 
 	now := time.Now()
+	if strings.TrimSpace(req.BBMAgenID) == "" {
+		if tokenAgen, exists := c.Get("agen_id"); exists && tokenAgen != nil {
+			req.BBMAgenID = strings.TrimSpace(fmt.Sprintf("%v", tokenAgen))
+		}
+	}
+	if strings.TrimSpace(req.BBMAgenID) == "" {
+		req.BBMAgenID = "1"
+	}
+
+	// Auto-generate bbm_id jika kosong: [AGEN_3DIGIT][YYYYMM][URUT_5DIGIT]
+	if strings.TrimSpace(req.BBMID) == "" || strings.TrimSpace(req.BBMID) == "-" {
+		agenNoZero := strings.TrimLeft(strings.TrimSpace(req.BBMAgenID), "0")
+		if agenNoZero == "" {
+			agenNoZero = "1"
+		}
+		agen3 := fmt.Sprintf("%03s", agenNoZero)
+		if len(agen3) > 3 {
+			agen3 = agen3[len(agen3)-3:]
+		}
+		prefix := fmt.Sprintf("%s%s", agen3, now.Format("200601"))
+
+		var lastID string
+		database.Table("public.opr_t_isibbm").
+			Select("TRIM(bbm_id)").
+			Where("bbm_id LIKE ?", prefix+"%").
+			Order("bbm_id DESC").
+			Limit(1).
+			Scan(&lastID)
+
+		nextUrut := 1
+		if len(lastID) > len(prefix) {
+			if num, err := strconv.Atoi(lastID[len(prefix):]); err == nil {
+				nextUrut = num + 1
+			}
+		}
+		req.BBMID = fmt.Sprintf("%s%05d", prefix, nextUrut)
+	}
+
 	if req.BBMDate == "" {
 		req.BBMDate = now.Format("2006-01-02 15:04:05")
 	}
@@ -113,10 +153,6 @@ func CreateIsiBBM(c *gin.Context) {
 	req.BBMUpdateTime = now.Format("2006-01-02 15:04:05")
 	req.BBMUpdateID = fmt.Sprintf("%v", username)
 	req.BBMAktifYN = "Y"
-
-	if req.BBMAgenID == "" {
-		req.BBMAgenID = "1"
-	}
 
 	if err := database.Create(&req).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal merekam transaksi pengisian BBM: " + err.Error()})
@@ -130,8 +166,8 @@ func CreateIsiBBM(c *gin.Context) {
 	})
 }
 
-// ✏️ 3. UPDATE PENGISIAN BBM
-func UpdateIsiBBM(c *gin.Context) {
+// 3. UPDATE PENGISIAN BBM
+func UpdatePengisianBBM(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
 	username, _ := c.Get("username")
 	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))
@@ -160,7 +196,7 @@ func UpdateIsiBBM(c *gin.Context) {
 		    bbm_nipsopir1 = ?, 
 		    bbm_updateid = ?, 
 		    bbm_updatetime = ?
-		WHERE bbm_id = ?
+		WHERE TRIM(bbm_id) = TRIM(?)
 	`
 
 	if err := database.Exec(
@@ -187,8 +223,8 @@ func UpdateIsiBBM(c *gin.Context) {
 	})
 }
 
-// 🗑️ 4. DELETE PENGISIAN BBM
-func DeleteIsiBBM(c *gin.Context) {
+// 4. DELETE PENGISIAN BBM
+func DeletePengisianBBM(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
 	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))
 	if !ok {
@@ -196,13 +232,13 @@ func DeleteIsiBBM(c *gin.Context) {
 		return
 	}
 
-	bbmID := c.Query("bbm_id")
+	bbmID := strings.TrimSpace(c.Query("bbm_id"))
 	if bbmID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Parameter bbm_id wajib diisi"})
 		return
 	}
 
-	deleteSQL := `DELETE FROM public.opr_t_isibbm WHERE bbm_id = ?`
+	deleteSQL := `DELETE FROM public.opr_t_isibbm WHERE TRIM(bbm_id) = TRIM(?)`
 	if err := database.Exec(deleteSQL, bbmID).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menghapus data BBM: " + err.Error()})
 		return

@@ -91,12 +91,19 @@ func getJurnalDB(c *gin.Context) *gorm.DB {
 func GetJurnalListHandler(c *gin.Context) {
 	database := getJurnalDB(c)
 
-	startDate := c.Query("start_date")
-	endDate := c.Query("end_date")
-	cabangNama := c.Query("cabang_nama")
-	tipeJurnal := c.Query("tipe_jurnal")
-	noJurnal := c.Query("no_jurnal")
-	showDeleted := c.Query("show_deleted")
+	startDate := strings.TrimSpace(c.Query("start_date"))
+	endDate := strings.TrimSpace(c.Query("end_date"))
+	cabangNama := strings.TrimSpace(c.Query("cabang_nama"))
+	tipeJurnal := strings.TrimSpace(c.Query("tipe_jurnal"))
+	noJurnal := strings.TrimSpace(c.Query("no_jurnal"))
+	showDeleted := strings.TrimSpace(c.Query("show_deleted"))
+	agenID := strings.TrimSpace(c.Query("agen_id"))
+	if agenID == "" {
+		if tokenAgen, exists := c.Get("agen_id"); exists && tokenAgen != nil {
+			agenID = strings.TrimSpace(fmt.Sprintf("%v", tokenAgen))
+		}
+	}
+
 	pageStr := c.DefaultQuery("page", "1")
 	limitStr := c.DefaultQuery("limit", "500")
 
@@ -110,7 +117,41 @@ func GetJurnalListHandler(c *gin.Context) {
 	}
 	offset := (page - 1) * limit
 
-	// Subquery agregat debet untuk menghindari JOIN perkalian baris
+	// 1. Cek status Pusat/Holding & kode 3 digit cabang dari public.glb_m_agen
+	isPusat := agenID == "" || strings.EqualFold(agenID, "ALL")
+	kodeCabang3 := ""
+	if !isPusat {
+		var agenInfo struct {
+			Kode3   string `gorm:"column:kode3"`
+			IsPusat string `gorm:"column:is_pusat"`
+		}
+		database.Raw(`
+			SELECT 
+				LPAD(TRIM(COALESCE(NULLIF(TRIM(a.agen_kode), ''), a.agen_id::varchar)), 3, '0') AS kode3,
+				CASE 
+					WHEN UPPER(TRIM(COALESCE(to_jsonb(a)->>'agen_pusatyn', ''))) = 'Y' THEN 'Y'
+					WHEN UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%PUSAT%' 
+					     OR UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%HOLDING%' THEN 'Y'
+					ELSE 'N'
+				END AS is_pusat
+			FROM public.glb_m_agen a
+			WHERE TRIM(a.agen_id::varchar) = TRIM(?)
+			   OR TRIM(a.agen_kode::varchar) = TRIM(?)
+			   OR UPPER(TRIM(a.agen_nama)) = UPPER(TRIM(?))
+			LIMIT 1
+		`, agenID, agenID, agenID).Scan(&agenInfo)
+
+		if agenInfo.IsPusat == "Y" {
+			isPusat = true
+		} else if agenInfo.Kode3 != "" {
+			kodeCabang3 = agenInfo.Kode3
+		} else {
+			agenNoZero := strings.TrimLeft(agenID, "0")
+			kodeCabang3 = fmt.Sprintf("%03s", agenNoZero)
+		}
+	}
+
+	// JOIN menggunakan LPAD 3 digit agar '001', '002', '008', dst. cocok dengan agen_id / agen_kode
 	query := database.Table("public.gl_t_jurnalh jh").
 		Select(`
 			jh.tjurh_no, 
@@ -126,7 +167,9 @@ func GetJurnalListHandler(c *gin.Context) {
 				WHERE TRIM(jd.tjurd_tjurhno) = TRIM(jh.tjurh_no)
 			), 0) AS jml
 		`).
-		Joins("LEFT JOIN public.glb_m_agen a ON a.agen_id::varchar = SUBSTRING(jh.tjurh_no FROM 5 FOR 3)").
+		Joins(`LEFT JOIN public.glb_m_agen a ON 
+			LPAD(TRIM(a.agen_id::varchar), 3, '0') = SUBSTRING(TRIM(jh.tjurh_no) FROM 5 FOR 3)
+			OR LPAD(TRIM(COALESCE(a.agen_kode::varchar, '')), 3, '0') = SUBSTRING(TRIM(jh.tjurh_no) FROM 5 FOR 3)`).
 		Where("COALESCE(jh.tjurh_no, '') <> ''")
 
 	if showDeleted != "Y" {
@@ -135,9 +178,17 @@ func GetJurnalListHandler(c *gin.Context) {
 	if startDate != "" && endDate != "" {
 		query = query.Where("jh.tjurh_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")
 	}
-	if cabangNama != "" {
-		query = query.Where("a.agen_nama = ?", cabangNama)
+
+	// 2. Kunci filter cabang jika bukan Pusat/Holding
+	if !isPusat && kodeCabang3 != "" {
+		query = query.Where(`(
+			SUBSTRING(TRIM(jh.tjurh_no) FROM 5 FOR 3) = ?
+			OR UPPER(TRIM(COALESCE(a.agen_nama, ''))) = UPPER(?)
+		)`, kodeCabang3, cabangNama)
+	} else if cabangNama != "" {
+		query = query.Where("UPPER(TRIM(a.agen_nama)) = UPPER(?)", cabangNama)
 	}
+
 	if tipeJurnal != "" {
 		query = query.Where("jh.tjurh_type = ?", tipeJurnal)
 	}
@@ -146,9 +197,7 @@ func GetJurnalListHandler(c *gin.Context) {
 	}
 
 	var totalRecords int64
-	database.Table("public.gl_t_jurnalh jh").
-		Where("COALESCE(jh.tjurh_no, '') <> '' AND COALESCE(jh.tjurh_deleteyn, 'N') = 'N'").
-		Count(&totalRecords)
+	database.Table("(?) AS count_tbl", query).Count(&totalRecords)
 
 	var list []JurnalListModel
 	err := query.Order("jh.tjurh_tanggal DESC, jh.tjurh_no DESC").Limit(limit).Offset(offset).Scan(&list).Error

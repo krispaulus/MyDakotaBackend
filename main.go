@@ -293,7 +293,9 @@ func main() {
 			authorized.DELETE("/operasional/ambil-delete", handler.DeleteAmbil)
 
 			authorized.GET("/marketing/bdb/list", handler.GetBDBListHandler)
-			// authorized.GET("/marketing/monitoring-btt", handler.GetMonitoringBTT)
+			authorized.POST("/marketing/bdb/create", handler.CreateBDBHandler)
+			authorized.PUT("/marketing/bdb/update/:id", handler.UpdateBDBHandler)
+			authorized.DELETE("/marketing/bdb/:id", handler.DeleteBDBHandler)
 
 			authorized.GET("/marketing/monitoring-btt/data", handler.GetMonitoringBtt)
 			authorized.GET("/marketing/monitoring-btt/combo-customer", handler.GetComboCustomerMonitoring)
@@ -461,10 +463,10 @@ func main() {
 			authorized.DELETE("/operasional/inventory-customer-out-delete", handler.DeleteCustomerInventoryOut)
 
 			// 📄 OPERASIONAL: PENGISIAN BBM
-			authorized.GET("/operasional/isibbm-list", handler.GetIsiBBMList)
-			authorized.POST("/operasional/isibbm-create", handler.CreateIsiBBM)
-			authorized.PUT("/operasional/isibbm-update", handler.UpdateIsiBBM)
-			authorized.DELETE("/operasional/isibbm-delete", handler.DeleteIsiBBM)
+			authorized.GET("/operasional/pengisian-bbm/list", handler.GetPengisianBBMList)
+			authorized.POST("/operasional/pengisian-bbm/create", handler.CreatePengisianBBM)
+			authorized.PUT("/operasional/pengisian-bbm/update", handler.UpdatePengisianBBM)
+			authorized.DELETE("/operasional/pengisian-bbm/delete", handler.DeletePengisianBBM)
 
 			// 📄 OPERASIONAL: SURAT TUGAS SUPIR / SURAT JALAN
 			authorized.GET("/operasional/surattugas-list", handler.GetSuratTugasList)
