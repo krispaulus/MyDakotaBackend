@@ -61,7 +61,14 @@ func GetPengisianBBMList(c *gin.Context) {
 			COALESCE(a.agen_nama, TRIM(b.bbm_agenid), '-') AS agen_nama,
 			COALESCE(a.agen_alamat, 'Jl. Wibawa Mukti II No. 8 Jatiasih, Bekasi') AS agen_alamat,
 			COALESCE(a.agen_kota, 'BEKASI KOTA') AS agen_kota,
-			COALESCE(a.agen_phone1, '(021) 8603278') AS agen_phone,
+			COALESCE(NULLIF(TRIM(a.agen_alamat), ''), '') AS agen_alamat,
+			COALESCE(NULLIF(TRIM(a.agen_kota), ''), '') AS agen_kota,
+			COALESCE(
+				NULLIF(TRIM(to_jsonb(a)->>'agen_phone1'), ''),
+				NULLIF(TRIM(to_jsonb(a)->>'agen_telp1'), ''),
+				NULLIF(TRIM(to_jsonb(a)->>'agen_telp'), ''),
+				''
+			) AS agen_phone,
 			COALESCE(TRIM(b.bbm_jenis), 'D') AS bbm_jenis,
 			COALESCE(TRIM(b.bbm_lokasipengisian), '-') AS bbm_lokasipengisian,
 			COALESCE(TRIM(b.bbm_nipsopir1), '') AS bbm_nipsopir1,
@@ -401,9 +408,7 @@ func PostingPengisianBBM(c *gin.Context) {
 		"tjurh_no":         noJurnal,
 		"tjurh_tanggal":    now,
 		"tjurh_keterangan": ketStandard,
-		"tjurh_agenid":     agen3,
 		"tjurh_postyn":     "Y",
-		"tjurh_aktifyn":    "Y",
 		"tjurh_updateid":   username,
 		"tjurh_updatetime": now,
 	}).Error; err != nil {
@@ -526,7 +531,7 @@ func UnpostingPengisianBBM(c *gin.Context) {
 }
 
 // =========================================================================
-// 7. GET DETAIL CETAK JURNAL & KAS KELUAR (gl_t_jurnal_voucher_print & gl_t_cashbank_print)
+// 7. GET DETAIL CETAK JURNAL & KAS KELUAR
 // GET /operasional/pengisian-bbm/print-voucher?cb_id=...&no_jurnal=...
 // =========================================================================
 func GetBBMVoucherPrintDetail(c *gin.Context) {
@@ -545,52 +550,93 @@ func GetBBMVoucherPrintDetail(c *gin.Context) {
 	noJurnal := strings.TrimSpace(c.Query("no_jurnal"))
 
 	var cbHeader map[string]interface{}
-	database.Raw(`
-		SELECT 
-			TRIM(cb.cb_id) AS cb_id,
-			TRIM(cb.cb_nojurnal) AS cb_nojurnal,
-			TO_CHAR(cb.cb_tanggal, 'DD/MM/YYYY') AS cb_tanggal,
-			COALESCE(cb.cb_ket, '') AS cb_ket,
-			COALESCE(cb.cb_total, 0) AS cb_total,
-			COALESCE(cb.cb_pembuat, 'ADMIN') AS cb_pembuat,
-			COALESCE(a.agen_nama, 'DLI PUSAT') AS agen_nama,
-			COALESCE(a.agen_alamat, 'Jl. Wibawa Mukti II No. 8 Jatiasih, Bekasi') AS agen_alamat,
-			COALESCE(a.agen_kota, 'BEKASI KOTA') AS agen_kota,
-			COALESCE(a.agen_phone1, '(021) 8603278 / (021) 86608589') AS agen_phone
-		FROM public.gl_t_cashbank cb
-		LEFT JOIN public.glb_m_agen a ON TRIM(cb.cb_agenid::varchar) = TRIM(a.agen_id::varchar)
-		WHERE TRIM(cb.cb_id) = TRIM(?)
-		LIMIT 1
-	`, cbID).Scan(&cbHeader)
+	if cbID != "" {
+		database.Raw(`
+			SELECT 
+				CASE 
+					WHEN UPPER(?) = 'A' THEN 'DAKOTA BUANA SEMESTA'
+					WHEN UPPER(?) = 'B' THEN 'DAKOTA LINTAS BUANA'
+					ELSE 'DAKOTA LOGISTIK INDONESIA'
+				END AS pt_nama,
+				TRIM(cb.cb_id) AS cb_id,
+				TRIM(cb.cb_nojurnal) AS cb_nojurnal,
+				TO_CHAR(cb.cb_tanggal, 'DD/MM/YYYY') AS cb_tanggal,
+				COALESCE(cb.cb_ket, '') AS cb_ket,
+				COALESCE(cb.cb_total, 0) AS cb_total,
+				COALESCE(cb.cb_pembuat, 'ADMIN') AS cb_pembuat,
+				COALESCE(NULLIF(TRIM(a.agen_nama), ''), '') AS agen_nama,
+				COALESCE(NULLIF(TRIM(a.agen_alamat), ''), '') AS agen_alamat,
+				COALESCE(NULLIF(TRIM(a.agen_kota), ''), '') AS agen_kota,
+				TRIM(BOTH ' / ' FROM CONCAT_WS(' / ',
+					NULLIF(TRIM(to_jsonb(a)->>'agen_phone1'), ''),
+					NULLIF(TRIM(to_jsonb(a)->>'agen_phone2'), ''),
+					NULLIF(TRIM(to_jsonb(a)->>'agen_telp1'), ''),
+					NULLIF(TRIM(to_jsonb(a)->>'agen_telp'), '')
+				)) AS agen_phone
+			FROM public.gl_t_cashbank cb
+			LEFT JOIN public.glb_m_agen a ON TRIM(cb.cb_agenid::varchar) = TRIM(a.agen_id::varchar)
+			WHERE TRIM(cb.cb_id) = TRIM(?)
+			LIMIT 1
+		`, ptStr, ptStr, cbID).Scan(&cbHeader)
+	}
 
-	if noJurnal == "" && cbHeader != nil {
-		noJurnal = fmt.Sprintf("%v", cbHeader["cb_nojurnal"])
+	if noJurnal == "" && len(cbHeader) > 0 && cbHeader["cb_nojurnal"] != nil {
+		noJurnal = strings.TrimSpace(fmt.Sprintf("%v", cbHeader["cb_nojurnal"]))
+	}
+
+	// Fallback jika cbHeader kosong, ambil dari header jurnal (gl_t_jurnalh)
+	if len(cbHeader) == 0 && noJurnal != "" {
+		database.Raw(`
+			SELECT 
+				CASE 
+					WHEN UPPER(?) = 'A' THEN 'DAKOTA BUANA SEMESTA'
+					WHEN UPPER(?) = 'B' THEN 'DAKOTA LINTAS BUANA'
+					ELSE 'DAKOTA LOGISTIK INDONESIA'
+				END AS pt_nama,
+				'' AS cb_id,
+				TRIM(tjurh_no) AS cb_nojurnal,
+				TO_CHAR(tjurh_tanggal, 'DD/MM/YYYY') AS cb_tanggal,
+				COALESCE(tjurh_keterangan, '') AS cb_ket,
+				0 AS cb_total,
+				COALESCE(tjurh_updateid, 'ADMIN') AS cb_pembuat,
+				'' AS agen_nama,
+				'' AS agen_alamat,
+				'' AS agen_kota,
+				'' AS agen_phone
+			FROM public.gl_t_jurnalh
+			WHERE TRIM(tjurh_no) = TRIM(?)
+			LIMIT 1
+		`, ptStr, ptStr, noJurnal).Scan(&cbHeader)
 	}
 
 	var cbDetails []map[string]interface{}
-	database.Raw(`
-		SELECT 
-			COALESCE(cbd_ket, '') AS cbd_ket,
-			COALESCE(cbd_itemid, '') AS cbd_itemid,
-			COALESCE(cbd_hargasatuan, 0) AS cbd_hargasatuan
-		FROM public.gl_t_cashbankdetil
-		WHERE TRIM(cbd_cbid) = TRIM(?)
-	`, cbID).Scan(&cbDetails)
+	if cbID != "" {
+		database.Raw(`
+			SELECT 
+				COALESCE(cbd_ket, '') AS cbd_ket,
+				COALESCE(cbd_itemid, '') AS cbd_itemid,
+				COALESCE(cbd_hargasatuan, 0) AS cbd_hargasatuan
+			FROM public.gl_t_cashbankdetil
+			WHERE TRIM(cbd_cbid) = TRIM(?)
+		`, cbID).Scan(&cbDetails)
+	}
 
 	var jurnalDetails []map[string]interface{}
-	database.Raw(`
-		SELECT 
-			TRIM(d.tjurd_acccode) AS acc_code,
-			COALESCE(TRIM(d.tjurd_agenid), '1') AS cc,
-			COALESCE(ca.ca_name, '') AS acc_name,
-			COALESCE(d.tjurd_keterangan, '') AS keterangan,
-			COALESCE(d.tjurd_debet, 0) AS debet,
-			COALESCE(d.tjurd_kredit, 0) AS kredit
-		FROM public.gl_t_jurnald d
-		LEFT JOIN public.gl_m_chartaccount ca ON TRIM(d.tjurd_acccode) = TRIM(ca.ca_id)
-		WHERE TRIM(d.tjurd_tjurhno) = TRIM(?)
-		ORDER BY d.tjurd_debet ASC, d.tjurd_acccode ASC
-	`, noJurnal).Scan(&jurnalDetails)
+	if noJurnal != "" {
+		database.Raw(`
+			SELECT 
+				TRIM(d.tjurd_acccode) AS acc_code,
+				COALESCE(TRIM(d.tjurd_agenid), '1') AS cc,
+				COALESCE(ca.ca_name, '') AS acc_name,
+				COALESCE(d.tjurd_keterangan, '') AS keterangan,
+				COALESCE(d.tjurd_debet, 0) AS debet,
+				COALESCE(d.tjurd_kredit, 0) AS kredit
+			FROM public.gl_t_jurnald d
+			LEFT JOIN public.gl_m_chartaccount ca ON TRIM(d.tjurd_acccode) = TRIM(ca.ca_id)
+			WHERE TRIM(d.tjurd_tjurhno) = TRIM(?)
+			ORDER BY d.tjurd_debet ASC, d.tjurd_acccode ASC
+		`, noJurnal).Scan(&jurnalDetails)
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":         "success",
