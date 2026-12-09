@@ -11,6 +11,7 @@ import (
 	"dakotagroup/business-insight-be/models"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // =========================================================================
@@ -30,6 +31,15 @@ func GetPengisianBBMList(c *gin.Context) {
 
 	tgla := strings.TrimSpace(c.Query("tgla"))
 	tgle := strings.TrimSpace(c.Query("tgle"))
+	agenID := strings.TrimSpace(c.Query("agen_id"))
+	if agenID == "" {
+		if tokenAgen, exists := c.Get("agen_id"); exists && tokenAgen != nil {
+			val := strings.TrimSpace(fmt.Sprintf("%v", tokenAgen))
+			if val != "" && val != "<nil>" {
+				agenID = val
+			}
+		}
+	}
 	agenNama := strings.TrimSpace(c.Query("agen_nama"))
 	noMobil := strings.TrimSpace(c.Query("no_mobil"))
 	chkTgl := strings.TrimSpace(c.Query("chktgl"))
@@ -40,7 +50,13 @@ func GetPengisianBBMList(c *gin.Context) {
 		filterClause += fmt.Sprintf(` AND CAST(b.bbm_date AS DATE) BETWEEN '%s' AND '%s' `, tgla, tgle)
 	}
 
-	if agenNama != "" {
+	if agenID != "" {
+		agenNoZero := strings.TrimLeft(agenID, "0")
+		if agenNoZero == "" {
+			agenNoZero = "0"
+		}
+		filterClause += fmt.Sprintf(` AND LTRIM(TRIM(b.bbm_agenid::varchar), '0') = '%s' `, agenNoZero)
+	} else if agenNama != "" {
 		filterClause += fmt.Sprintf(` AND (UPPER(a.agen_nama) LIKE UPPER('%%%s%%') OR UPPER(b.bbm_agenid) LIKE UPPER('%%%s%%')) `, agenNama, agenNama)
 	}
 
@@ -82,7 +98,8 @@ func GetPengisianBBMList(c *gin.Context) {
 			COALESCE(cb.cb_nojurnal, '') AS cb_nojurnal,
 			COALESCE(cb.cb_aktifyn, 'Y') AS cb_aktifyn
 		FROM public.opr_t_isibbm b
-		LEFT OUTER JOIN public.glb_m_agen a ON TRIM(b.bbm_agenid::varchar) = TRIM(a.agen_id::varchar)
+		LEFT OUTER JOIN public.glb_m_agen a 
+    		ON LTRIM(TRIM(b.bbm_agenid::varchar), '0') = LTRIM(TRIM(a.agen_id::varchar), '0')
 		LEFT OUTER JOIN LATERAL (
 			SELECT TRIM(cb_id) AS cb_id, TRIM(cb_nojurnal) AS cb_nojurnal, COALESCE(cb_aktifyn, 'Y') AS cb_aktifyn
 			FROM public.gl_t_cashbank
@@ -575,6 +592,7 @@ func GetBBMVoucherPrintDetail(c *gin.Context) {
 					ELSE 'DAKOTA LOGISTIK INDONESIA'
 				END AS pt_nama,
 				TRIM(cb.cb_id) AS cb_id,
+				COALESCE(TRIM(cb.cb_agenid::varchar), '') AS cb_agenid,
 				TRIM(cb.cb_nojurnal) AS cb_nojurnal,
 				TO_CHAR(cb.cb_tanggal, 'DD/MM/YYYY') AS cb_tanggal,
 				COALESCE(cb.cb_ket, '') AS cb_ket,
@@ -588,9 +606,23 @@ func GetBBMVoucherPrintDetail(c *gin.Context) {
 					NULLIF(TRIM(to_jsonb(a)->>'agen_phone2'), ''),
 					NULLIF(TRIM(to_jsonb(a)->>'agen_telp1'), ''),
 					NULLIF(TRIM(to_jsonb(a)->>'agen_telp'), '')
-				)) AS agen_phone
+				)) AS agen_phone,
+				COALESCE(kp.kasir_nama, '') AS kasir_nama
 			FROM public.gl_t_cashbank cb
-			LEFT JOIN public.glb_m_agen a ON TRIM(cb.cb_agenid::varchar) = TRIM(a.agen_id::varchar)
+			LEFT JOIN public.glb_m_agen a 
+				ON LTRIM(TRIM(cb.cb_agenid::varchar), '0') = LTRIM(TRIM(a.agen_id::varchar), '0')
+			LEFT JOIN LATERAL (
+				SELECT TRIM(p.set_varvalue) AS kasir_nama
+				FROM public.glb_m_param p
+				WHERE LOWER(TRIM(p.set_varname)) IN (
+					'kasir_' || LOWER(TRIM(COALESCE(a.agen_nama, ''))),
+					'kasir_' || LOWER(TRIM(COALESCE(cb.cb_agenid::varchar, ''))),
+					'kasir_' || LOWER(LTRIM(TRIM(COALESCE(cb.cb_agenid::varchar, '')), '0'))
+				)
+				  AND TRIM(COALESCE(p.set_varvalue, '')) <> ''
+				ORDER BY p.id DESC
+				LIMIT 1
+			) kp ON true
 			WHERE TRIM(cb.cb_id) = TRIM(?)
 			LIMIT 1
 		`, ptStr, ptStr, cbID).Scan(&cbHeader)
@@ -635,6 +667,12 @@ func GetBBMVoucherPrintDetail(c *gin.Context) {
 			FROM public.gl_t_cashbankdetil
 			WHERE TRIM(cbd_cbid) = TRIM(?)
 		`, cbID).Scan(&cbDetails)
+	}
+
+	if len(cbHeader) > 0 {
+		agenIDVal := fmt.Sprintf("%v", cbHeader["cb_agenid"])
+		agenNamaVal := fmt.Sprintf("%v", cbHeader["agen_nama"])
+		cbHeader["kasir_nama"] = getKasirByAgenFromConfig(database, agenIDVal, agenNamaVal)
 	}
 
 	var jurnalDetails []map[string]interface{}
@@ -689,4 +727,39 @@ func DeletePengisianBBM(c *gin.Context) {
 		"status":  "success",
 		"message": "Data pengisian BBM berhasil dihapus!",
 	})
+}
+
+// Helper ambil Nama Kasir per Agen dari Tabel Manajemen Konfigurasi
+// Helper ambil Nama Kasir per Agen dari Tabel public.glb_m_param
+func getKasirByAgenFromConfig(database *gorm.DB, agenID string, agenNama string) string {
+	cleanID := strings.ToLower(strings.TrimSpace(agenID))
+	cleanIDNoZero := strings.TrimLeft(cleanID, "0")
+	if cleanIDNoZero == "" {
+		cleanIDNoZero = "0"
+	}
+	cleanNama := strings.ToLower(strings.TrimSpace(agenNama))
+
+	var kasirVal string
+	database.Raw(`
+		SELECT COALESCE(TRIM(set_varvalue), '')
+		FROM public.glb_m_param
+		WHERE LOWER(TRIM(set_varname)) IN (?, ?, ?)
+		  AND TRIM(COALESCE(set_varvalue, '')) <> ''
+		ORDER BY 
+			CASE 
+				WHEN LOWER(TRIM(set_varname)) = ? THEN 0
+				WHEN LOWER(TRIM(set_varname)) = ? THEN 1
+				ELSE 2
+			END,
+			id DESC
+		LIMIT 1
+	`,
+		"kasir_"+cleanNama,
+		"kasir_"+cleanID,
+		"kasir_"+cleanIDNoZero,
+		"kasir_"+cleanNama,
+		"kasir_"+cleanID,
+	).Scan(&kasirVal)
+
+	return strings.TrimSpace(kasirVal)
 }
