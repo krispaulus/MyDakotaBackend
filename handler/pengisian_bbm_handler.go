@@ -13,10 +13,16 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 1. LIST DATA PENGISIAN BBM
+// =========================================================================
+// 1. LIST DATA PENGISIAN BBM + STATUS POSTING (JURNAL & KAS KELUAR)
+// =========================================================================
 func GetPengisianBBMList(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
-	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))
+	ptStr := fmt.Sprintf("%v", ptID)
+	if ptStr == "" || ptStr == "<nil>" {
+		ptStr = "C"
+	}
+	database, ok := db.ResolveDB(ptStr)
 	if !ok {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
 		return
@@ -45,6 +51,7 @@ func GetPengisianBBMList(c *gin.Context) {
 	queryStr := fmt.Sprintf(`
 		SELECT 
 			COALESCE(NULLIF(TRIM(b.bbm_id), ''), '-') AS bbm_id,
+			COALESCE(TRIM(b.bbm_agenid), '001') AS bbm_agenid,
 			TO_CHAR(b.bbm_date, 'YYYY-MM-DD HH24:MI:SS') AS bbm_date,
 			COALESCE(TRIM(b.bbm_kendid), '-') AS bbm_kendid,
 			COALESCE(b.bbm_km, 0) AS bbm_km,
@@ -52,12 +59,26 @@ func GetPengisianBBMList(c *gin.Context) {
 			COALESCE(b.bbm_harga, 0) AS bbm_harga,
 			COALESCE(TRIM(b.bbm_voucherid), '-') AS bbm_voucherid,
 			COALESCE(a.agen_nama, TRIM(b.bbm_agenid), '-') AS agen_nama,
-			COALESCE(TRIM(b.bbm_jenis), '-') AS bbm_jenis,
+			COALESCE(a.agen_alamat, 'Jl. Wibawa Mukti II No. 8 Jatiasih, Bekasi') AS agen_alamat,
+			COALESCE(a.agen_kota, 'BEKASI KOTA') AS agen_kota,
+			COALESCE(a.agen_phone1, '(021) 8603278') AS agen_phone,
+			COALESCE(TRIM(b.bbm_jenis), 'D') AS bbm_jenis,
 			COALESCE(TRIM(b.bbm_lokasipengisian), '-') AS bbm_lokasipengisian,
+			COALESCE(TRIM(b.bbm_nipsopir1), '') AS bbm_nipsopir1,
+			COALESCE(TRIM(b.bbm_nipsopir2), '') AS bbm_nipsopir2,
 			COALESCE(TRIM(b.bbm_aktifyn), 'Y') AS bbm_aktifyn,
-			CASE WHEN COALESCE(TRIM(b.bbm_aktifyn), 'Y') = 'Y' THEN 'YA' ELSE 'TIDAK' END AS aktifjd
+			CASE WHEN COALESCE(TRIM(b.bbm_aktifyn), 'Y') = 'Y' THEN 'YA' ELSE 'TIDAK' END AS aktifjd,
+			COALESCE(cb.cb_id, '') AS cb_id,
+			COALESCE(cb.cb_nojurnal, '') AS cb_nojurnal,
+			COALESCE(cb.cb_aktifyn, 'Y') AS cb_aktifyn
 		FROM public.opr_t_isibbm b
 		LEFT OUTER JOIN public.glb_m_agen a ON TRIM(b.bbm_agenid::varchar) = TRIM(a.agen_id::varchar)
+		LEFT OUTER JOIN LATERAL (
+			SELECT TRIM(cb_id) AS cb_id, TRIM(cb_nojurnal) AS cb_nojurnal, COALESCE(cb_aktifyn, 'Y') AS cb_aktifyn
+			FROM public.gl_t_cashbank
+			WHERE TRIM(b.bbm_id) <> '' AND cb_ket LIKE '%%' || TRIM(b.bbm_id) || '%%' AND COALESCE(cb_aktifyn, 'Y') = 'Y'
+			ORDER BY cb_tanggal DESC LIMIT 1
+		) cb ON true
 		WHERE 1=1 %s
 		ORDER BY b.bbm_date DESC, b.bbm_id DESC
 		LIMIT 500
@@ -65,6 +86,7 @@ func GetPengisianBBMList(c *gin.Context) {
 
 	type RawResult struct {
 		BBMID              string  `gorm:"column:bbm_id" json:"bbm_id"`
+		BBMAgenID          string  `gorm:"column:bbm_agenid" json:"bbm_agenid"`
 		BBMDate            string  `gorm:"column:bbm_date" json:"bbm_date"`
 		BBMKendID          string  `gorm:"column:bbm_kendid" json:"bbm_kendid"`
 		BBMKm              float64 `gorm:"column:bbm_km" json:"bbm_km"`
@@ -72,10 +94,18 @@ func GetPengisianBBMList(c *gin.Context) {
 		BBMHarga           float64 `gorm:"column:bbm_harga" json:"bbm_harga"`
 		BBMVoucherID       string  `gorm:"column:bbm_voucherid" json:"bbm_voucherid"`
 		AgenNama           string  `gorm:"column:agen_nama" json:"agen_nama"`
+		AgenAlamat         string  `gorm:"column:agen_alamat" json:"agen_alamat"`
+		AgenKota           string  `gorm:"column:agen_kota" json:"agen_kota"`
+		AgenPhone          string  `gorm:"column:agen_phone" json:"agen_phone"`
 		BBMJenis           string  `gorm:"column:bbm_jenis" json:"bbm_jenis"`
 		BBMLokasiPengisian string  `gorm:"column:bbm_lokasipengisian" json:"bbm_lokasipengisian"`
+		BBMNipSopir1       string  `gorm:"column:bbm_nipsopir1" json:"bbm_nipsopir1"`
+		BBMNipSopir2       string  `gorm:"column:bbm_nipsopir2" json:"bbm_nipsopir2"`
 		BBMAktifYN         string  `gorm:"column:bbm_aktifyn" json:"bbm_aktifyn"`
 		AktifJD            string  `gorm:"column:aktifjd" json:"aktifjd"`
+		CBID               string  `gorm:"column:cb_id" json:"cb_id"`
+		CBNoJurnal         string  `gorm:"column:cb_nojurnal" json:"cb_nojurnal"`
+		CBAktifYN          string  `gorm:"column:cb_aktifyn" json:"cb_aktifyn"`
 	}
 
 	var rawList []RawResult
@@ -91,7 +121,41 @@ func GetPengisianBBMList(c *gin.Context) {
 	})
 }
 
-// 2. CREATE PENGISIAN BBM
+// =========================================================================
+// 2. GET MASTER PENGEMUDI / SOPIR (Kry_JabCode IN ('30', '31'))
+// GET /operasional/pengisian-bbm/sopir-list
+// =========================================================================
+func GetSopirBBMList(c *gin.Context) {
+	ptID, _ := c.Get("pt_id")
+	ptStr := fmt.Sprintf("%v", ptID)
+	if ptStr == "" || ptStr == "<nil>" {
+		ptStr = "C"
+	}
+	database, ok := db.ResolveDB(ptStr)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	type SopirRow struct {
+		NIP  string `gorm:"column:kry_nip" json:"kry_nip"`
+		Nama string `gorm:"column:kry_nama" json:"kry_nama"`
+	}
+	var list []SopirRow
+	database.Raw(`
+		SELECT DISTINCT TRIM(kry_nip) AS kry_nip, TRIM(kry_nama) AS kry_nama
+		FROM public.hrd_m_karyawan
+		WHERE COALESCE(kry_aktifyn, 'Y') = 'Y'
+		  AND TRIM(COALESCE(kry_jabcode, '')) IN ('30', '31')
+		ORDER BY kry_nama ASC
+	`).Scan(&list)
+
+	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
+}
+
+// =========================================================================
+// 3. CREATE PENGISIAN BBM
+// =========================================================================
 func CreatePengisianBBM(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
 	username, _ := c.Get("username")
@@ -114,10 +178,9 @@ func CreatePengisianBBM(c *gin.Context) {
 		}
 	}
 	if strings.TrimSpace(req.BBMAgenID) == "" {
-		req.BBMAgenID = "1"
+		req.BBMAgenID = "001"
 	}
 
-	// Auto-generate bbm_id jika kosong: [AGEN_3DIGIT][YYYYMM][URUT_5DIGIT]
 	if strings.TrimSpace(req.BBMID) == "" || strings.TrimSpace(req.BBMID) == "-" {
 		agenNoZero := strings.TrimLeft(strings.TrimSpace(req.BBMAgenID), "0")
 		if agenNoZero == "" {
@@ -166,7 +229,9 @@ func CreatePengisianBBM(c *gin.Context) {
 	})
 }
 
-// 3. UPDATE PENGISIAN BBM
+// =========================================================================
+// 4. UPDATE PENGISIAN BBM
+// =========================================================================
 func UpdatePengisianBBM(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
 	username, _ := c.Get("username")
@@ -194,6 +259,7 @@ func UpdatePengisianBBM(c *gin.Context) {
 		    bbm_voucherid = ?, 
 		    bbm_lokasipengisian = ?, 
 		    bbm_nipsopir1 = ?, 
+		    bbm_nipsopir2 = ?, 
 		    bbm_updateid = ?, 
 		    bbm_updatetime = ?
 		WHERE TRIM(bbm_id) = TRIM(?)
@@ -209,6 +275,7 @@ func UpdatePengisianBBM(c *gin.Context) {
 		req.BBMVoucherID,
 		req.BBMLokasiPengisian,
 		req.BBMNipSopir1,
+		req.BBMNipSopir2,
 		fmt.Sprintf("%v", username),
 		now,
 		req.BBMID,
@@ -223,7 +290,319 @@ func UpdatePengisianBBM(c *gin.Context) {
 	})
 }
 
-// 4. DELETE PENGISIAN BBM
+// =========================================================================
+// 5. POSTING PENGISIAN BBM KE JURNAL & KAS KELUAR (p-opr_t_isibbm_e_confirm_post)
+// POST /operasional/pengisian-bbm/posting
+// =========================================================================
+func PostingPengisianBBM(c *gin.Context) {
+	ptID, _ := c.Get("pt_id")
+	ptStr := fmt.Sprintf("%v", ptID)
+	if ptStr == "" || ptStr == "<nil>" {
+		ptStr = "C"
+	}
+	database, ok := db.ResolveDB(ptStr)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	var req struct {
+		BBMID      string  `json:"bbm_id" binding:"required"`
+		KendID     string  `json:"bbm_kendid"`
+		Kilometer  float64 `json:"bbm_km"`
+		Harga      float64 `json:"bbm_harga"`
+		AgenID     string  `json:"bbm_agenid"`
+		KodeBiaya  string  `json:"kode_biaya"`
+		NamaBiaya  string  `json:"nama_biaya"`
+		SumberDana string  `json:"sumber_dana"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Payload posting tidak valid: " + err.Error()})
+		return
+	}
+
+	bbmID := strings.TrimSpace(req.BBMID)
+
+	// Cek apakah sudah pernah diposting sebelumnya
+	var existCount int64
+	database.Table("public.gl_t_cashbank").
+		Where("cb_ket LIKE ? AND COALESCE(cb_aktifyn, 'Y') = 'Y'", "%"+bbmID+"%").
+		Count(&existCount)
+	if existCount > 0 {
+		c.JSON(http.StatusConflict, gin.H{"status": "error", "message": fmt.Sprintf("Transaksi BBM %s sudah pernah diposting!", bbmID)})
+		return
+	}
+
+	username := "OPERASIONAL"
+	if userCtx, exists := c.Get("username"); exists && fmt.Sprintf("%v", userCtx) != "" && fmt.Sprintf("%v", userCtx) != "<nil>" {
+		username = fmt.Sprintf("%v", userCtx)
+	}
+
+	loc, _ := time.LoadLocation("Asia/Jakarta")
+	now := time.Now().In(loc)
+
+	agen3 := strings.TrimSpace(req.AgenID)
+	if agen3 == "" || agen3 == "1" {
+		agen3 = "001"
+	} else if len(agen3) < 3 {
+		agen3 = fmt.Sprintf("%03s", agen3)
+	}
+
+	kodeBiaya := strings.TrimSpace(req.KodeBiaya)
+	if kodeBiaya == "" {
+		kodeBiaya = "E101050050"
+	}
+	namaBiaya := strings.TrimSpace(req.NamaBiaya)
+	if namaBiaya == "" {
+		namaBiaya = "BIAYA BBM"
+	}
+	akunKas := "A101010001"
+	namaKas := "KAS OPERASIONAL DK"
+
+	// Format Keterangan Standar Lawas: 0012026100003 - B9519KXY - 185124 - BBM
+	ketStandard := fmt.Sprintf("%s - %s - %.0f - BBM", bbmID, strings.ToUpper(strings.TrimSpace(req.KendID)), req.Kilometer)
+
+	// 1. Generate Nomor Jurnal: [YY][001]K[00001] -> contoh: 2610001K00099
+	prefixJur := fmt.Sprintf("%s1%sK", now.Format("06"), agen3)
+	var lastJur string
+	database.Table("public.gl_t_jurnalh").
+		Select("TRIM(tjurh_no)").
+		Where("tjurh_no LIKE ?", prefixJur+"%").
+		Order("tjurh_no DESC").Limit(1).Scan(&lastJur)
+
+	nextJur := 1
+	if len(lastJur) > len(prefixJur) {
+		if n, err := strconv.Atoi(lastJur[len(prefixJur):]); err == nil {
+			nextJur = n + 1
+		}
+	}
+	noJurnal := fmt.Sprintf("%s%05d", prefixJur, nextJur)
+
+	// 2. Generate Nomor Kas Keluar: [001][0000085]/[MM]/[YYYY]/BK
+	suffixCB := fmt.Sprintf("/%s/%s/BK", now.Format("01"), now.Format("2006"))
+	var lastCB string
+	database.Table("public.gl_t_cashbank").
+		Select("TRIM(cb_id)").
+		Where("cb_id LIKE ?", agen3+"%"+suffixCB).
+		Order("cb_id DESC").Limit(1).Scan(&lastCB)
+
+	nextCB := 1
+	if len(lastCB) >= 10 {
+		if n, err := strconv.Atoi(lastCB[3:10]); err == nil {
+			nextCB = n + 1
+		}
+	}
+	noCB := fmt.Sprintf("%s%07d%s", agen3, nextCB, suffixCB)
+
+	tx := database.Begin()
+
+	// A. Insert Header Jurnal (gl_t_jurnalh)
+	if err := tx.Table("public.gl_t_jurnalh").Create(map[string]interface{}{
+		"tjurh_no":         noJurnal,
+		"tjurh_tanggal":    now,
+		"tjurh_keterangan": ketStandard,
+		"tjurh_agenid":     agen3,
+		"tjurh_postyn":     "Y",
+		"tjurh_aktifyn":    "Y",
+		"tjurh_updateid":   username,
+		"tjurh_updatetime": now,
+	}).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal membuat header jurnal: " + err.Error()})
+		return
+	}
+
+	// B. Insert Detail Jurnal Baris 1 (KREDIT: Kas Operasional DK) & Baris 2 (DEBET: Biaya BBM)
+	jurnalDetails := []map[string]interface{}{
+		{
+			"tjurd_tjurhno":    noJurnal,
+			"tjurd_acccode":    akunKas,
+			"tjurd_agenid":     "1",
+			"tjurd_keterangan": fmt.Sprintf("%s %s", namaKas, ketStandard),
+			"tjurd_debet":      0,
+			"tjurd_kredit":     req.Harga,
+		},
+		{
+			"tjurd_tjurhno":    noJurnal,
+			"tjurd_acccode":    kodeBiaya,
+			"tjurd_agenid":     "1",
+			"tjurd_keterangan": fmt.Sprintf("%s %s", strings.ToUpper(namaBiaya), ketStandard),
+			"tjurd_debet":      req.Harga,
+			"tjurd_kredit":     0,
+		},
+	}
+	for _, jd := range jurnalDetails {
+		if err := tx.Table("public.gl_t_jurnald").Create(&jd).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal membuat detail jurnal: " + err.Error()})
+			return
+		}
+	}
+
+	// C. Insert Header CashBank (gl_t_cashbank)
+	if err := tx.Table("public.gl_t_cashbank").Create(map[string]interface{}{
+		"cb_id":          noCB,
+		"cb_agenid":      agen3,
+		"cb_transagenid": "1",
+		"cb_tanggal":     now,
+		"cb_ket":         ketStandard,
+		"cb_tipe":        "K",
+		"cb_total":       req.Harga,
+		"cb_nojurnal":    noJurnal,
+		"cb_pembuat":     username,
+		"cb_aktifyn":     "Y",
+		"cb_postyn":      "Y",
+		"cb_updateid":    username,
+		"cb_updatetime":  now,
+	}).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal membuat transaksi kas keluar: " + err.Error()})
+		return
+	}
+
+	// D. Insert Detail CashBank (gl_t_cashbankdetil)
+	if err := tx.Table("public.gl_t_cashbankdetil").Create(map[string]interface{}{
+		"cbd_cbid":        noCB,
+		"cbd_ket":         ketStandard,
+		"cbd_itemid":      kodeBiaya,
+		"cbd_quantity":    1,
+		"cbd_hargasatuan": req.Harga,
+	}).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal membuat detail kas keluar: " + err.Error()})
+		return
+	}
+
+	tx.Commit()
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":      "success",
+		"message":     fmt.Sprintf("Transaksi BBM %s berhasil diposting!", bbmID),
+		"cb_id":       noCB,
+		"cb_nojurnal": noJurnal,
+	})
+}
+
+// =========================================================================
+// 6. UNPOSTING PENGISIAN BBM (p-opr_t_isibbm_e_confirm_unpost)
+// POST /operasional/pengisian-bbm/unposting
+// =========================================================================
+func UnpostingPengisianBBM(c *gin.Context) {
+	ptID, _ := c.Get("pt_id")
+	ptStr := fmt.Sprintf("%v", ptID)
+	if ptStr == "" || ptStr == "<nil>" {
+		ptStr = "C"
+	}
+	database, ok := db.ResolveDB(ptStr)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	var req struct {
+		CBID     string `json:"cb_id" binding:"required"`
+		NoJurnal string `json:"cb_nojurnal"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Parameter unposting tidak lengkap"})
+		return
+	}
+
+	tx := database.Begin()
+
+	// Non-aktifkan CashBank & Hapus Jurnal terkait (persis logika unpost ASP lawas)
+	tx.Exec(`UPDATE public.gl_t_cashbank SET cb_aktifyn = 'N', cb_postyn = 'N', cb_updatetime = NOW() WHERE TRIM(cb_id) = TRIM(?)`, req.CBID)
+	if strings.TrimSpace(req.NoJurnal) != "" {
+		tx.Exec(`DELETE FROM public.gl_t_jurnald WHERE TRIM(tjurd_tjurhno) = TRIM(?)`, req.NoJurnal)
+		tx.Exec(`DELETE FROM public.gl_t_jurnalh WHERE TRIM(tjurh_no) = TRIM(?)`, req.NoJurnal)
+	}
+
+	tx.Commit()
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"message": "Posting transaksi BBM berhasil dibatalkan (Unposting)!",
+	})
+}
+
+// =========================================================================
+// 7. GET DETAIL CETAK JURNAL & KAS KELUAR (gl_t_jurnal_voucher_print & gl_t_cashbank_print)
+// GET /operasional/pengisian-bbm/print-voucher?cb_id=...&no_jurnal=...
+// =========================================================================
+func GetBBMVoucherPrintDetail(c *gin.Context) {
+	ptID, _ := c.Get("pt_id")
+	ptStr := fmt.Sprintf("%v", ptID)
+	if ptStr == "" || ptStr == "<nil>" {
+		ptStr = "C"
+	}
+	database, ok := db.ResolveDB(ptStr)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	cbID := strings.TrimSpace(c.Query("cb_id"))
+	noJurnal := strings.TrimSpace(c.Query("no_jurnal"))
+
+	var cbHeader map[string]interface{}
+	database.Raw(`
+		SELECT 
+			TRIM(cb.cb_id) AS cb_id,
+			TRIM(cb.cb_nojurnal) AS cb_nojurnal,
+			TO_CHAR(cb.cb_tanggal, 'DD/MM/YYYY') AS cb_tanggal,
+			COALESCE(cb.cb_ket, '') AS cb_ket,
+			COALESCE(cb.cb_total, 0) AS cb_total,
+			COALESCE(cb.cb_pembuat, 'ADMIN') AS cb_pembuat,
+			COALESCE(a.agen_nama, 'DLI PUSAT') AS agen_nama,
+			COALESCE(a.agen_alamat, 'Jl. Wibawa Mukti II No. 8 Jatiasih, Bekasi') AS agen_alamat,
+			COALESCE(a.agen_kota, 'BEKASI KOTA') AS agen_kota,
+			COALESCE(a.agen_phone1, '(021) 8603278 / (021) 86608589') AS agen_phone
+		FROM public.gl_t_cashbank cb
+		LEFT JOIN public.glb_m_agen a ON TRIM(cb.cb_agenid::varchar) = TRIM(a.agen_id::varchar)
+		WHERE TRIM(cb.cb_id) = TRIM(?)
+		LIMIT 1
+	`, cbID).Scan(&cbHeader)
+
+	if noJurnal == "" && cbHeader != nil {
+		noJurnal = fmt.Sprintf("%v", cbHeader["cb_nojurnal"])
+	}
+
+	var cbDetails []map[string]interface{}
+	database.Raw(`
+		SELECT 
+			COALESCE(cbd_ket, '') AS cbd_ket,
+			COALESCE(cbd_itemid, '') AS cbd_itemid,
+			COALESCE(cbd_hargasatuan, 0) AS cbd_hargasatuan
+		FROM public.gl_t_cashbankdetil
+		WHERE TRIM(cbd_cbid) = TRIM(?)
+	`, cbID).Scan(&cbDetails)
+
+	var jurnalDetails []map[string]interface{}
+	database.Raw(`
+		SELECT 
+			TRIM(d.tjurd_acccode) AS acc_code,
+			COALESCE(TRIM(d.tjurd_agenid), '1') AS cc,
+			COALESCE(ca.ca_name, '') AS acc_name,
+			COALESCE(d.tjurd_keterangan, '') AS keterangan,
+			COALESCE(d.tjurd_debet, 0) AS debet,
+			COALESCE(d.tjurd_kredit, 0) AS kredit
+		FROM public.gl_t_jurnald d
+		LEFT JOIN public.gl_m_chartaccount ca ON TRIM(d.tjurd_acccode) = TRIM(ca.ca_id)
+		WHERE TRIM(d.tjurd_tjurhno) = TRIM(?)
+		ORDER BY d.tjurd_debet ASC, d.tjurd_acccode ASC
+	`, noJurnal).Scan(&jurnalDetails)
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":         "success",
+		"cashbank":       cbHeader,
+		"cb_details":     cbDetails,
+		"jurnal_details": jurnalDetails,
+	})
+}
+
+// =========================================================================
+// 8. DELETE PENGISIAN BBM
+// =========================================================================
 func DeletePengisianBBM(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
 	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))

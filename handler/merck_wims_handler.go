@@ -32,13 +32,11 @@ type MerckWimsRow struct {
 
 // Proses utama: Query DB PostgreSQL (30 hari terakhir, customer %MERCK%) -> Generate CSV (UTF-8 BOM) -> Upload SFTP Merck
 func RunMerckWimsSync() (string, error) {
-	// Gunakan koneksi database utama PT C (sesuai pola di lspb_handler.go)
 	database, ok := db.ResolveDB("C")
 	if !ok || database == nil {
 		database = db.DB
 	}
 
-	// Query diselaraskan 100% dengan GetLSPBReportList di lspb_handler.go
 	query := `
 		WITH base_lspb AS (
 			SELECT 
@@ -201,12 +199,35 @@ func RunMerckWimsSync() (string, error) {
 
 	csvBytes := buf.Bytes()
 
-	// 3. KONEKSI KE SFTP MERCK
+	// 3. SIAPKAN NAMA FILE & COBA UPLOAD SFTP
+	tanggalFile := time.Now().Format("02012006")
+	uatFileName := fmt.Sprintf("UAT_File transfer to WIMS_%s.csv", tanggalFile)
+	remoteUatPath, sftpErr := uploadToMerckSFTP(uatFileName, csvBytes)
+
+	// 4. TETAP KIRIM EMAIL MESKIPUN SFTP GAGAL
+	if errMail := sendMerckWimsEmail(len(rows), remoteUatPath, uatFileName, csvBytes); errMail != nil {
+		log.Printf("[MERCK-WIMS EMAIL ERROR] Email gagal: %v (SFTP err: %v)", errMail, sftpErr)
+		return "", fmt.Errorf("gagal kirim email: %w (SFTP err: %v)", errMail, sftpErr)
+	}
+
+	if sftpErr != nil {
+		log.Printf("[MERCK-WIMS WARNING] Email terkirim, namun SFTP gagal: %v", sftpErr)
+		return fmt.Sprintf("Email laporan (%d baris) terkirim, namun upload SFTP gagal: %v", len(rows), sftpErr), nil
+	}
+
+	msg := fmt.Sprintf("Sukses kirim %d baris (%d bytes) ke %s & laporan email terkirim!", len(rows), len(csvBytes), remoteUatPath)
+	log.Println("[MERCK-WIMS]", msg)
+	return msg, nil
+}
+
+// Helper khusus untuk koneksi & upload SFTP Merck
+func uploadToMerckSFTP(uatFileName string, csvBytes []byte) (string, error) {
 	host := os.Getenv("MERCK_SFTP_HOST")
 	port := os.Getenv("MERCK_SFTP_PORT")
 	user := os.Getenv("MERCK_SFTP_USER")
 	pass := os.Getenv("MERCK_SFTP_PASS")
 	remoteDir := os.Getenv("MERCK_SFTP_REMOTE_DIR")
+	remoteUatPath := fmt.Sprintf("%s/%s", remoteDir, uatFileName)
 
 	sshConfig := &ssh.ClientConfig{
 		User: user,
@@ -220,49 +241,33 @@ func RunMerckWimsSync() (string, error) {
 	addr := fmt.Sprintf("%s:%s", host, port)
 	conn, err := ssh.Dial("tcp", addr, sshConfig)
 	if err != nil {
-		return "", fmt.Errorf("gagal koneksi SSH ke %s: %w", addr, err)
+		return remoteUatPath, fmt.Errorf("gagal koneksi SSH ke %s: %w", addr, err)
 	}
 	defer conn.Close()
 
 	client, err := sftp.NewClient(conn)
 	if err != nil {
-		return "", fmt.Errorf("gagal inisialisasi SFTP client: %w", err)
+		return remoteUatPath, fmt.Errorf("gagal inisialisasi SFTP client: %w", err)
 	}
 	defer client.Close()
 
-	// 4. UPLOAD & OVERWRITE KE SFTP MERCK
-	// Format nama file sesuai permintaan UAT: "UAT_File transfer to WIMS_DDMMYYYY.csv"
-	tanggalFile := time.Now().Format("02012006")
-	uatFileName := fmt.Sprintf("UAT_File transfer to WIMS_%s.csv", tanggalFile)
-	remoteUatPath := fmt.Sprintf("%s/%s", remoteDir, uatFileName)
-
-	// Upload file dengan nama format tanggal UAT
 	remoteFileUat, err := client.Create(remoteUatPath)
 	if err != nil {
-		return "", fmt.Errorf("gagal buat file remote %s: %w", remoteUatPath, err)
+		return remoteUatPath, fmt.Errorf("gagal buat file remote %s: %w", remoteUatPath, err)
 	}
 	defer remoteFileUat.Close()
 
 	if _, err := remoteFileUat.Write(csvBytes); err != nil {
-		return "", fmt.Errorf("gagal menulis data ke SFTP (%s): %w", remoteUatPath, err)
+		return remoteUatPath, fmt.Errorf("gagal menulis data ke SFTP (%s): %w", remoteUatPath, err)
 	}
 
-	// Tetap timpa recuring_data.csv jika scheduler WIMS masih membaca file default ini
 	remoteDefaultPath := fmt.Sprintf("%s/recuring_data.csv", remoteDir)
 	if remoteFileDef, err := client.Create(remoteDefaultPath); err == nil {
 		_, _ = remoteFileDef.Write(csvBytes)
 		_ = remoteFileDef.Close()
 	}
 
-	// Kirim notifikasi & lampiran ke email tujuan dengan nama file yang sama
-	if errMail := sendMerckWimsEmail(len(rows), remoteUatPath, uatFileName, csvBytes); errMail != nil {
-		log.Printf("[MERCK-WIMS EMAIL ERROR] File SFTP terkirim, namun email gagal: %v", errMail)
-		return fmt.Sprintf("Sukses kirim %d baris ke %s (Peringatan: email gagal terkirim: %v)", len(rows), remoteUatPath, errMail), nil
-	}
-
-	msg := fmt.Sprintf("Sukses kirim %d baris (%d bytes) ke %s & laporan email terkirim!", len(rows), len(csvBytes), remoteUatPath)
-	log.Println("[MERCK-WIMS]", msg)
-	return msg, nil
+	return remoteUatPath, nil
 }
 
 // Handler HTTP untuk trigger manual dari tombol React (POST /api/integration/merck-wims/sync)
@@ -302,7 +307,7 @@ func sendMerckWimsEmail(rowCount int, remotePath string, fileName string, csvByt
 		}
 	}
 	if len(recipients) == 0 {
-		return nil
+		return fmt.Errorf("MERCK_EMAIL_TO kosong atau tidak terbaca di .env")
 	}
 
 	waktuKirim := time.Now().Format("02-01-2006 15:04:05 WIB")

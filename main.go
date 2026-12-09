@@ -476,6 +476,11 @@ func main() {
 			authorized.PUT("/operasional/pengisian-bbm/update", handler.UpdatePengisianBBM)
 			authorized.DELETE("/operasional/pengisian-bbm/delete", handler.DeletePengisianBBM)
 
+			authorized.GET("/operasional/pengisian-bbm/sopir-list", handler.GetSopirBBMList)
+			authorized.POST("/operasional/pengisian-bbm/posting", handler.PostingPengisianBBM)
+			authorized.POST("/operasional/pengisian-bbm/unposting", handler.UnpostingPengisianBBM)
+			authorized.GET("/operasional/pengisian-bbm/print-voucher", handler.GetBBMVoucherPrintDetail)
+
 			// 📄 OPERASIONAL: SURAT TUGAS SUPIR / SURAT JALAN
 			authorized.GET("/operasional/surattugas-list", handler.GetSuratTugasList)
 			authorized.POST("/operasional/surattugas-create", handler.CreateSuratTugas)
