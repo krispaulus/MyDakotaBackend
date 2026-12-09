@@ -1,10 +1,9 @@
 package handler
 
 import (
+	"bufio"
 	"dakotagroup/business-insight-be/db"
-	"encoding/csv"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -15,7 +14,6 @@ import (
 )
 
 func UploadKimiaFarmaCSVHandler(c *gin.Context) {
-	// 1. Pastikan koneksi database SAMA PERSIS dengan database Marketing BTT
 	ptID, exists := c.Get("pt_id")
 	if !exists || fmt.Sprintf("%v", ptID) == "" {
 		ptID = "C"
@@ -49,27 +47,58 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 	}
 	defer file.Close()
 
-	// Delimiter
-	chosenDelimiter := ';'
-	if delimiterStr == "," {
-		chosenDelimiter = ','
+	// Baca baris per baris agar aman terhadap petik ganda (") tunggal di kolom alamat
+	scanner := bufio.NewScanner(file)
+	buf := make([]byte, 0, 64*1024)
+	scanner.Buffer(buf, 1024*1024)
+
+	var lines []string
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line != "" {
+			lines = append(lines, line)
+		}
 	}
 
-	reader := csv.NewReader(file)
-	reader.Comma = chosenDelimiter
-	reader.LazyQuotes = true
-
-	header, err := reader.Read()
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "File CSV kosong atau format header tidak valid"})
+	if len(lines) < 2 {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "File CSV kosong atau tidak memiliki baris data"})
 		return
 	}
 
+	chosenDelimiter := ";"
+	if delimiterStr == "," || (delimiterStr == "" && strings.Count(lines[0], ",") > strings.Count(lines[0], ";")) {
+		chosenDelimiter = ","
+	}
+
+	rawHeaders := strings.Split(lines[0], chosenDelimiter)
 	colMap := make(map[string]int)
-	for idx, h := range header {
-		cleanHeader := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(h), " ", ""))
+	for idx, h := range rawHeaders {
+		cleanH := strings.TrimPrefix(h, "\ufeff")
+		cleanH = strings.Trim(cleanH, `" `)
+		cleanHeader := strings.ToUpper(strings.ReplaceAll(cleanH, " ", ""))
 		colMap[cleanHeader] = idx
 	}
+
+	// Ambil info agen asal (001) untuk keperluan cetak resi langsung (adopsi dari Transport Planning)
+	var agenInfo struct {
+		AgenNama   string `gorm:"column:agen_nama"`
+		AgenAlamat string `gorm:"column:agen_alamat"`
+		AgenKota   string `gorm:"column:agen_kota"`
+		AgenTelp   string `gorm:"column:agen_telp"`
+	}
+	database.Raw(`
+		SELECT
+			COALESCE(NULLIF(TRIM(agen_nama), ''), 'DLI PUSAT') AS agen_nama,
+			COALESCE(NULLIF(TRIM(agen_alamat), ''), '') AS agen_alamat,
+			COALESCE(NULLIF(TRIM(agen_kota), ''), '') AS agen_kota,
+			COALESCE(NULLIF(TRIM(CONCAT_WS(' / ',
+				NULLIF(TRIM(COALESCE(to_jsonb(a)->>'agen_phone1', to_jsonb(a)->>'agen_telp1', to_jsonb(a)->>'agen_telp', '')), ''),
+				NULLIF(TRIM(COALESCE(to_jsonb(a)->>'agen_phone2', to_jsonb(a)->>'agen_telp2', '')), '')
+			)), ''), '') AS agen_telp
+		FROM public.glb_m_agen a
+		WHERE LPAD(TRIM(a.agen_id::varchar), 3, '0') = '001'
+		LIMIT 1
+	`).Scan(&agenInfo)
 
 	tx := database.Begin()
 	defer func() {
@@ -82,8 +111,8 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 	loc, _ := time.LoadLocation("Asia/Jakarta")
 	now := time.Now().In(loc)
 
-	// 🌟 Simpan state nomor urut BTT di LUAR loop agar naik +1 setiap baris
 	var createdBttList []string
+	var createdBTTs []map[string]interface{}
 	lastSeqByPrefix := make(map[string]int)
 	processedDNInFile := make(map[string]bool)
 	var skippedDuplicateDNs []string
@@ -104,12 +133,9 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 		return baseNo
 	}
 
-	for {
-		rec, err := reader.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil || len(rec) == 0 {
+	for lineIdx := 1; lineIdx < len(lines); lineIdx++ {
+		rec := strings.Split(lines[lineIdx], chosenDelimiter)
+		if len(rec) < 5 {
 			continue
 		}
 
@@ -117,7 +143,7 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 			for _, k := range keys {
 				upperKey := strings.ToUpper(strings.ReplaceAll(k, " ", ""))
 				if idx, ok := colMap[upperKey]; ok && idx < len(rec) {
-					return strings.TrimSpace(rec[idx])
+					return strings.Trim(strings.TrimSpace(rec[idx]), `"`)
 				}
 			}
 			return ""
@@ -162,14 +188,14 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 			pengirimName = custName
 		}
 
-		// Parsing Tanggal MM/DD/YYYY
+		// Parsing Tanggal DD/MM/YYYY (Prioritas Utama)
 		tglStr := getVal("Tanggal", "Tgl")
 		tglTrans := now
-		if t, errParse := time.Parse("01/02/2006", tglStr); errParse == nil {
-			tglTrans = t
-		} else if t, errParse := time.Parse("02/01/2006", tglStr); errParse == nil {
+		if t, errParse := time.Parse("02/01/2006", tglStr); errParse == nil {
 			tglTrans = t
 		} else if t, errParse := time.Parse("2006-01-02", tglStr); errParse == nil {
+			tglTrans = t
+		} else if t, errParse := time.Parse("01/02/2006", tglStr); errParse == nil {
 			tglTrans = t
 		}
 
@@ -184,9 +210,35 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 		if volClean == "" {
 			volClean = "0"
 		}
+		volFloat, _ := strconv.ParseFloat(volClean, 64)
 
-		// 🌟 Generate Nomor Resi Resmi Dakota (Unik per baris)
 		bttNoResmi := nextBTTNumber(tglTrans)
+		jmlKoli := int(toFloat(getVal("Koli", "Jumlah_Koli")))
+		if jmlKoli <= 0 {
+			jmlKoli = 1
+		}
+		beratVal := toFloat(getVal("Berat"))
+		beratVolVal := toFloat(getVal("BeratVol", "Berat_Volume"))
+		biayaPenerusVal := toFloat(getVal("BiayaPenerus", "Biaya_Penerus"))
+		biayaPackingVal := toFloat(getVal("BiayaPacking", "Biaya_Packing"))
+		hargaVal := toFloat(getVal("Harga"))
+		isiKirimanVal := getVal("IsiKiriman", "Isi_Kiriman")
+		ketVal := getVal("Keterangan")
+		servIDVal := getVal("LayananID")
+		if servIDVal == "" {
+			servIDVal = "1"
+		}
+
+		asalAlamatVal := getVal("AlamatPengirim", "Alamat_Pengirim")
+		asalKotaVal := getVal("KotaPengirim", "Kota_Pengirim")
+		asalTelpVal := getVal("TelpPengirim", "Telp_Pengirim")
+		tujuanNamaVal := getVal("Penerima")
+		upVal := getVal("UpPenerima", "Up_Penerima")
+		tujuanKotaVal := getVal("KotaPenerima", "Kota_Kabupaten")
+		tujuanKecVal := getVal("Kecamatan")
+		tujuanKelVal := getVal("Kelurahan")
+		tujuanKodeposVal := getVal("Kodepos")
+		tujuanTelpVal := getVal("TelpPenerima", "Telp_Penerima")
 
 		econoteRow := map[string]interface{}{
 			"bttt_id":              bttNoResmi,
@@ -197,34 +249,34 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 			"bttt_asalagenid":      "001",
 			"bttt_asalcustid":      custID,
 			"bttt_asalname":        pengirimName,
-			"bttt_asalalamat":      getVal("AlamatPengirim", "Alamat_Pengirim"),
-			"bttt_asalkota":        getVal("KotaPengirim", "Kota_Pengirim"),
-			"bttt_asaltelp":        getVal("TelpPengirim", "Telp_Pengirim"),
-			"bttt_tujuannama":      getVal("Penerima"),
-			"bttt_up":              getVal("UpPenerima", "Up_Penerima"),
+			"bttt_asalalamat":      asalAlamatVal,
+			"bttt_asalkota":        asalKotaVal,
+			"bttt_asaltelp":        asalTelpVal,
+			"bttt_tujuannama":      tujuanNamaVal,
+			"bttt_up":              upVal,
 			"bttt_tujuanalamat":    tujuanAlamat,
-			"bttt_tujuankota":      getVal("KotaPenerima", "Kota_Kabupaten"),
-			"bttt_tujuankecamatan": getVal("Kecamatan"),
-			"bttt_tujuankelurahan": getVal("Kelurahan"),
-			"bttt_tujuankodepos":   getVal("Kodepos"),
-			"bttt_tujuantelp":      getVal("TelpPenerima", "Telp_Penerima"),
-			"bttt_namabarang":      getVal("IsiKiriman", "Isi_Kiriman"),
-			"bttt_jmlunit":         int(toFloat(getVal("Koli", "Jumlah_Koli"))),
-			"bttt_berat":           toFloat(getVal("Berat")),
-			"bttt_beratvol":        toFloat(getVal("BeratVol", "Berat_Volume")),
+			"bttt_tujuankota":      tujuanKotaVal,
+			"bttt_tujuankecamatan": tujuanKecVal,
+			"bttt_tujuankelurahan": tujuanKelVal,
+			"bttt_tujuankodepos":   tujuanKodeposVal,
+			"bttt_tujuantelp":      tujuanTelpVal,
+			"bttt_namabarang":      isiKirimanVal,
+			"bttt_jmlunit":         jmlKoli,
+			"bttt_berat":           beratVal,
+			"bttt_beratvol":        beratVolVal,
 			"bttt_ukuran":          volClean,
-			"bttt_biayapenerus":    toFloat(getVal("BiayaPenerus", "Biaya_Penerus")),
-			"bttt_harga":           toFloat(getVal("Harga")),
-			"bttt_ket":             getVal("Keterangan"),
+			"bttt_biayapenerus":    biayaPenerusVal,
+			"bttt_biayapacking":    biayaPackingVal,
+			"bttt_harga":           hargaVal,
+			"bttt_ket":             ketVal,
 			"bttt_jenisharga":      "2",
 			"bttt_paketyn":         "Y",
-			"bttt_servid":          "1",
+			"bttt_servid":          servIDVal,
 			"bttt_updateid":        "CSV_KIMIA_FARMA",
 		}
 
-		// 1. Simpan BTT Resmi ke mkt_t_econote (Wajib pakai tx & hanya hapus jika bttt_id sama)
+		// 1. Simpan BTT Resmi ke mkt_t_econote
 		tx.Table("public.mkt_t_econote").Where("bttt_id = ?", bttNoResmi).Delete(&map[string]interface{}{})
-
 		if errSave := tx.Table("public.mkt_t_econote").Create(&econoteRow).Error; errSave != nil {
 			tx.Rollback()
 			log.Printf("❌ [Kimia Farma Insert Gagal]: %v", errSave)
@@ -235,40 +287,141 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 			return
 		}
 
-		// 🌟 2. Sinkronisasi ke opr_t_transportlspb
+		// 2. Sinkronisasi ke opr_t_transportlspb
+		tx.Table("public.opr_t_transportlspb").
+			Where("UPPER(TRIM(dn_od_sj)) = UPPER(TRIM(?)) OR UPPER(TRIM(COALESCE(nomorbtt, ''))) = UPPER(TRIM(?))", noDN, bttNoResmi).
+			Delete(&map[string]interface{}{})
+
 		lspbRow := map[string]interface{}{
 			"dn_od_sj":         noDN,
 			"customerid":       custID,
 			"tanggal_handover": tglTrans.Format("2006-01-02"),
 			"nomorbtt":         bttNoResmi,
 		}
-		tx.Table("public.opr_t_transportlspb").Where("nomorbtt = ?", bttNoResmi).Delete(&map[string]interface{}{})
 		if errLSPB := tx.Table("public.opr_t_transportlspb").Create(&lspbRow).Error; errLSPB != nil {
-			log.Printf("⚠️ [Warning LSPB Insert]: %v", errLSPB)
+			tx.Rollback()
+			log.Printf("❌ [LSPB Insert Gagal]: %v", errLSPB)
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"status":  "error",
+				"message": fmt.Sprintf("Gagal menyimpan LSPB untuk DN %s: %v", noDN, errLSPB),
+			})
+			return
 		}
 
-		// 🌟 3. Sinkronisasi ke opr_t_transportlspbwithcarinoutanddatetime
-		lspbWithCarRow := map[string]interface{}{
-			"nodo":       noDN,
-			"noskb":      bttNoResmi,
-			"kategori":   tipe,
-			"created_at": tglTrans,
-			"updated_at": now,
-		}
-		tx.Table("public.opr_t_transportlspbwithcarinoutanddatetime").Where("noskb = ?", bttNoResmi).Delete(&map[string]interface{}{})
-		if errCar := tx.Table("public.opr_t_transportlspbwithcarinoutanddatetime").Create(&lspbWithCarRow).Error; errCar != nil {
-			log.Printf("⚠️ [Warning LSPB Car Insert]: %v", errCar)
+		// 3. Sinkronisasi ke opr_t_transportlspbwithcarinoutanddatetime
+		_ = tx.Exec(`
+			DELETE FROM public.opr_t_transportlspbwithcarinoutanddatetime
+			WHERE UPPER(TRIM(COALESCE(nodo, ''))) = UPPER(TRIM(?))
+			   OR UPPER(TRIM(COALESCE(noskb, ''))) = UPPER(TRIM(?))
+		`, noDN, bttNoResmi).Error
+
+		_ = tx.Exec(`
+			SELECT setval(
+				pg_get_serial_sequence('public.opr_t_transportlspbwithcarinoutanddatetime', 'id'),
+				COALESCE((SELECT MAX(id) FROM public.opr_t_transportlspbwithcarinoutanddatetime), 0) + 1,
+				false
+			)
+		`).Error
+
+		if errCar := tx.Exec(`
+			INSERT INTO public.opr_t_transportlspbwithcarinoutanddatetime (nodo, noskb, kategori, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT DO NOTHING
+		`, noDN, bttNoResmi, tipe, tglTrans, now).Error; errCar != nil {
+			tx.Rollback()
+			log.Printf("❌ [LSPB Car Insert Gagal]: %v", errCar)
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"status":  "error",
+				"message": fmt.Sprintf("Gagal menyimpan LSPB Car untuk DN %s: %v", noDN, errCar),
+			})
+			return
 		}
 
+		// 🌟 WAJIB: Tambahkan ke daftar hasil & naikkan counter totalSuccess
 		createdBttList = append(createdBttList, bttNoResmi)
+		createdBTTs = append(createdBTTs, map[string]interface{}{
+			"id":                   bttNoResmi,
+			"bttt_id":              bttNoResmi,
+			"tanggal":              tglTrans.Format("2006-01-02 15:04:05"),
+			"bttt_tanggal":         tglTrans.Format("2006-01-02"),
+			"customer_nama":        custName,
+			"asal_custid":          custID,
+			"bttt_asalcustid":      custID,
+			"asal_name":            pengirimName,
+			"bttt_asalname":        pengirimName,
+			"asal_alamat":          asalAlamatVal,
+			"bttt_asalalamat":      asalAlamatVal,
+			"asal_kota":            asalKotaVal,
+			"bttt_asalkota":        asalKotaVal,
+			"asal_telp":            asalTelpVal,
+			"bttt_asaltelp":        asalTelpVal,
+			"asal_agen_id":         "001",
+			"agen_nama":            agenInfo.AgenNama,
+			"agen_alamat":          agenInfo.AgenAlamat,
+			"agen_kota":            agenInfo.AgenKota,
+			"agen_telp":            agenInfo.AgenTelp,
+			"tujuan_nama":          tujuanNamaVal,
+			"bttt_tujuannama":      tujuanNamaVal,
+			"tujuan_alamat":        tujuanAlamat,
+			"bttt_tujuanalamat":    tujuanAlamat,
+			"tujuan_propinsi":      propinsi,
+			"bttt_tujuanpropinsi":  propinsi,
+			"tujuan_kota":          tujuanKotaVal,
+			"bttt_tujuankota":      tujuanKotaVal,
+			"tujuan_kecamatan":     tujuanKecVal,
+			"bttt_tujuankecamatan": tujuanKecVal,
+			"tujuan_kelurahan":     tujuanKelVal,
+			"bttt_tujuankelurahan": tujuanKelVal,
+			"tujuan_kodepos":       tujuanKodeposVal,
+			"bttt_tujuankodepos":   tujuanKodeposVal,
+			"tujuan_telp":          tujuanTelpVal,
+			"bttt_tujuantelp":      tujuanTelpVal,
+			"up":                   upVal,
+			"bttt_up_penerima":     upVal,
+			"no_surat_jalan":       noDN,
+			"bttt_nosuratjalan":    noDN,
+			"keterangan":           ketVal,
+			"bttt_ket":             ketVal,
+			"isi_kiriman":          isiKirimanVal,
+			"bttt_isikiriman":      isiKirimanVal,
+			"nama_barang":          isiKirimanVal,
+			"bttt_namabarang":      isiKirimanVal,
+			"jumlah_koli":          jmlKoli,
+			"bttt_jmlkoli":         jmlKoli,
+			"berat":                beratVal,
+			"bttt_berat":           beratVal,
+			"berat_volume":         beratVolVal,
+			"bttt_beratvol":        beratVolVal,
+			"kubikasi":             volFloat,
+			"bttt_ukuran":          volFloat,
+			"harga":                hargaVal,
+			"bttt_harga":           hargaVal,
+			"biaya_packing":        biayaPackingVal,
+			"bttt_biayapacking":    biayaPackingVal,
+			"biaya_penerus":        biayaPenerusVal,
+			"bttt_biayapenerus":    biayaPenerusVal,
+			"bttt_servid":          servIDVal,
+			"bttt_paketyn":         "Y",
+			"jenis_layanan":        "REGULER",
+			"metode_pembayaran":    "KREDIT",
+			"bttt_pembayaran":      "2",
+			"bttt_jenisharga":      "2",
+		})
 		totalSuccess++
 	}
 
-	if totalSuccess == 0 && len(skippedDuplicateDNs) > 0 {
+	if totalSuccess == 0 {
 		tx.Rollback()
-		c.JSON(http.StatusConflict, gin.H{
+		if len(skippedDuplicateDNs) > 0 {
+			c.JSON(http.StatusConflict, gin.H{
+				"status":  "error",
+				"message": fmt.Sprintf("Semua No. DN dalam file ini sudah pernah di-upload sebelumnya (%s). Silakan cek/edit di menu Marketing BTT atau gunakan No. DN baru.", strings.Join(skippedDuplicateDNs, ", ")),
+			})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{
 			"status":  "error",
-			"message": fmt.Sprintf("Upload Ditolak! Semua No. DN dalam file ini sudah pernah di-upload sebelumnya (%s).", strings.Join(skippedDuplicateDNs, ", ")),
+			"message": "Tidak ada baris data valid yang terbaca dari file CSV (pastikan kolom NoDN terisi dan format CSV sesuai template).",
 		})
 		return
 	}
@@ -290,15 +443,7 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 		"status":       "success",
 		"message":      fmt.Sprintf("Sukses mengimpor %d pesanan %s (%s).", totalSuccess, custName, tipe),
 		"btt_list":     createdBttList,
+		"created_btts": createdBTTs,
 		"first_btt_id": firstID,
 	})
-}
-
-// Helper konversi aman dari string CSV ke float64 (menghapus tanda koma):
-func parseCsvFloat(val string) float64 {
-	clean := strings.TrimSpace(val)
-	// Ganti koma dengan titik (misal "8,717" -> "8.717")
-	clean = strings.ReplaceAll(clean, ",", ".")
-	f, _ := strconv.ParseFloat(clean, 64)
-	return f
 }
