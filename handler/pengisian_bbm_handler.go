@@ -50,6 +50,11 @@ func GetPengisianBBMList(c *gin.Context) {
 
 	queryStr := fmt.Sprintf(`
 		SELECT 
+			CASE 
+				WHEN UPPER(?) = 'A' THEN 'DAKOTA BUANA SEMESTA'
+				WHEN UPPER(?) = 'B' THEN 'DAKOTA LINTAS BUANA'
+				ELSE 'DAKOTA LOGISTIK INDONESIA'
+			END AS pt_nama,
 			COALESCE(NULLIF(TRIM(b.bbm_id), ''), '-') AS bbm_id,
 			COALESCE(TRIM(b.bbm_agenid), '001') AS bbm_agenid,
 			TO_CHAR(b.bbm_date, 'YYYY-MM-DD HH24:MI:SS') AS bbm_date,
@@ -59,8 +64,6 @@ func GetPengisianBBMList(c *gin.Context) {
 			COALESCE(b.bbm_harga, 0) AS bbm_harga,
 			COALESCE(TRIM(b.bbm_voucherid), '-') AS bbm_voucherid,
 			COALESCE(a.agen_nama, TRIM(b.bbm_agenid), '-') AS agen_nama,
-			COALESCE(a.agen_alamat, 'Jl. Wibawa Mukti II No. 8 Jatiasih, Bekasi') AS agen_alamat,
-			COALESCE(a.agen_kota, 'BEKASI KOTA') AS agen_kota,
 			COALESCE(NULLIF(TRIM(a.agen_alamat), ''), '') AS agen_alamat,
 			COALESCE(NULLIF(TRIM(a.agen_kota), ''), '') AS agen_kota,
 			COALESCE(
@@ -92,6 +95,7 @@ func GetPengisianBBMList(c *gin.Context) {
 	`, filterClause)
 
 	type RawResult struct {
+		PTNama             string  `gorm:"column:pt_nama" json:"pt_nama"`
 		BBMID              string  `gorm:"column:bbm_id" json:"bbm_id"`
 		BBMAgenID          string  `gorm:"column:bbm_agenid" json:"bbm_agenid"`
 		BBMDate            string  `gorm:"column:bbm_date" json:"bbm_date"`
@@ -116,7 +120,7 @@ func GetPengisianBBMList(c *gin.Context) {
 	}
 
 	var rawList []RawResult
-	if err := database.Raw(queryStr).Scan(&rawList).Error; err != nil {
+	if err := database.Raw(queryStr, ptStr, ptStr).Scan(&rawList).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal query pengisian BBM: " + err.Error()})
 		return
 	}
@@ -369,37 +373,49 @@ func PostingPengisianBBM(c *gin.Context) {
 	// Format Keterangan Standar Lawas: 0012026100003 - B9519KXY - 185124 - BBM
 	ketStandard := fmt.Sprintf("%s - %s - %.0f - BBM", bbmID, strings.ToUpper(strings.TrimSpace(req.KendID)), req.Kilometer)
 
-	// 1. Generate Nomor Jurnal: [YY][001]K[00001] -> contoh: 2610001K00099
+	// 1. Generate Nomor Jurnal: [YY]1[AGEN_3DIGIT]K[00001] -> contoh: 261001K00002
 	prefixJur := fmt.Sprintf("%s1%sK", now.Format("06"), agen3)
-	var lastJur string
-	database.Table("public.gl_t_jurnalh").
-		Select("TRIM(tjurh_no)").
-		Where("tjurh_no LIKE ?", prefixJur+"%").
-		Order("tjurh_no DESC").Limit(1).Scan(&lastJur)
+	var maxJur int
+	database.Raw(`
+		SELECT COALESCE(MAX(
+			CAST(NULLIF(REGEXP_REPLACE(SUBSTR(TRIM(tjurh_no), ?), '[^0-9]', '', 'g'), '') AS BIGINT)
+		), 0)
+		FROM public.gl_t_jurnalh
+		WHERE TRIM(tjurh_no) LIKE ?
+	`, len(prefixJur)+1, prefixJur+"%").Scan(&maxJur)
 
-	nextJur := 1
-	if len(lastJur) > len(prefixJur) {
-		if n, err := strconv.Atoi(lastJur[len(prefixJur):]); err == nil {
-			nextJur = n + 1
-		}
-	}
+	nextJur := maxJur + 1
 	noJurnal := fmt.Sprintf("%s%05d", prefixJur, nextJur)
-
-	// 2. Generate Nomor Kas Keluar: [001][0000085]/[MM]/[YYYY]/BK
-	suffixCB := fmt.Sprintf("/%s/%s/BK", now.Format("01"), now.Format("2006"))
-	var lastCB string
-	database.Table("public.gl_t_cashbank").
-		Select("TRIM(cb_id)").
-		Where("cb_id LIKE ?", agen3+"%"+suffixCB).
-		Order("cb_id DESC").Limit(1).Scan(&lastCB)
-
-	nextCB := 1
-	if len(lastCB) >= 10 {
-		if n, err := strconv.Atoi(lastCB[3:10]); err == nil {
-			nextCB = n + 1
+	for {
+		var cnt int64
+		if errCnt := database.Table("public.gl_t_jurnalh").Where("TRIM(tjurh_no) = ?", noJurnal).Count(&cnt).Error; errCnt != nil || cnt == 0 {
+			break
 		}
+		nextJur++
+		noJurnal = fmt.Sprintf("%s%05d", prefixJur, nextJur)
 	}
+
+	// 2. Generate Nomor Kas Keluar: [AGEN_3DIGIT][0000001]/[MM]/[YYYY]/BK
+	suffixCB := fmt.Sprintf("/%s/%s/BK", now.Format("01"), now.Format("2006"))
+	var maxCB int
+	database.Raw(`
+		SELECT COALESCE(MAX(
+			CAST(NULLIF(REGEXP_REPLACE(SUBSTR(TRIM(cb_id), 4, 7), '[^0-9]', '', 'g'), '') AS BIGINT)
+		), 0)
+		FROM public.gl_t_cashbank
+		WHERE TRIM(cb_id) LIKE ?
+	`, agen3+"%"+suffixCB).Scan(&maxCB)
+
+	nextCB := maxCB + 1
 	noCB := fmt.Sprintf("%s%07d%s", agen3, nextCB, suffixCB)
+	for {
+		var cnt int64
+		if errCnt := database.Table("public.gl_t_cashbank").Where("TRIM(cb_id) = ?", noCB).Count(&cnt).Error; errCnt != nil || cnt == 0 {
+			break
+		}
+		nextCB++
+		noCB = fmt.Sprintf("%s%07d%s", agen3, nextCB, suffixCB)
+	}
 
 	tx := database.Begin()
 
