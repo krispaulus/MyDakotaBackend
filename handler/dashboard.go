@@ -117,8 +117,8 @@ func GetBTTByStatus(c *gin.Context) {
 	}
 
 	status := strings.TrimSpace(c.Query("status"))
-	if status == "" {
-		status = "IN_TRANSIT"
+	if status == "" || strings.EqualFold(status, "IN_TRANSIT") || strings.EqualFold(status, "IN TRANSIT") {
+		status = "IN PROGRESS"
 	}
 	kodeCabang := strings.TrimSpace(c.Query("kode_cabang"))
 
