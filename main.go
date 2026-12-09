@@ -481,6 +481,9 @@ func main() {
 			authorized.POST("/operasional/pengisian-bbm/unposting", handler.UnpostingPengisianBBM)
 			authorized.GET("/operasional/pengisian-bbm/print-voucher", handler.GetBBMVoucherPrintDetail)
 
+			authorized.GET("/operasional/pengisian-bbm/kendaraan-list", handler.GetKendaraanBBMList)
+			authorized.GET("/operasional/pengisian-bbm/next-voucher", handler.GetNextVoucherBBM)
+
 			// 📄 OPERASIONAL: SURAT TUGAS SUPIR / SURAT JALAN
 			authorized.GET("/operasional/surattugas-list", handler.GetSuratTugasList)
 			authorized.POST("/operasional/surattugas-create", handler.CreateSuratTugas)

@@ -49,8 +49,7 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 
 	// Baca baris per baris agar aman terhadap petik ganda (") tunggal di kolom alamat
 	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 
 	var lines []string
 	for scanner.Scan() {
@@ -58,6 +57,10 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 		if line != "" {
 			lines = append(lines, line)
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Gagal membaca isi file CSV: " + err.Error()})
+		return
 	}
 
 	if len(lines) < 2 {

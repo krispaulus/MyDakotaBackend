@@ -29,6 +29,8 @@ func GetPengisianBBMList(c *gin.Context) {
 		return
 	}
 
+	ptNama := getDynamicPTName(database, ptStr)
+
 	tgla := strings.TrimSpace(c.Query("tgla"))
 	tgle := strings.TrimSpace(c.Query("tgle"))
 	agenID := strings.TrimSpace(c.Query("agen_id"))
@@ -66,13 +68,9 @@ func GetPengisianBBMList(c *gin.Context) {
 
 	queryStr := fmt.Sprintf(`
 		SELECT 
-			CASE 
-				WHEN UPPER(?) = 'A' THEN 'DAKOTA BUANA SEMESTA'
-				WHEN UPPER(?) = 'B' THEN 'DAKOTA LINTAS BUANA'
-				ELSE 'DAKOTA LOGISTIK INDONESIA'
-			END AS pt_nama,
+			? AS pt_nama,
 			COALESCE(NULLIF(TRIM(b.bbm_id), ''), '-') AS bbm_id,
-			COALESCE(TRIM(b.bbm_agenid), '001') AS bbm_agenid,
+			COALESCE(TRIM(b.bbm_agenid), '') AS bbm_agenid,
 			TO_CHAR(b.bbm_date, 'YYYY-MM-DD HH24:MI:SS') AS bbm_date,
 			COALESCE(TRIM(b.bbm_kendid), '-') AS bbm_kendid,
 			COALESCE(b.bbm_km, 0) AS bbm_km,
@@ -99,7 +97,7 @@ func GetPengisianBBMList(c *gin.Context) {
 			COALESCE(cb.cb_aktifyn, 'Y') AS cb_aktifyn
 		FROM public.opr_t_isibbm b
 		LEFT OUTER JOIN public.glb_m_agen a 
-    		ON LTRIM(TRIM(b.bbm_agenid::varchar), '0') = LTRIM(TRIM(a.agen_id::varchar), '0')
+			ON LTRIM(TRIM(b.bbm_agenid::varchar), '0') = LTRIM(TRIM(a.agen_id::varchar), '0')
 		LEFT OUTER JOIN LATERAL (
 			SELECT TRIM(cb_id) AS cb_id, TRIM(cb_nojurnal) AS cb_nojurnal, COALESCE(cb_aktifyn, 'Y') AS cb_aktifyn
 			FROM public.gl_t_cashbank
@@ -137,7 +135,7 @@ func GetPengisianBBMList(c *gin.Context) {
 	}
 
 	var rawList []RawResult
-	if err := database.Raw(queryStr, ptStr, ptStr).Scan(&rawList).Error; err != nil {
+	if err := database.Raw(queryStr, ptNama).Scan(&rawList).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal query pengisian BBM: " + err.Error()})
 		return
 	}
@@ -150,7 +148,7 @@ func GetPengisianBBMList(c *gin.Context) {
 }
 
 // =========================================================================
-// 2. GET MASTER PENGEMUDI / SOPIR (Kry_JabCode IN ('30', '31'))
+// 2. GET MASTER PENGEMUDI / SOPIR (Dinamis dari glb_m_param Jabatan_Sopir)
 // GET /operasional/pengisian-bbm/sopir-list
 // =========================================================================
 func GetSopirBBMList(c *gin.Context) {
@@ -165,6 +163,14 @@ func GetSopirBBMList(c *gin.Context) {
 		return
 	}
 
+	jabStr := getParamValue(database, "Jabatan_Sopir", "30,31")
+	var jabCodes []string
+	for _, j := range strings.Split(jabStr, ",") {
+		if trimmed := strings.TrimSpace(j); trimmed != "" {
+			jabCodes = append(jabCodes, trimmed)
+		}
+	}
+
 	type SopirRow struct {
 		NIP  string `gorm:"column:kry_nip" json:"kry_nip"`
 		Nama string `gorm:"column:kry_nama" json:"kry_nama"`
@@ -174,9 +180,9 @@ func GetSopirBBMList(c *gin.Context) {
 		SELECT DISTINCT TRIM(kry_nip) AS kry_nip, TRIM(kry_nama) AS kry_nama
 		FROM public.hrd_m_karyawan
 		WHERE COALESCE(kry_aktifyn, 'Y') = 'Y'
-		  AND TRIM(COALESCE(kry_jabcode, '')) IN ('30', '31')
+		  AND TRIM(COALESCE(kry_jabcode, '')) IN ?
 		ORDER BY kry_nama ASC
-	`).Scan(&list)
+	`, jabCodes).Scan(&list)
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
 }
@@ -199,16 +205,20 @@ func CreatePengisianBBM(c *gin.Context) {
 		return
 	}
 
-	now := time.Now()
 	if strings.TrimSpace(req.BBMAgenID) == "" {
 		if tokenAgen, exists := c.Get("agen_id"); exists && tokenAgen != nil {
-			req.BBMAgenID = strings.TrimSpace(fmt.Sprintf("%v", tokenAgen))
+			val := strings.TrimSpace(fmt.Sprintf("%v", tokenAgen))
+			if val != "" && val != "<nil>" {
+				req.BBMAgenID = val
+			}
 		}
 	}
 	if strings.TrimSpace(req.BBMAgenID) == "" {
-		req.BBMAgenID = "001"
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Cabang / Agen aktif wajib dipilih!"})
+		return
 	}
 
+	now := time.Now()
 	if strings.TrimSpace(req.BBMID) == "" || strings.TrimSpace(req.BBMID) == "-" {
 		agenNoZero := strings.TrimLeft(strings.TrimSpace(req.BBMAgenID), "0")
 		if agenNoZero == "" {
@@ -235,6 +245,16 @@ func CreatePengisianBBM(c *gin.Context) {
 			}
 		}
 		req.BBMID = fmt.Sprintf("%s%05d", prefix, nextUrut)
+
+		// Generate otomatis Kode Voucher BBM: VB + YYYY + MM + 000001 (Contoh: VB202612000001)
+		loc, _ := time.LoadLocation("Asia/Jakarta")
+		voucherDate := now.In(loc)
+		if len(req.BBMDate) >= 10 {
+			if parsed, err := time.Parse("2006-01-02", req.BBMDate[:10]); err == nil {
+				voucherDate = parsed
+			}
+		}
+		req.BBMVoucherID = generateNextVoucherBBM(database, voucherDate)
 	}
 
 	if req.BBMDate == "" {
@@ -369,23 +389,31 @@ func PostingPengisianBBM(c *gin.Context) {
 	loc, _ := time.LoadLocation("Asia/Jakarta")
 	now := time.Now().In(loc)
 
-	agen3 := strings.TrimSpace(req.AgenID)
-	if agen3 == "" || agen3 == "1" {
-		agen3 = "001"
-	} else if len(agen3) < 3 {
-		agen3 = fmt.Sprintf("%03s", agen3)
+	rawAgen := strings.TrimSpace(req.AgenID)
+	if rawAgen == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Cabang / Agen transaksi wajib diisi!"})
+		return
+	}
+	agenNoZero := strings.TrimLeft(rawAgen, "0")
+	if agenNoZero == "" {
+		agenNoZero = "0"
+	}
+
+	agen3 := fmt.Sprintf("%03s", agenNoZero)
+	if len(agen3) > 3 {
+		agen3 = agen3[len(agen3)-3:]
 	}
 
 	kodeBiaya := strings.TrimSpace(req.KodeBiaya)
 	if kodeBiaya == "" {
-		kodeBiaya = "E101050050"
+		kodeBiaya = getParamValue(database, "Akun_Biaya_BBM", "E101050050")
 	}
 	namaBiaya := strings.TrimSpace(req.NamaBiaya)
 	if namaBiaya == "" {
-		namaBiaya = "BIAYA BBM"
+		namaBiaya = getParamValue(database, "Nama_Biaya_BBM", "BIAYA BBM")
 	}
-	akunKas := "A101010001"
-	namaKas := "KAS OPERASIONAL DK"
+	akunKas := getParamValue(database, "Akun_Kas_BBM", "A101010001")
+	namaKas := getParamValue(database, "Nama_Kas_BBM", "KAS OPERASIONAL DK")
 
 	// Format Keterangan Standar Lawas: 0012026100003 - B9519KXY - 185124 - BBM
 	ketStandard := fmt.Sprintf("%s - %s - %.0f - BBM", bbmID, strings.ToUpper(strings.TrimSpace(req.KendID)), req.Kilometer)
@@ -455,7 +483,7 @@ func PostingPengisianBBM(c *gin.Context) {
 		{
 			"tjurd_tjurhno":    noJurnal,
 			"tjurd_acccode":    akunKas,
-			"tjurd_agenid":     "1",
+			"tjurd_agenid":     agenNoZero,
 			"tjurd_keterangan": fmt.Sprintf("%s %s", namaKas, ketStandard),
 			"tjurd_debet":      0,
 			"tjurd_kredit":     req.Harga,
@@ -463,7 +491,7 @@ func PostingPengisianBBM(c *gin.Context) {
 		{
 			"tjurd_tjurhno":    noJurnal,
 			"tjurd_acccode":    kodeBiaya,
-			"tjurd_agenid":     "1",
+			"tjurd_agenid":     agenNoZero,
 			"tjurd_keterangan": fmt.Sprintf("%s %s", strings.ToUpper(namaBiaya), ketStandard),
 			"tjurd_debet":      req.Harga,
 			"tjurd_kredit":     0,
@@ -481,7 +509,7 @@ func PostingPengisianBBM(c *gin.Context) {
 	if err := tx.Table("public.gl_t_cashbank").Create(map[string]interface{}{
 		"cb_id":          noCB,
 		"cb_agenid":      agen3,
-		"cb_transagenid": "1",
+		"cb_transagenid": agenNoZero,
 		"cb_tanggal":     now,
 		"cb_ket":         ketStandard,
 		"cb_tipe":        "K",
@@ -579,6 +607,8 @@ func GetBBMVoucherPrintDetail(c *gin.Context) {
 		return
 	}
 
+	ptNama := getDynamicPTName(database, ptStr)
+
 	cbID := strings.TrimSpace(c.Query("cb_id"))
 	noJurnal := strings.TrimSpace(c.Query("no_jurnal"))
 
@@ -586,11 +616,7 @@ func GetBBMVoucherPrintDetail(c *gin.Context) {
 	if cbID != "" {
 		database.Raw(`
 			SELECT 
-				CASE 
-					WHEN UPPER(?) = 'A' THEN 'DAKOTA BUANA SEMESTA'
-					WHEN UPPER(?) = 'B' THEN 'DAKOTA LINTAS BUANA'
-					ELSE 'DAKOTA LOGISTIK INDONESIA'
-				END AS pt_nama,
+				? AS pt_nama,
 				TRIM(cb.cb_id) AS cb_id,
 				COALESCE(TRIM(cb.cb_agenid::varchar), '') AS cb_agenid,
 				TRIM(cb.cb_nojurnal) AS cb_nojurnal,
@@ -625,7 +651,7 @@ func GetBBMVoucherPrintDetail(c *gin.Context) {
 			) kp ON true
 			WHERE TRIM(cb.cb_id) = TRIM(?)
 			LIMIT 1
-		`, ptStr, ptStr, cbID).Scan(&cbHeader)
+		`, ptNama, cbID).Scan(&cbHeader)
 	}
 
 	if noJurnal == "" && len(cbHeader) > 0 && cbHeader["cb_nojurnal"] != nil {
@@ -636,11 +662,7 @@ func GetBBMVoucherPrintDetail(c *gin.Context) {
 	if len(cbHeader) == 0 && noJurnal != "" {
 		database.Raw(`
 			SELECT 
-				CASE 
-					WHEN UPPER(?) = 'A' THEN 'DAKOTA BUANA SEMESTA'
-					WHEN UPPER(?) = 'B' THEN 'DAKOTA LINTAS BUANA'
-					ELSE 'DAKOTA LOGISTIK INDONESIA'
-				END AS pt_nama,
+				? AS pt_nama,
 				'' AS cb_id,
 				TRIM(tjurh_no) AS cb_nojurnal,
 				TO_CHAR(tjurh_tanggal, 'DD/MM/YYYY') AS cb_tanggal,
@@ -654,7 +676,7 @@ func GetBBMVoucherPrintDetail(c *gin.Context) {
 			FROM public.gl_t_jurnalh
 			WHERE TRIM(tjurh_no) = TRIM(?)
 			LIMIT 1
-		`, ptStr, ptStr, noJurnal).Scan(&cbHeader)
+		`, ptNama, noJurnal).Scan(&cbHeader)
 	}
 
 	var cbDetails []map[string]interface{}
@@ -669,18 +691,12 @@ func GetBBMVoucherPrintDetail(c *gin.Context) {
 		`, cbID).Scan(&cbDetails)
 	}
 
-	if len(cbHeader) > 0 {
-		agenIDVal := fmt.Sprintf("%v", cbHeader["cb_agenid"])
-		agenNamaVal := fmt.Sprintf("%v", cbHeader["agen_nama"])
-		cbHeader["kasir_nama"] = getKasirByAgenFromConfig(database, agenIDVal, agenNamaVal)
-	}
-
 	var jurnalDetails []map[string]interface{}
 	if noJurnal != "" {
 		database.Raw(`
 			SELECT 
 				TRIM(d.tjurd_acccode) AS acc_code,
-				COALESCE(TRIM(d.tjurd_agenid), '1') AS cc,
+				COALESCE(TRIM(d.tjurd_agenid), '') AS cc,
 				COALESCE(ca.ca_name, '') AS acc_name,
 				COALESCE(d.tjurd_keterangan, '') AS keterangan,
 				COALESCE(d.tjurd_debet, 0) AS debet,
@@ -762,4 +778,192 @@ func getKasirByAgenFromConfig(database *gorm.DB, agenID string, agenNama string)
 	).Scan(&kasirVal)
 
 	return strings.TrimSpace(kasirVal)
+}
+
+// =========================================================================
+// 2B. GET SUGGESTION NOMOR KENDARAAN (Master Kendaraan + Riwayat BBM)
+// GET /operasional/pengisian-bbm/kendaraan-list
+// =========================================================================
+func GetKendaraanBBMList(c *gin.Context) {
+	ptID, _ := c.Get("pt_id")
+	ptStr := fmt.Sprintf("%v", ptID)
+	if ptStr == "" || ptStr == "<nil>" {
+		ptStr = "C"
+	}
+	database, ok := db.ResolveDB(ptStr)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	type KendRow struct {
+		NoPol string `gorm:"column:no_pol" json:"no_pol"`
+		Ket   string `gorm:"column:ket" json:"ket"`
+	}
+
+	// Cek tabel master kendaraan yang tersedia di schema public
+	var masterTbl string
+	database.Raw(`
+		SELECT table_name 
+		FROM information_schema.tables 
+		WHERE table_schema = 'public' 
+		  AND table_name IN ('opr_m_kendaraan', 'glb_m_kendaraan', 'mst_kendaraan', 'hrd_m_kendaraan')
+		LIMIT 1
+	`).Scan(&masterTbl)
+
+	var list []KendRow
+	if masterTbl != "" {
+		q := fmt.Sprintf(`
+			SELECT DISTINCT no_pol, MAX(ket) AS ket
+			FROM (
+				SELECT 
+					UPPER(TRIM(COALESCE(
+						to_jsonb(k)->>'kend_id',
+						to_jsonb(k)->>'kend_nopol',
+						to_jsonb(k)->>'no_pol',
+						''
+					))) AS no_pol,
+					TRIM(COALESCE(
+						to_jsonb(k)->>'kend_jenis',
+						to_jsonb(k)->>'kend_merk',
+						to_jsonb(k)->>'kend_ket',
+						''
+					)) AS ket
+				FROM public.%s k
+				WHERE COALESCE(to_jsonb(k)->>'kend_aktifyn', 'Y') = 'Y'
+				UNION ALL
+				SELECT DISTINCT UPPER(TRIM(bbm_kendid)) AS no_pol, '' AS ket
+				FROM public.opr_t_isibbm
+				WHERE TRIM(COALESCE(bbm_kendid, '')) <> ''
+			) u
+			WHERE u.no_pol <> ''
+			GROUP BY no_pol
+			ORDER BY no_pol ASC
+		`, masterTbl)
+		database.Raw(q).Scan(&list)
+	} else {
+		database.Raw(`
+			SELECT DISTINCT UPPER(TRIM(bbm_kendid)) AS no_pol, '' AS ket
+			FROM public.opr_t_isibbm
+			WHERE TRIM(COALESCE(bbm_kendid, '')) <> ''
+			ORDER BY no_pol ASC
+		`).Scan(&list)
+	}
+
+	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
+}
+
+// =========================================================================
+// 2C. PREVIEW KODE VOUCHER BBM BERIKUTNYA (Format: VB + YYYY + MM + 000001)
+// GET /operasional/pengisian-bbm/next-voucher?tanggal=YYYY-MM-DD
+// =========================================================================
+func generateNextVoucherBBM(database *gorm.DB, refDate time.Time) string {
+	prefix := fmt.Sprintf("VB%s", refDate.Format("200601")) // Contoh: VB202612
+	var maxUrut int
+	database.Raw(`
+		SELECT COALESCE(MAX(
+			CAST(NULLIF(REGEXP_REPLACE(SUBSTR(TRIM(bbm_voucherid), ?), '[^0-9]', '', 'g'), '') AS BIGINT)
+		), 0)
+		FROM public.opr_t_isibbm
+		WHERE UPPER(TRIM(bbm_voucherid)) LIKE ?
+	`, len(prefix)+1, prefix+"%").Scan(&maxUrut)
+
+	nextUrut := maxUrut + 1
+	kode := fmt.Sprintf("%s%06d", prefix, nextUrut)
+	for {
+		var cnt int64
+		if err := database.Table("public.opr_t_isibbm").
+			Where("UPPER(TRIM(bbm_voucherid)) = ?", kode).
+			Count(&cnt).Error; err != nil || cnt == 0 {
+			break
+		}
+		nextUrut++
+		kode = fmt.Sprintf("%s%06d", prefix, nextUrut)
+	}
+	return kode
+}
+
+func GetNextVoucherBBM(c *gin.Context) {
+	ptID, _ := c.Get("pt_id")
+	ptStr := fmt.Sprintf("%v", ptID)
+	if ptStr == "" || ptStr == "<nil>" {
+		ptStr = "C"
+	}
+	database, ok := db.ResolveDB(ptStr)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	loc, _ := time.LoadLocation("Asia/Jakarta")
+	refDate := time.Now().In(loc)
+	if tglStr := strings.TrimSpace(c.Query("tanggal")); tglStr != "" {
+		if parsed, err := time.Parse("2006-01-02", tglStr[:min(10, len(tglStr))]); err == nil {
+			refDate = parsed
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":     "success",
+		"voucher_id": generateNextVoucherBBM(database, refDate),
+	})
+}
+
+// Helper ambil parameter dari glb_m_param berdasarkan set_varname
+func getParamValue(database *gorm.DB, varName string, defaultVal string) string {
+	var val string
+	database.Raw(`
+		SELECT COALESCE(TRIM(set_varvalue), '')
+		FROM public.glb_m_param
+		WHERE LOWER(TRIM(set_varname)) = LOWER(TRIM(?))
+		  AND TRIM(COALESCE(set_varvalue, '')) <> ''
+		ORDER BY id DESC
+		LIMIT 1
+	`, varName).Scan(&val)
+	if strings.TrimSpace(val) == "" {
+		return defaultVal
+	}
+	return strings.TrimSpace(val)
+}
+
+// Helper ambil Nama PT secara dinamis (dari glb_m_pt / glb_m_perusahaan / glb_m_param)
+func getDynamicPTName(database *gorm.DB, ptID string) string {
+	ptClean := strings.ToUpper(strings.TrimSpace(ptID))
+	var ptName string
+
+	// 1. Cek di glb_m_param jika ada variabel PT_<ptID>
+	ptName = getParamValue(database, "PT_"+ptClean, "")
+	if ptName != "" {
+		return ptName
+	}
+
+	// 2. Cek di tabel master perusahaan/PT jika tersedia
+	var tbl string
+	database.Raw(`
+		SELECT table_name FROM information_schema.tables 
+		WHERE table_schema = 'public' 
+		  AND table_name IN ('glb_m_pt', 'glb_m_perusahaan', 'sys_m_pt', 'mst_pt')
+		LIMIT 1
+	`).Scan(&tbl)
+
+	if tbl != "" {
+		q := fmt.Sprintf(`
+			SELECT COALESCE(
+				NULLIF(TRIM(to_jsonb(p)->>'pt_nama'), ''),
+				NULLIF(TRIM(to_jsonb(p)->>'nama_pt'), ''),
+				NULLIF(TRIM(to_jsonb(p)->>'perusahaan_nama'), ''),
+				''
+			)
+			FROM public.%s p
+			WHERE UPPER(TRIM(COALESCE(
+				to_jsonb(p)->>'pt_id',
+				to_jsonb(p)->>'kode_pt',
+				to_jsonb(p)->>'id',
+				''
+			))) = ?
+			LIMIT 1
+		`, tbl)
+		database.Raw(q, ptClean).Scan(&ptName)
+	}
+	return strings.TrimSpace(ptName)
 }
