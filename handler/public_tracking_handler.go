@@ -28,11 +28,11 @@ func resolveDefaultStatKeterangan(statUrut int) string {
 	case 6:
 		return "Barang diterima di gudang"
 	case 7:
-		return "Barang Diloper Oleh Petugas :"
+		return "Barang sedang dalam proses pengantaran (Loper)"
 	case 8:
 		return "Pengiriman tertunda / gagal antar"
 	case 9:
-		return "Barang Diloper Ulang Oleh Petugas :"
+		return "Barang dalam pengantaran ulang"
 	case 14, 15, 16, 17:
 		return "Update operasional kiriman"
 	case 299:
@@ -42,48 +42,6 @@ func resolveDefaultStatKeterangan(statUrut int) string {
 	default:
 		return "Proses operasional kiriman"
 	}
-}
-
-// Cari No. Manifes Loper & tanggalnya dari modul Loper (opr_t_eloper + tabel detailnya) berdasarkan No. BTT
-// Cari No. Manifes Loper & tanggalnya dari opr_t_eloper + opr_t_eloperdetail berdasarkan No. BTT
-func resolveLoperManifest(database *gorm.DB, bttID string) (noManifes string, tglLoper string, jamLoper string) {
-	if database == nil || bttID == "" {
-		return "", "", ""
-	}
-
-	var hasEloper, hasEloperDetail *string
-	_ = database.Raw("SELECT to_regclass('public.opr_t_eloper')").Scan(&hasEloper).Error
-	_ = database.Raw("SELECT to_regclass('public.opr_t_eloperdetail')").Scan(&hasEloperDetail).Error
-	if hasEloper == nil || *hasEloper == "" || hasEloperDetail == nil || *hasEloperDetail == "" {
-		return "", "", ""
-	}
-
-	type LoperResult struct {
-		NoManifes string `gorm:"column:no_manifes"`
-		TglLoper  string `gorm:"column:tgl_loper"`
-		JamLoper  string `gorm:"column:jam_loper"`
-	}
-
-	query := `
-		SELECT
-			TRIM(h.loper_eid) AS no_manifes,
-			COALESCE(TO_CHAR(h.loper_tanggal, 'DD/MM/YYYY'), '') AS tgl_loper,
-			COALESCE(TO_CHAR(h.loper_tanggal, 'HH24:MI:SS'), '') AS jam_loper
-		FROM public.opr_t_eloperdetail d
-		JOIN public.opr_t_eloper h
-		  ON TRIM(h.loper_eid) = TRIM(d.loperd_eloperid)
-		WHERE UPPER(TRIM(d.loperd_bttid)) = ?
-		  AND COALESCE(UPPER(TRIM(h.loper_aktifyn)), 'Y') <> 'N'
-		ORDER BY h.loper_tanggal DESC, h.loper_eid DESC
-		LIMIT 1
-	`
-
-	var res LoperResult
-	if err := database.Raw(query, strings.ToUpper(strings.TrimSpace(bttID))).Scan(&res).Error; err == nil && res.NoManifes != "" {
-		return res.NoManifes, res.TglLoper, res.JamLoper
-	}
-
-	return "", "", ""
 }
 
 // GET /api/public/track-resi?resi=001122026C000465
@@ -130,67 +88,168 @@ func PublicTrackResiHandler(c *gin.Context) {
 	matchedPT := "C"
 	resolvedResi := rawInput
 
-	// 2. Cari BTT di database PT kandidat
+	// 2. Cari BTT di database PT kandidat + Tarik Data Real-Time dari LOPER BTT (opr_t_eloper & opr_t_ebbl)
 	for _, pt := range ptCandidates {
 		database, ok := db.ResolveDB(pt)
 		if !ok || database == nil {
 			continue
 		}
 
-		var hasLspbTbl *string
-		_ = database.Raw("SELECT to_regclass('public.opr_t_transportlspb')").Scan(&hasLspbTbl).Error
+		var hasLoperTbl, hasBblTbl, hasLeadTbl, hasLiburTbl, hasServTbl *string
+		_ = database.Raw("SELECT to_regclass('public.opr_t_eloper')").Scan(&hasLoperTbl).Error
+		_ = database.Raw("SELECT to_regclass('public.opr_t_ebbl')").Scan(&hasBblTbl).Error
+		_ = database.Raw("SELECT to_regclass('public.opr_t_transportplanningleadtime')").Scan(&hasLeadTbl).Error
+		_ = database.Raw("SELECT to_regclass('public.opr_m_harilibur')").Scan(&hasLiburTbl).Error
+		_ = database.Raw("SELECT to_regclass('public.mkt_m_service')").Scan(&hasServTbl).Error
 
-		lspbJoin := ""
-		tglBerangkatExpr := "''"
-		tglDiterimaExpr := "''"
-		namaPenerimaExpr := "''"
+		loperJoin := ""
+		tglDikirimExpr := "''"
+		jamDikirimExpr := "''"
+		noLoperExpr := "''"
+		namaSopirExpr := "''"
+		noMobilExpr := "''"
 
-		if hasLspbTbl != nil && *hasLspbTbl != "" {
-			lspbJoin = `
+		if hasLoperTbl != nil && *hasLoperTbl != "" {
+			loperJoin = `
 				LEFT JOIN LATERAL (
 					SELECT
-						MAX(t.tanggal_berangkat) AS tanggal_berangkat,
-						MAX(t.tanggal_diterima) AS tanggal_diterima,
-						MAX(NULLIF(TRIM(t.nama_penerima), '')) AS nama_penerima
-					FROM public.opr_t_transportlspb t
-					WHERE UPPER(TRIM(COALESCE(t.nomorbtt, ''))) = UPPER(TRIM(e.bttt_id))
-					   OR (COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', '') <> '' AND UPPER(TRIM(COALESCE(t.dn_od_sj, ''))) = UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))))
-				) l ON TRUE
+						TRIM(l.loper_eid) AS loper_eid,
+						l.loper_tanggal,
+						COALESCE(TRIM(l.loper_nomobil), '') AS loper_nomobil,
+						COALESCE(TRIM(k.kry_nama), '') AS nama_sopir
+					FROM public.opr_t_eloperdetail d
+					INNER JOIN public.opr_t_eloper l ON TRIM(l.loper_eid) = TRIM(d.loperd_eloperid)
+					LEFT JOIN public.hrd_m_karyawan k ON TRIM(k.kry_nip) = TRIM(l.loper_nipsopir)
+					WHERE UPPER(TRIM(d.loperd_bttid)) = UPPER(TRIM(e.bttt_id))
+					  AND COALESCE(TRIM(l.loper_aktifyn), 'Y') = 'Y'
+					ORDER BY l.loper_tanggal DESC
+					LIMIT 1
+				) lp ON TRUE
 			`
-			tglBerangkatExpr = `COALESCE(
-				CASE
-					WHEN l.tanggal_berangkat::text LIKE '%/%/%' THEN TO_CHAR(TO_DATE(SPLIT_PART(l.tanggal_berangkat::text, ' ', 1), 'MM/DD/YYYY'), 'DD/MM/YYYY')
-					WHEN NULLIF(SPLIT_PART(COALESCE(l.tanggal_berangkat::text, ''), ' ', 1), '') IS NOT NULL THEN TO_CHAR(SPLIT_PART(l.tanggal_berangkat::text, ' ', 1)::date, 'DD/MM/YYYY')
-					ELSE ''
-				END, ''
-			)`
-			tglDiterimaExpr = `COALESCE(
-				CASE
-					WHEN l.tanggal_diterima::text LIKE '%/%/%' THEN TO_CHAR(TO_DATE(SPLIT_PART(l.tanggal_diterima::text, ' ', 1), 'MM/DD/YYYY'), 'DD/MM/YYYY')
-					WHEN NULLIF(SPLIT_PART(COALESCE(l.tanggal_diterima::text, ''), ' ', 1), '') IS NOT NULL THEN TO_CHAR(SPLIT_PART(l.tanggal_diterima::text, ' ', 1)::date, 'DD/MM/YYYY')
-					ELSE ''
-				END, ''
-			)`
-			namaPenerimaExpr = `COALESCE(TRIM(l.nama_penerima), '')`
+			tglDikirimExpr = `COALESCE(TO_CHAR(lp.loper_tanggal, 'DD/MM/YYYY'), '')`
+			jamDikirimExpr = `COALESCE(TO_CHAR(lp.loper_tanggal, 'HH24:MI'), '')`
+			noLoperExpr = `COALESCE(lp.loper_eid, '')`
+			namaSopirExpr = `COALESCE(lp.nama_sopir, '')`
+			noMobilExpr = `COALESCE(lp.loper_nomobil, '')`
 		}
 
-		sjWhereClause := `OR UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))) = ?`
-		if lspbJoin != "" {
-			sjWhereClause = `OR UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))) = ?
-			   OR EXISTS (
-					SELECT 1 FROM public.opr_t_transportlspb t2
-					WHERE UPPER(TRIM(COALESCE(t2.nomorbtt, ''))) = UPPER(TRIM(e.bttt_id))
-					  AND UPPER(TRIM(COALESCE(t2.dn_od_sj, ''))) = ?
-			   )`
+		bblJoin := ""
+		statusBblExpr := "''"
+		tglDiterimaExpr := "''"
+		jamDiterimaExpr := "''"
+		penerimaBblExpr := "''"
+		ketBblExpr := "''"
+
+		if hasBblTbl != nil && *hasBblTbl != "" {
+			bblJoin = `
+				LEFT JOIN LATERAL (
+					SELECT
+						UPPER(TRIM(COALESCE(b.bbl_terimayn, ''))) AS bbl_terimayn,
+						b.bbl_tanggal,
+						COALESCE(
+							NULLIF(TRIM(to_jsonb(b)->>'bbl_penerima'), ''),
+							NULLIF(TRIM(to_jsonb(b)->>'bbl_namapenerima'), ''),
+							NULLIF(TRIM(b.bbl_updateid), ''),
+							''
+						) AS penerima_bbl,
+						COALESCE(
+							NULLIF(TRIM(to_jsonb(b)->>'bbl_keterangan'), ''),
+							NULLIF(TRIM(to_jsonb(b)->>'bbl_ket'), ''),
+							''
+						) AS ket_bbl
+					FROM public.opr_t_ebbl b
+					WHERE UPPER(TRIM(b.bbl_bttid)) = UPPER(TRIM(e.bttt_id))
+					  AND COALESCE(TRIM(b.bbl_aktifyn), 'Y') = 'Y'
+					ORDER BY b.bbl_tanggal DESC
+					LIMIT 1
+				) bbl ON TRUE
+			`
+			statusBblExpr = `COALESCE(bbl.bbl_terimayn, '')`
+			tglDiterimaExpr = `CASE WHEN bbl.bbl_terimayn = 'Y' THEN COALESCE(TO_CHAR(bbl.bbl_tanggal, 'DD/MM/YYYY'), '') ELSE '' END`
+			jamDiterimaExpr = `COALESCE(TO_CHAR(bbl.bbl_tanggal, 'HH24:MI'), '')`
+			penerimaBblExpr = `COALESCE(bbl.penerima_bbl, '')`
+			ketBblExpr = `COALESCE(bbl.ket_bbl, '')`
 		}
+
+		servJoin := ""
+		servNameExpr := "'DARAT'"
+		if hasServTbl != nil && *hasServTbl != "" {
+			servJoin = `LEFT JOIN public.mkt_m_service s ON s.serv_id::text = COALESCE(to_jsonb(e)->>'bttt_servid', '')`
+			servNameExpr = `UPPER(COALESCE(NULLIF(TRIM(s.serv_name), ''), 'DARAT'))`
+		}
+
+		leadJoin := ""
+		leadDaysExpr := "3" // Fallback default 3 hari kerja jika kota tujuan belum terdaftar di master leadtime
+		if hasLeadTbl != nil && *hasLeadTbl != "" {
+			custMatch := `COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_asalcustid'), ''), '')`
+			leadJoin = fmt.Sprintf(`
+				LEFT JOIN LATERAL (
+					SELECT lt.darat, lt.laut, lt.udara
+					FROM public.opr_t_transportplanningleadtime lt
+					WHERE (lt.customer_id = %s OR %s = '')
+					  AND (
+						  UPPER(lt.kota_tujuan) = UPPER(COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_tujuankota'), ''), ''))
+						  OR UPPER(lt.kabupaten) = UPPER(COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_tujuankota'), ''), ''))
+						  OR REGEXP_REPLACE(UPPER(lt.kota_tujuan), '^(KAB\.|KABUPATEN|KOTA)\s+', '') = REGEXP_REPLACE(UPPER(COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_tujuankota'), ''), '')), '^(KAB\.|KABUPATEN|KOTA)\s+', '')
+					  )
+					ORDER BY
+						CASE WHEN lt.customer_id = %s AND %s <> '' THEN 0 ELSE 1 END ASC,
+						CASE WHEN UPPER(lt.kota_asal) = UPPER(COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_asalkota'), ''), 'BEKASI')) THEN 0 ELSE 1 END ASC
+					LIMIT 1
+				) lt ON TRUE
+			`, custMatch, custMatch, custMatch, custMatch)
+
+			leadDaysExpr = fmt.Sprintf(`
+				CASE
+					WHEN %s = 'LAUT' AND COALESCE(lt.laut, 0) > 0 THEN lt.laut
+					WHEN %s = 'UDARA' AND COALESCE(lt.udara, 0) > 0 THEN lt.udara
+					WHEN COALESCE(lt.darat, 0) > 0 THEN lt.darat
+					ELSE GREATEST(COALESCE(lt.darat, 0), COALESCE(lt.laut, 0), COALESCE(lt.udara, 0), 3)
+				END
+			`, servNameExpr, servNameExpr)
+		}
+
+		liburCondition := ""
+		if hasLiburTbl != nil && *hasLiburTbl != "" {
+			liburCondition = `AND NOT EXISTS (SELECT 1 FROM public.opr_m_harilibur hl WHERE hl.tanggal = gs::date)`
+		}
+
+		estimasiExpr := fmt.Sprintf(`
+			CASE
+				WHEN e.bttt_tanggal IS NULL THEN ''
+				ELSE TO_CHAR(COALESCE((
+					SELECT gs::date
+					FROM generate_series(
+						e.bttt_tanggal::date + 1,
+						e.bttt_tanggal::date + ((%s) * 3) + 15,
+						'1 day'::interval
+					) gs
+					WHERE EXTRACT(ISODOW FROM gs) NOT IN (6, 7)
+					  %s
+					ORDER BY gs ASC
+					OFFSET GREATEST((%s) - 1, 0)
+					LIMIT 1
+				), e.bttt_tanggal::date + (%s)), 'DD/MM/YYYY')
+			END
+		`, leadDaysExpr, liburCondition, leadDaysExpr, leadDaysExpr)
 
 		queryBtt := fmt.Sprintf(`
 			SELECT
 				TRIM(e.bttt_id) AS bttt_id,
 				COALESCE(TO_CHAR(e.bttt_tanggal, 'DD/MM/YYYY HH24:MI'), '-') AS bttt_tanggal,
+				COALESCE(TO_CHAR(e.bttt_tanggal, 'DD/MM/YYYY'), '-') AS tgl_sampai_dakota,
 				%s AS tgl_dikirim,
+				%s AS jam_dikirim,
+				%s AS no_loper,
+				%s AS nama_sopir,
+				%s AS no_mobil,
+				%s AS status_bbl,
+				%s AS estimasi_tiba,
 				%s AS tgl_diterima,
+				%s AS jam_diterima,
 				%s AS nama_penerima,
+				%s AS ket_bbl,
+				%s AS service_name,
 				UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_aktifyn', 'Y'))) AS bttt_aktifyn,
 				COALESCE(to_jsonb(e)->>'bttt_asalname', '-') AS asal_name,
 				COALESCE(to_jsonb(e)->>'bttt_asalkota', '-') AS asal_kota,
@@ -198,6 +257,10 @@ func PublicTrackResiHandler(c *gin.Context) {
 				COALESCE(to_jsonb(e)->>'bttt_tujuanalamat', '') AS tujuan_alamat,
 				COALESCE(to_jsonb(e)->>'bttt_tujuankota', '') AS tujuan_kota,
 				COALESCE(to_jsonb(e)->>'bttt_tujuankelurahan', '') AS tujuan_kelurahan,
+				COALESCE(to_jsonb(e)->>'bttt_tujuankecamatan', '') AS tujuan_kecamatan,
+				COALESCE(NULLIF(to_jsonb(e)->>'bttt_jmlunit', '')::int, 1) AS jml_unit,
+				COALESCE(to_jsonb(e)->>'bttt_berat', '0') AS berat,
+				COALESCE(NULLIF(TRIM(to_jsonb(e)->>'bttt_nosuratjalan'), ''), '') AS no_surat_jalan,
 				UPPER(COALESCE(to_jsonb(a)->>'agen_nama', 'DLI PUSAT')) AS agen_asal_nama,
 				COALESCE(to_jsonb(a)->>'agen_phone1', to_jsonb(a)->>'agen_phone', '') AS agen_asal_phone1,
 				COALESCE(to_jsonb(a)->>'agen_phone2', '') AS agen_asal_phone2,
@@ -206,19 +269,19 @@ func PublicTrackResiHandler(c *gin.Context) {
 			LEFT JOIN public.glb_m_agen a
 				ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(to_jsonb(e)->>'bttt_asalagenid', '')), 3, '0')
 			%s
+			%s
+			%s
+			%s
 			WHERE UPPER(TRIM(e.bttt_id)) = ?
-			   %s
+			   OR UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_nosuratjalan', ''))) = ?
 			ORDER BY CASE WHEN UPPER(TRIM(e.bttt_id)) = ? THEN 0 ELSE 1 END ASC
 			LIMIT 1
-		`, tglBerangkatExpr, tglDiterimaExpr, namaPenerimaExpr, lspbJoin, sjWhereClause)
+		`, tglDikirimExpr, jamDikirimExpr, noLoperExpr, namaSopirExpr, noMobilExpr,
+			statusBblExpr, estimasiExpr, tglDiterimaExpr, jamDiterimaExpr, penerimaBblExpr, ketBblExpr,
+			servNameExpr, loperJoin, bblJoin, servJoin, leadJoin)
 
 		var rows []map[string]interface{}
-		var err error
-		if lspbJoin != "" {
-			err = database.Raw(queryBtt, rawInput, rawInput, rawInput, rawInput).Scan(&rows).Error
-		} else {
-			err = database.Raw(queryBtt, rawInput, rawInput, rawInput).Scan(&rows).Error
-		}
+		err := database.Raw(queryBtt, rawInput, rawInput, rawInput).Scan(&rows).Error
 
 		if err != nil {
 			continue
@@ -235,9 +298,6 @@ func PublicTrackResiHandler(c *gin.Context) {
 	if matchedDB == nil {
 		matchedDB, _ = db.ResolveDB("C")
 	}
-
-	// Ambil data NO. MANIFES LOPER dari modul Loper (opr_t_eloper)
-	noManifesLoper, tglLoper, jamLoper := resolveLoperManifest(matchedDB, resolvedResi)
 
 	// 3. Ambil Riwayat Perjalanan dari public.mkt_t_ehistory secara aman
 	type HistRow struct {
@@ -349,7 +409,6 @@ func PublicTrackResiHandler(c *gin.Context) {
 
 	var timeline []TimelineItem
 	hasStat0 := false
-	hasStatDepart := false
 	hasStatLoper := false
 	hasStatDelivered := false
 
@@ -371,7 +430,6 @@ func PublicTrackResiHandler(c *gin.Context) {
 				ket += ". Untuk Tujuan : " + alamatTujuanStr
 			}
 		case 1, 3, 4:
-			hasStatDepart = true
 			hk := strings.TrimSpace(r.HistKet)
 			if len(hk) > 15 {
 				prefixKet := strings.TrimSpace(hk[:len(hk)-15])
@@ -385,15 +443,7 @@ func PublicTrackResiHandler(c *gin.Context) {
 			ket = strings.TrimSpace(fmt.Sprintf("%s %s", baseStatKet, r.AgenNama))
 		case 7, 9:
 			hasStatLoper = true
-			manifesCode := strings.TrimSpace(r.HistKet)
-			if noManifesLoper != "" {
-				manifesCode = noManifesLoper
-			}
-			if manifesCode != "" {
-				ket = fmt.Sprintf("Barang Diloper Oleh Petugas : %s", manifesCode)
-			} else {
-				ket = "Barang Diloper Oleh Petugas"
-			}
+			ket = strings.TrimSpace(fmt.Sprintf("%s %s", baseStatKet, r.HistKet))
 			posisi = "Dalam Proses Pengantaran"
 		case 8:
 			if r.ReasonLokal != "" {
@@ -428,57 +478,77 @@ func PublicTrackResiHandler(c *gin.Context) {
 		})
 	}
 
-	// Lengkapi milestone otomatis dari econote, Loper, & LSPB jika mkt_t_ehistory belum mencatat tahapan tersebut
+	// Lengkapi milestone real-time dari LOPER BTT (opr_t_eloper & opr_t_ebbl) jika belum tercatat di mkt_t_ehistory
 	if foundBtt != nil {
-		var deliveredItem *TimelineItem
-		var loperItem *TimelineItem
-		var departItem *TimelineItem
-		var loketItem *TimelineItem
+		var autoItems []TimelineItem
 
-		// 1) Milestone Diterima Penerima (dari opr_t_transportlspb)
+		// 1) Milestone Real-Time dari BBL Loper (Diterima / Gagal beserta Jam Real-Time)
+		statusBbl := getStr(foundBtt, "status_bbl")
 		tglDiterima := getStr(foundBtt, "tgl_diterima")
-		namaPenerima := getStr(foundBtt, "nama_penerima")
-		if !hasStatDelivered && tglDiterima != "" {
+		jamDiterima := getStr(foundBtt, "jam_diterima")
+		penerimaBbl := getStr(foundBtt, "nama_penerima")
+		ketBbl := getStr(foundBtt, "ket_bbl")
+
+		if !hasStatDelivered && statusBbl == "Y" && tglDiterima != "" {
 			ketTerima := "Paket telah diterima"
-			if namaPenerima != "" {
-				ketTerima += " oleh " + namaPenerima
+			if penerimaBbl != "" {
+				ketTerima += " (Diinput / Diterima oleh: " + penerimaBbl + ")"
 			}
-			deliveredItem = &TimelineItem{
+			autoItems = append(autoItems, TimelineItem{
 				Tanggal:     tglDiterima,
-				Jam:         "",
+				Jam:         jamDiterima,
 				StatUrut:    299,
 				Keterangan:  ketTerima,
 				Posisi:      "DITERIMA",
 				IsDelivered: true,
+			})
+		} else if statusBbl == "N" && jamDiterima != "" {
+			ketGagal := "Pengiriman tertunda / gagal loper"
+			if ketBbl != "" {
+				ketGagal += " (" + ketBbl + ")"
 			}
+			autoItems = append(autoItems, TimelineItem{
+				Tanggal:    getStr(foundBtt, "tgl_dikirim"),
+				Jam:        jamDiterima,
+				StatUrut:   8,
+				Keterangan: ketGagal,
+				Posisi:     "GAGAL ANTAR",
+			})
 		}
 
-		// 2) Milestone Barang Diloper Oleh Petugas (dari opr_t_eloper)
-		if !hasStatLoper && noManifesLoper != "" {
-			loperItem = &TimelineItem{
-				Tanggal:    tglLoper,
-				Jam:        jamLoper,
-				StatUrut:   7,
-				Keterangan: fmt.Sprintf("Barang Diloper Oleh Petugas : %s", noManifesLoper),
-				Posisi:     "Dalam Proses Pengantaran",
-			}
-		}
-
-		// 3) Milestone Berangkat / Dikirim (dari opr_t_transportlspb)
+		// 2) Milestone Sedang Diantar Loper (dari opr_t_eloper & opr_t_eloperdetail)
 		tglDikirim := getStr(foundBtt, "tgl_dikirim")
-		tujuanKota := getStr(foundBtt, "tujuan_kota")
-		if !hasStatDepart && tglDikirim != "" {
-			ketKirim := fmt.Sprintf("Barang berangkat dikirim dari %s menuju %s", getStr(foundBtt, "agen_asal_nama"), tujuanKota)
-			departItem = &TimelineItem{
-				Tanggal:    tglDikirim,
-				Jam:        "",
-				StatUrut:   4,
-				Keterangan: strings.TrimSpace(ketKirim),
-				Posisi:     "Dalam Perjalanan",
+		jamDikirim := getStr(foundBtt, "jam_dikirim")
+		noLoper := getStr(foundBtt, "no_loper")
+		namaSopir := getStr(foundBtt, "nama_sopir")
+		noMobil := getStr(foundBtt, "no_mobil")
+
+		if !hasStatLoper && tglDikirim != "" {
+			ketLoper := "Barang sedang dalam proses pengantaran kurir (Loper)"
+			var detailLoper []string
+			if noLoper != "" {
+				detailLoper = append(detailLoper, "No. Loper: "+noLoper)
 			}
+			if namaSopir != "" && namaSopir != "-" {
+				detailLoper = append(detailLoper, "Sopir: "+namaSopir)
+			}
+			if noMobil != "" && noMobil != "-" {
+				detailLoper = append(detailLoper, "Armada: "+noMobil)
+			}
+			if len(detailLoper) > 0 {
+				ketLoper += " [" + strings.Join(detailLoper, " • ") + "]"
+			}
+
+			autoItems = append(autoItems, TimelineItem{
+				Tanggal:    tglDikirim,
+				Jam:        jamDikirim,
+				StatUrut:   7,
+				Keterangan: ketLoper,
+				Posisi:     "Dalam Proses Pengantaran",
+			})
 		}
 
-		// 4) Milestone Sampai / Diterima di Loket Dakota
+		// 3) Milestone Sampai / Diterima di Loket Dakota (dari mkt_t_econote)
 		if !hasStat0 {
 			ketAwal := fmt.Sprintf("Barang sampai & diterima di loket %s, %s", getStr(foundBtt, "agen_asal_nama"), ptLabel)
 			if alamatTujuanStr != "" {
@@ -491,39 +561,46 @@ func PublicTrackResiHandler(c *gin.Context) {
 				tglOnly = spParts[0]
 				jamOnly = spParts[1]
 			}
-			loketItem = &TimelineItem{
+			autoItems = append(autoItems, TimelineItem{
 				Tanggal:    tglOnly,
 				Jam:        jamOnly,
 				StatUrut:   0,
 				Keterangan: ketAwal,
 				Posisi:     getStr(foundBtt, "agen_asal_nama"),
+			})
+		}
+
+		// Gabungkan: status terbaru di atas, status diterima loket di paling bawah
+		if len(timeline) == 0 {
+			timeline = autoItems
+		} else {
+			for _, ai := range autoItems {
+				if ai.StatUrut == 0 {
+					timeline = append(timeline, ai)
+				} else if ai.StatUrut == 299 {
+					timeline = append([]TimelineItem{ai}, timeline...)
+				} else if ai.StatUrut == 7 {
+					// Sisipkan di atas status awal jika belum ada status loper
+					timeline = append([]TimelineItem{ai}, timeline...)
+				}
 			}
 		}
 
-		// Susun urutan: Diterima (atas) -> Loper -> Riwayat existing / Berangkat -> Diterima loket (bawah)
-		if len(timeline) == 0 {
-			for _, item := range []*TimelineItem{deliveredItem, loperItem, departItem, loketItem} {
-				if item != nil {
-					timeline = append(timeline, *item)
+		// Lengkapi tgl_dikirim & tgl_diterima pada summary jika berasal dari ehistory
+		if getStr(foundBtt, "tgl_dikirim") == "" {
+			for _, item := range timeline {
+				if item.StatUrut == 7 || item.StatUrut == 1 || item.StatUrut == 4 {
+					foundBtt["tgl_dikirim"] = item.Tanggal
+					break
 				}
 			}
-		} else {
-			if loperItem != nil {
-				// Sisipkan tepat di bawah status DITERIMA jika baris paling atas sudah DITERIMA
-				if timeline[0].IsDelivered {
-					updated := make([]TimelineItem, 0, len(timeline)+1)
-					updated = append(updated, timeline[0], *loperItem)
-					updated = append(updated, timeline[1:]...)
-					timeline = updated
-				} else {
-					timeline = append([]TimelineItem{*loperItem}, timeline...)
+		}
+		if getStr(foundBtt, "tgl_diterima") == "" {
+			for _, item := range timeline {
+				if item.IsDelivered {
+					foundBtt["tgl_diterima"] = item.Tanggal
+					break
 				}
-			}
-			if deliveredItem != nil {
-				timeline = append([]TimelineItem{*deliveredItem}, timeline...)
-			}
-			if loketItem != nil {
-				timeline = append(timeline, *loketItem)
 			}
 		}
 	}
@@ -542,14 +619,13 @@ func PublicTrackResiHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"status":           "success",
-		"resi":             resolvedResi,
-		"corporate":        ptLabel,
-		"is_active":        isActive,
-		"agen_asal":        agenAsal,
-		"agen_phones":      phones,
-		"no_manifes_loper": noManifesLoper,
-		"summary":          foundBtt,
-		"timeline":         timeline,
+		"status":      "success",
+		"resi":        resolvedResi,
+		"corporate":   ptLabel,
+		"is_active":   isActive,
+		"agen_asal":   agenAsal,
+		"agen_phones": phones,
+		"summary":     foundBtt,
+		"timeline":    timeline,
 	})
 }

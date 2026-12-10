@@ -9,20 +9,24 @@ import (
 )
 
 type AgingPiutangRow struct {
-	CustID        string  `json:"cust_id"`
-	CustName      string  `json:"cust_name"`
-	CabangNama    string  `json:"cabang_nama"`
-	NoInvoice     string  `json:"no_invoice"`
-	TglInvoice    string  `json:"tgl_invoice"`
-	TglJatuhTempo string  `json:"tgl_jatuh_tempo"`
-	TotalTagihan  float64 `json:"total_tagihan"`
-	TotalBayar    float64 `json:"total_bayar"`
-	SisaPiutang   float64 `json:"sisa_piutang"`
-	UmurHari      int     `json:"umur_hari"`
-	BucketCurrent float64 `json:"bucket_current"` // 0 - 30 hari
-	Bucket31_60   float64 `json:"bucket_31_60"`   // 31 - 60 hari
-	Bucket61_90   float64 `json:"bucket_61_90"`   // 61 - 90 hari
-	BucketOver90  float64 `json:"bucket_over_90"` // > 90 hari
+	CustID        string  `json:"cust_id" gorm:"column:cust_id"`
+	CustName      string  `json:"cust_name" gorm:"column:cust_name"`
+	CabangID      string  `json:"cabang_id" gorm:"column:cabang_id"`
+	CabangNama    string  `json:"cabang_nama" gorm:"column:cabang_nama"`
+	NoInvoice     string  `json:"no_invoice" gorm:"column:no_invoice"`
+	TglInvoice    string  `json:"tgl_invoice" gorm:"column:tgl_invoice"`
+	TglTukar      string  `json:"tgl_tukar" gorm:"column:tgl_tukar"`
+	NamaTukar     string  `json:"nama_tukar" gorm:"column:nama_tukar"`
+	TglJT         string  `json:"tgl_jt" gorm:"column:tgl_jt"`
+	TglJatuhTempo string  `json:"tgl_jatuh_tempo" gorm:"column:tgl_jatuh_tempo"`
+	TotalTagihan  float64 `json:"total_tagihan" gorm:"column:total_tagihan"`
+	TotalBayar    float64 `json:"total_bayar" gorm:"column:total_bayar"`
+	SisaPiutang   float64 `json:"sisa_piutang" gorm:"column:sisa_piutang"`
+	UmurHari      int     `json:"umur_hari" gorm:"column:umur_hari"`
+	BucketCurrent float64 `json:"bucket_current"`
+	Bucket31_60   float64 `json:"bucket_31_60"`
+	Bucket61_90   float64 `json:"bucket_61_90"`
+	BucketOver90  float64 `json:"bucket_over_90"`
 }
 
 // GET /api/piutang/aging
@@ -42,7 +46,6 @@ func GetAgingPiutangHandler(c *gin.Context) {
 	custID := strings.TrimSpace(c.Query("cust_id"))
 	bypassTanggal := c.Query("bypass_tanggal") == "true" || c.Query("bypass_tanggal") == "1"
 
-	// 1. Susun filter tanggal untuk subquery pembayaran agar tidak scan seluruh tabel
 	subqueryDateFilter := ""
 	var subqueryParams []interface{}
 	if !bypassTanggal && startDate != "" && endDate != "" {
@@ -52,48 +55,89 @@ func GetAgingPiutangHandler(c *gin.Context) {
 
 	subquerySql := fmt.Sprintf(`LEFT JOIN (
 		SELECT 
-			d.artid_artihid, 
+			TRIM(d.artid_artihid) AS artid_artihid, 
 			SUM(COALESCE(r.trectddd_bayar, 0)) AS total_terbayar
 		FROM public.art_t_invoiced d
-		INNER JOIN public.art_t_invoiceh inv ON inv.artih_id = d.artid_artihid
-		LEFT JOIN public.art_t_receiptdddd r ON r.trectddd_nobtt = d.artid_bttid
+		INNER JOIN public.art_t_invoiceh inv ON TRIM(inv.artih_id) = TRIM(d.artid_artihid)
+		LEFT JOIN public.art_t_receiptdddd r ON TRIM(r.trectddd_nobtt) = TRIM(d.artid_bttid)
 		WHERE COALESCE(inv.artih_delete, 'N') = 'N'%s
-		GROUP BY d.artid_artihid
-	) rp ON rp.artid_artihid = h.artih_id`, subqueryDateFilter)
+		GROUP BY TRIM(d.artid_artihid)
+	) rp ON rp.artid_artihid = TRIM(h.artih_id)`, subqueryDateFilter)
 
-	// 2. Query Utama
+	// Subquery agregat Tukar Faktur (mencocokkan format /FP maupun 11-digit migrasi)
+	tfJoinSql := `LEFT JOIN (
+		SELECT
+			TRIM(artitf_artihid) AS tf_id,
+			MAX(artitf_tanggal) AS tgl_tukar,
+			MAX(COALESCE(artitf_nama, '')) AS nama_tukar,
+			MAX(artitf_tgljt) AS tgl_jt_tf
+		FROM public.art_t_invoicetf
+		WHERE TRIM(COALESCE(artitf_artihid, '')) <> ''
+		GROUP BY TRIM(artitf_artihid)
+	) tf ON (
+		TRIM(LOWER(tf.tf_id)) = TRIM(LOWER(h.artih_id))
+		OR (
+			TRIM(tf.tf_id) ~ '^[0-9]{11}$'
+			AND TRIM(LOWER(h.artih_id)) = LOWER(
+				LEFT(TRIM(tf.tf_id), 3) || RIGHT(TRIM(tf.tf_id), 4) || '/' ||
+				SUBSTRING(TRIM(tf.tf_id), 4, 2) || '/20' || SUBSTRING(TRIM(tf.tf_id), 6, 2) || '/FP'
+			)
+		)
+		OR (
+			TRIM(h.artih_id) ~ '^[0-9]{11}$'
+			AND TRIM(LOWER(tf.tf_id)) = LOWER(
+				LEFT(TRIM(h.artih_id), 3) || RIGHT(TRIM(h.artih_id), 4) || '/' ||
+				SUBSTRING(TRIM(h.artih_id), 4, 2) || '/20' || SUBSTRING(TRIM(h.artih_id), 6, 2) || '/FP'
+			)
+		)
+	)`
+
 	query := database.Table("public.art_t_invoiceh h").
 		Select(`
-			h.artih_custid AS cust_id,
+			TRIM(h.artih_custid) AS cust_id,
 			COALESCE(c.cust_name, h.artih_custname) AS cust_name,
+			LPAD(LEFT(TRIM(h.artih_id), 3), 3, '0') AS cabang_id,
 			COALESCE(a.agen_nama, 'DLI PUSAT') AS cabang_nama,
-			h.artih_id AS no_invoice,
+			TRIM(h.artih_id) AS no_invoice,
 			TO_CHAR(h.artih_tanggal, 'YYYY-MM-DD') AS tgl_invoice,
-			TO_CHAR(h.artih_tanggal + INTERVAL '30 days', 'YYYY-MM-DD') AS tgl_jatuh_tempo,
+			COALESCE(TO_CHAR(tf.tgl_tukar, 'YYYY-MM-DD'), '-') AS tgl_tukar,
+			COALESCE(NULLIF(TRIM(tf.nama_tukar), ''), '-') AS nama_tukar,
+			COALESCE(
+				TO_CHAR(tf.tgl_jt_tf, 'YYYY-MM-DD'),
+				TO_CHAR(NULLIF(to_jsonb(h)->>'artih_tgltempo', '')::date, 'YYYY-MM-DD'),
+				TO_CHAR(COALESCE(tf.tgl_tukar, h.artih_tanggal) + (
+					COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(to_jsonb(c)->>'cust_kredit', to_jsonb(c)->>'cust_top', '30'), '[^0-9]', '', 'g'), ''), '30')::int || ' days'
+				)::interval, 'YYYY-MM-DD')
+			) AS tgl_jt,
+			COALESCE(
+				TO_CHAR(tf.tgl_jt_tf, 'YYYY-MM-DD'),
+				TO_CHAR(NULLIF(to_jsonb(h)->>'artih_tgltempo', '')::date, 'YYYY-MM-DD'),
+				TO_CHAR(COALESCE(tf.tgl_tukar, h.artih_tanggal) + (
+					COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(to_jsonb(c)->>'cust_kredit', to_jsonb(c)->>'cust_top', '30'), '[^0-9]', '', 'g'), ''), '30')::int || ' days'
+				)::interval, 'YYYY-MM-DD')
+			) AS tgl_jatuh_tempo,
 			COALESCE(h.artih_total, 0) AS total_tagihan,
 			COALESCE(rp.total_terbayar, 0) AS total_bayar,
 			(COALESCE(h.artih_total, 0) - COALESCE(rp.total_terbayar, 0)) AS sisa_piutang,
-			CURRENT_DATE - (h.artih_tanggal)::date AS umur_hari
+			GREATEST(CURRENT_DATE - COALESCE(tf.tgl_tukar, h.artih_tanggal)::date, 0) AS umur_hari
 		`).
-		Joins("LEFT JOIN public.mkt_m_customer c ON c.cust_id = h.artih_custid").
-		Joins("LEFT JOIN public.glb_m_agen a ON a.agen_id::varchar = LPAD(LEFT(h.artih_id, 3), 3, '0')").
+		Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(c.cust_id) = TRIM(h.artih_custid)").
+		Joins("LEFT JOIN public.glb_m_agen a ON a.agen_id::varchar = LPAD(LEFT(TRIM(h.artih_id), 3), 3, '0')").
 		Joins(subquerySql, subqueryParams...).
+		Joins(tfJoinSql).
 		Where("COALESCE(h.artih_delete, 'N') = 'N'").
 		Where("(COALESCE(h.artih_total, 0) - COALESCE(rp.total_terbayar, 0)) > 0")
 
-	// 3. Filter Tanggal Header Invoice
 	if !bypassTanggal && startDate != "" && endDate != "" {
 		query = query.Where("h.artih_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")
 	}
 
-	// 4. Filter Cabang
 	if cabangID != "" && cabangID != "ALL" {
-		query = query.Where("LPAD(LEFT(h.artih_id, 3), 3, '0') = LPAD(?, 3, '0')", cabangID)
+		query = query.Where("LPAD(LEFT(TRIM(h.artih_id), 3), 3, '0') = LPAD(?, 3, '0')", cabangID)
 	}
 
-	// 5. Filter Customer
 	if custID != "" && custID != "ALL" {
-		query = query.Where("h.artih_custid = ?", custID)
+		query = query.Where("TRIM(h.artih_custid) = TRIM(?)", custID)
 	}
 
 	var rawData []AgingPiutangRow
@@ -102,8 +146,7 @@ func GetAgingPiutangHandler(c *gin.Context) {
 		return
 	}
 
-	// 6. Kalkulasi Umur Piutang (Bucketing) & Summary
-	var finalData []AgingPiutangRow
+	finalData := make([]AgingPiutangRow, 0, len(rawData))
 	var totalCurrent, total31_60, total61_90, totalOver90, grandTotal float64
 
 	for _, item := range rawData {

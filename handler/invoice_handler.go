@@ -37,6 +37,8 @@ type InvoiceListRow struct {
 	ArtihJournalID  string     `json:"artih_journalid" gorm:"column:artih_journalid"`
 	ArtihTglAcc     *time.Time `json:"artih_tglacc" gorm:"column:artih_tglacc"`
 	AgenNama        string     `json:"agen_nama" gorm:"column:agen_nama"`
+	TglTukarFaktur  string     `json:"tgl_tukar_faktur" gorm:"column:tgl_tukar_faktur"`
+	NamaTukarFaktur string     `json:"nama_tukar_faktur" gorm:"column:nama_tukar_faktur"`
 }
 
 type InvoiceBTTDetailRow struct {
@@ -168,6 +170,8 @@ func GetInvoiceListHandler(c *gin.Context) {
 			COALESCE(h.artih_postingyn, 'N') AS artih_postingyn,
 			COALESCE(h.artih_journalid, '') AS artih_journalid,
 			h.artih_tglacc,
+			COALESCE(TO_CHAR(tf.artitf_tanggal, 'YYYY-MM-DD'), '-') AS tgl_tukar_faktur,
+			COALESCE(NULLIF(TRIM(tf.artitf_nama), ''), '-') AS nama_tukar_faktur,
 			COALESCE(a.agen_nama, 'DLI PUSAT') AS agen_nama
 		`).
 		Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(LOWER(c.cust_id)) = TRIM(LOWER(h.artih_custid)) OR (TRIM(COALESCE(h.artih_custid, '')) = '' AND TRIM(LOWER(c.cust_name)) = TRIM(LOWER(h.artih_custname)))").
@@ -237,11 +241,13 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 
 	// Hanya konversi ke format 11-digit jika parameter BUKAN format /FP
 	cleanSearchID := invoiceID
-	if !strings.Contains(invoiceID, "/FP") {
-		d := regexp.MustCompile(`\D`).ReplaceAllString(cleanSearchID, "")
-		if len(d) >= 11 {
-			cleanSearchID = d
-		}
+	d := regexp.MustCompile(`\D`).ReplaceAllString(invoiceID, "")
+	if strings.Contains(strings.ToUpper(invoiceID), "/FP") && len(d) >= 11 {
+		// Konversi 0010037/12/2026/FP -> 00112260037
+		cleanSearchID = fmt.Sprintf("%s%s%s%s", d[:3], d[7:9], d[11:13], d[3:7])
+	} else if len(d) == 11 {
+		// Konversi 00112260037 -> 0010037/12/2026/FP
+		cleanSearchID = fmt.Sprintf("%s%s/%s/20%s/FP", d[:3], d[7:11], d[3:5], d[5:7])
 	}
 
 	// 1. Query Header Invoice Fleksibel (Prioritas Exact Match artih_id)
@@ -298,9 +304,9 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 		Joins("LEFT JOIN public.glb_m_agen a ON a.agen_id::varchar = LPAD(LEFT(h.artih_id, 3), 3, '0')").
 		Where(`COALESCE(h.artih_delete, 'N') <> 'Y' AND (
 			TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?))
-			OR (NOT ? LIKE '%/FP' AND TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)))
-			OR (NOT ? LIKE '%/FP' AND TRIM(LOWER(h.artih_nokw)) = TRIM(LOWER(?)))
-		)`, invoiceID, invoiceID, cleanSearchID, invoiceID, invoiceID).
+			OR TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?))
+			OR TRIM(LOWER(h.artih_nokw)) = TRIM(LOWER(?))
+		)`, invoiceID, cleanSearchID, invoiceID).
 		Order(gorm.Expr("CASE WHEN TRIM(LOWER(h.artih_id)) = TRIM(LOWER(?)) THEN 1 ELSE 2 END", invoiceID)).
 		Take(&header).Error
 
@@ -309,13 +315,18 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 		return
 	}
 
-	// Siapkan varian ID format /FP dan format 11-digit agar detail BTT selalu ditemukan
+	// Siapkan varian ID hanya sebagai fallback jika realHeaderID belum memiliki detail di art_t_invoiced
 	realHeaderID := strings.TrimSpace(fmt.Sprintf("%v", header["artih_id"]))
-	altHeaderID := realHeaderID
-	if strings.Contains(realHeaderID, "/FP") {
+	targetDetailID := realHeaderID
+	var directCount int64
+	database.Table("public.art_t_invoiced").
+		Where("TRIM(LOWER(artid_artihid::varchar)) = TRIM(LOWER(?))", realHeaderID).
+		Count(&directCount)
+
+	if directCount == 0 && strings.Contains(realHeaderID, "/FP") {
 		d := regexp.MustCompile(`\D`).ReplaceAllString(realHeaderID, "")
 		if len(d) >= 11 {
-			altHeaderID = fmt.Sprintf("%s%s%s%s", d[:3], d[7:9], d[11:13], d[3:7])
+			targetDetailID = fmt.Sprintf("%s%s%s%s", d[:3], d[7:9], d[11:13], d[3:7])
 		}
 	}
 
@@ -393,7 +404,8 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 		Joins("LEFT JOIN public.glb_m_agen ag2 ON TRIM(ag2.agen_id::varchar) = TRIM(e.bttt_tujuanagenid::varchar)").
 		Joins("LEFT JOIN public.pck_t_packing p ON TRIM(p.pck_id::varchar) = TRIM(e.bttt_packingid::varchar)").
 		Joins("LEFT JOIN public.mkt_t_asuransi asr ON TRIM(asr.bttt_id::varchar) = TRIM(d.artid_bttid::varchar)").
-		Where("TRIM(LOWER(d.artid_artihid::varchar)) IN (TRIM(LOWER(?)), TRIM(LOWER(?)))", realHeaderID, altHeaderID).
+		// Where("TRIM(LOWER(d.artid_artihid::varchar)) IN (TRIM(LOWER(?)), TRIM(LOWER(?)))", realHeaderID, targetDetailID).
+		Where("TRIM(LOWER(d.artid_artihid::varchar)) = TRIM(LOWER(?))", targetDetailID).
 		Order("COALESCE(e.bttt_tanggal, NOW()) ASC, d.artid_bttid ASC").
 		Scan(&bttList).Error
 

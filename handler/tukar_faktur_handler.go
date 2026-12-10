@@ -3,6 +3,7 @@ package handler
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -22,6 +23,27 @@ type TukarFakturRow struct {
 	TglTukar     string  `json:"tgl_tukar" gorm:"column:tgl_tukar"`
 	Penerima     string  `json:"penerima" gorm:"column:artitf_nama"`
 	TglJT        string  `json:"tgl_jt" gorm:"column:tgl_jt"`
+}
+
+// Helper konversi dua arah antara format /FP (0010110/11/2026/FP) dan 11-digit (00111260110)
+func buildInvoiceIDVariants(raw string) []string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return nil
+	}
+	variants := []string{clean}
+	digits := regexp.MustCompile(`\D`).ReplaceAllString(clean, "")
+
+	if strings.Contains(strings.ToUpper(clean), "/FP") && len(digits) >= 11 {
+		// 0010110/11/2026/FP -> 001 + 11 + 26 + 0110
+		alt11 := fmt.Sprintf("%s%s%s%s", digits[:3], digits[7:9], digits[11:13], digits[3:7])
+		variants = append(variants, alt11)
+	} else if len(digits) == 11 {
+		// 00111260110 -> 001 + 0110 + / + 11 + /20 + 26 + /FP
+		altFP := fmt.Sprintf("%s%s/%s/20%s/FP", digits[:3], digits[7:11], digits[3:5], digits[5:7])
+		variants = append(variants, altFP)
+	}
+	return variants
 }
 
 // GET /api/piutang/tukar-faktur/list
@@ -52,7 +74,23 @@ func GetListTukarFakturHandler(c *gin.Context) {
 			COALESCE(tf.artitf_nama, '-') AS artitf_nama,
 			TO_CHAR(tf.artitf_tgljt, 'YYYY-MM-DD') AS tgl_jt
 		FROM public.art_t_invoicetf tf
-		LEFT JOIN public.art_t_invoiceh ih ON TRIM(ih.artih_id) = TRIM(tf.artitf_artihid)
+		LEFT JOIN public.art_t_invoiceh ih ON (
+			TRIM(LOWER(ih.artih_id)) = TRIM(LOWER(tf.artitf_artihid))
+			OR (
+				TRIM(tf.artitf_artihid) ~ '^[0-9]{11}$'
+				AND TRIM(LOWER(ih.artih_id)) = LOWER(
+					LEFT(TRIM(tf.artitf_artihid), 3) || RIGHT(TRIM(tf.artitf_artihid), 4) || '/' ||
+					SUBSTRING(TRIM(tf.artitf_artihid), 4, 2) || '/20' || SUBSTRING(TRIM(tf.artitf_artihid), 6, 2) || '/FP'
+				)
+			)
+			OR (
+				TRIM(ih.artih_id) ~ '^[0-9]{11}$'
+				AND TRIM(LOWER(tf.artitf_artihid)) = LOWER(
+					LEFT(TRIM(ih.artih_id), 3) || RIGHT(TRIM(ih.artih_id), 4) || '/' ||
+					SUBSTRING(TRIM(ih.artih_id), 4, 2) || '/20' || SUBSTRING(TRIM(ih.artih_id), 6, 2) || '/FP'
+				)
+			)
+		)
 		WHERE 1=1
 	`
 	var args []interface{}
@@ -63,8 +101,14 @@ func GetListTukarFakturHandler(c *gin.Context) {
 	}
 
 	if noInvoice != "" {
-		rawQuery += " AND LOWER(tf.artitf_artihid) LIKE LOWER(?)"
-		args = append(args, "%"+noInvoice+"%")
+		variants := buildInvoiceIDVariants(noInvoice)
+		if len(variants) > 1 {
+			rawQuery += " AND (LOWER(TRIM(tf.artitf_artihid)) LIKE LOWER(?) OR LOWER(TRIM(tf.artitf_artihid)) LIKE LOWER(?) OR LOWER(TRIM(COALESCE(ih.artih_id, ''))) LIKE LOWER(?))"
+			args = append(args, "%"+variants[0]+"%", "%"+variants[1]+"%", "%"+variants[0]+"%")
+		} else {
+			rawQuery += " AND (LOWER(TRIM(tf.artitf_artihid)) LIKE LOWER(?) OR LOWER(TRIM(COALESCE(ih.artih_id, ''))) LIKE LOWER(?))"
+			args = append(args, "%"+noInvoice+"%", "%"+noInvoice+"%")
+		}
 	}
 
 	if noKW != "" {
@@ -101,9 +145,18 @@ func GetAvailableInvoicesForTFHandler(c *gin.Context) {
 			COALESCE(ih.artih_custname, '-') AS cust_name,
 			COALESCE(ih.artih_total, 0) AS total_tagihan
 		FROM public.art_t_invoiceh ih
-		LEFT JOIN public.art_t_invoicetf tf ON TRIM(tf.artitf_artihid) = TRIM(ih.artih_id)
-		WHERE COALESCE(ih.artih_delete, 'N') = 'N' 
-		  AND tf.artitf_artihid IS NULL
+		WHERE COALESCE(ih.artih_delete, 'N') = 'N'
+		  AND NOT EXISTS (
+			  SELECT 1 FROM public.art_t_invoicetf tf
+			  WHERE TRIM(LOWER(tf.artitf_artihid)) = TRIM(LOWER(ih.artih_id))
+			     OR (
+			         TRIM(ih.artih_id) ~ '^[0-9]{11}$'
+			         AND TRIM(LOWER(tf.artitf_artihid)) = LOWER(
+			             LEFT(TRIM(ih.artih_id), 3) || RIGHT(TRIM(ih.artih_id), 4) || '/' ||
+			             SUBSTRING(TRIM(ih.artih_id), 4, 2) || '/20' || SUBSTRING(TRIM(ih.artih_id), 6, 2) || '/FP'
+			         )
+			     )
+		  )
 	`
 	var args []interface{}
 
@@ -112,7 +165,7 @@ func GetAvailableInvoicesForTFHandler(c *gin.Context) {
 		args = append(args, "%"+search+"%", "%"+search+"%")
 	}
 
-	rawQuery += " ORDER BY ih.artih_tanggal DESC LIMIT 100"
+	rawQuery += " ORDER BY ih.artih_tanggal DESC LIMIT 200"
 
 	type InvRow struct {
 		InvoiceNo    string  `json:"invoice_no" gorm:"column:invoice_no"`
@@ -141,6 +194,7 @@ func SaveTukarFakturHandler(c *gin.Context) {
 		TglTukar  string `json:"tgl_tukar"`
 		Penerima  string `json:"penerima"`
 		TglJT     string `json:"tgl_jt"`
+		IsEdit    bool   `json:"is_edit"`
 	}
 
 	if err := c.ShouldBindJSON(&input); err != nil {
@@ -158,10 +212,30 @@ func SaveTukarFakturHandler(c *gin.Context) {
 		input.TglTukar = time.Now().Format("2006-01-02")
 	}
 
-	var count int64
-	database.Table("public.art_t_invoicetf").Where("TRIM(artitf_artihid) = TRIM(?)", input.InvoiceNo).Count(&count)
+	variants := buildInvoiceIDVariants(input.InvoiceNo)
+	var existingID string
+	database.Table("public.art_t_invoicetf").
+		Select("TRIM(artitf_artihid)").
+		Where("TRIM(LOWER(artitf_artihid)) IN ?", func() []string {
+			out := make([]string, len(variants))
+			for i, v := range variants {
+				out[i] = strings.ToLower(strings.TrimSpace(v))
+			}
+			return out
+		}()).
+		Limit(1).
+		Scan(&existingID)
 
-	if count == 0 {
+	// 🔒 PENJAGAAN ANTI DOUBLE INPUT (Sesuai aplikasi lawas)
+	if existingID != "" && !input.IsEdit {
+		c.JSON(http.StatusConflict, gin.H{
+			"status":  "error",
+			"message": "DATA INVOICE INI SUDAH TERINPUT",
+		})
+		return
+	}
+
+	if existingID == "" {
 		var insQuery string
 		var err error
 		if input.TglJT != "" {
@@ -180,10 +254,10 @@ func SaveTukarFakturHandler(c *gin.Context) {
 		var err error
 		if input.TglJT != "" {
 			updQuery = `UPDATE public.art_t_invoicetf SET artitf_tanggal = ?::timestamp, artitf_nama = ?, artitf_tgljt = ?::timestamp WHERE TRIM(artitf_artihid) = TRIM(?)`
-			err = database.Exec(updQuery, input.TglTukar, input.Penerima, input.TglJT, input.InvoiceNo).Error
+			err = database.Exec(updQuery, input.TglTukar, input.Penerima, input.TglJT, existingID).Error
 		} else {
 			updQuery = `UPDATE public.art_t_invoicetf SET artitf_tanggal = ?::timestamp, artitf_nama = ?, artitf_tgljt = NULL WHERE TRIM(artitf_artihid) = TRIM(?)`
-			err = database.Exec(updQuery, input.TglTukar, input.Penerima, input.InvoiceNo).Error
+			err = database.Exec(updQuery, input.TglTukar, input.Penerima, existingID).Error
 		}
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update tukar faktur: " + err.Error()})
@@ -208,7 +282,13 @@ func DeleteTukarFakturHandler(c *gin.Context) {
 		return
 	}
 
-	if err := database.Exec("DELETE FROM public.art_t_invoicetf WHERE TRIM(artitf_artihid) = TRIM(?)", invoiceNo).Error; err != nil {
+	variants := buildInvoiceIDVariants(invoiceNo)
+	lowerVariants := make([]string, len(variants))
+	for i, v := range variants {
+		lowerVariants[i] = strings.ToLower(strings.TrimSpace(v))
+	}
+
+	if err := database.Exec("DELETE FROM public.art_t_invoicetf WHERE TRIM(LOWER(artitf_artihid)) IN ?", lowerVariants).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menghapus status tukar faktur: " + err.Error()})
 		return
 	}
