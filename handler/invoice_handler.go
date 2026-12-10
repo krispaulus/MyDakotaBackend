@@ -350,7 +350,23 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 			COALESCE(e.bttt_paketyn::varchar, 'Y') AS bttt_paketyn,
 			COALESCE(e.bttt_jenisharga::varchar, '2') AS bttt_jenisharga,
 			TRIM(COALESCE(NULLIF(e.bttt_pembayaran::varchar, ''), e.bttt_jenisharga::varchar, '0')) AS bttt_pembayaran,
-			COALESCE(e.bttt_nosuratjalan::varchar, '') AS bttt_nosuratjalan,
+			COALESCE(
+				NULLIF(
+					CASE 
+						WHEN TRIM(COALESCE(e.bttt_nosuratjalan::varchar, '')) ~ '^\d{3}(JC|SP|LSPB)' THEN ''
+						ELSE TRIM(COALESCE(e.bttt_nosuratjalan::varchar, ''))
+					END,
+					''
+				),
+				(
+					SELECT STRING_AGG(DISTINCT TRIM(l.dn_od_sj), ', ' ORDER BY TRIM(l.dn_od_sj))
+					FROM public.opr_t_transportlspb l
+					WHERE TRIM(l.nomorbtt::varchar) = TRIM(e.bttt_id::varchar)
+					AND TRIM(COALESCE(l.dn_od_sj, '')) <> ''
+					AND TRIM(l.dn_od_sj) <> '-'
+				),
+				''
+			) AS bttt_nosuratjalan,
 			COALESCE(e.bttt_ket::varchar, '') AS bttt_ket,
 			COALESCE(e.bttt_namabarang::varchar, 'OBAT') AS bttt_namabarang,
 			COALESCE(NULLIF(TRIM(e.bttt_jmlunit::varchar), '')::numeric, 1) AS bttt_jmlunit,
@@ -433,7 +449,23 @@ func GetUnbilledBTTHandler(c *gin.Context) {
 			COALESCE(e.bttt_asalname::varchar, '') AS bttt_asalname,
 			COALESCE(e.bttt_tujuannama::varchar, '') AS bttt_tujuannama,
 			COALESCE(e.bttt_tujuankota::varchar, '') AS bttt_tujuankota,
-			COALESCE(e.bttt_nosuratjalan::varchar, '') AS bttt_nosuratjalan,
+			COALESCE(
+				NULLIF(
+					CASE 
+						WHEN TRIM(COALESCE(e.bttt_nosuratjalan::varchar, '')) ~ '^\d{3}(JC|SP|LSPB)' THEN ''
+						ELSE TRIM(COALESCE(e.bttt_nosuratjalan::varchar, ''))
+					END,
+					''
+				),
+				(
+					SELECT STRING_AGG(DISTINCT TRIM(l.dn_od_sj), ', ' ORDER BY TRIM(l.dn_od_sj))
+					FROM public.opr_t_transportlspb l
+					WHERE TRIM(l.nomorbtt::varchar) = TRIM(e.bttt_id::varchar)
+					AND TRIM(COALESCE(l.dn_od_sj, '')) <> ''
+					AND TRIM(l.dn_od_sj) <> '-'
+				),
+				''
+			) AS bttt_nosuratjalan,
 			COALESCE(e.bttt_namabarang::varchar, '') AS bttt_namabarang,
 			COALESCE(NULLIF(TRIM(e.bttt_jmlunit::varchar), '')::numeric, 0) AS bttt_jmlunit,
 			COALESCE(NULLIF(TRIM(e.bttt_berat::varchar), '')::numeric, 0) AS bttt_berat,

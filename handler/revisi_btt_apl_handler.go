@@ -2,6 +2,7 @@ package handler
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 
@@ -191,6 +192,22 @@ func SubmitRevisiBTTHargaHandler(c *gin.Context) {
 		return
 	}
 
+	// 🔒 PROTEKSI REVISI HARGA: Hanya user whitelist konfigurasi & Kepala Keuangan/Akunting
+	hargaBerubah := math.Abs(input.HargaBaru-input.HargaLama) > 0.01
+	penerusBerubah := math.Abs(input.PenerusBaru-input.PenerusLama) > 0.01
+	if (hargaBerubah || penerusBerubah) && !isAllowedEditHargaBTT(c, database) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"status":  "error",
+			"message": "Akses Ditolak! Revisi Biaya Kirim dan Biaya Penerus hanya diizinkan untuk akun yang terdaftar di Konfigurasi Sistem / Kepala Keuangan.",
+		})
+		return
+	}
+
+	username := strings.TrimSpace(c.GetString("username"))
+	if username == "" {
+		username = "SYSTEM"
+	}
+
 	// Cek nama kolom harga & penerus di mkt_t_econote
 	var ecCols []string
 	database.Raw(`
@@ -233,9 +250,9 @@ func SubmitRevisiBTTHargaHandler(c *gin.Context) {
 			rev_bttid, rev_custid, rev_hargalama, rev_hargabaru, 
 			rev_peneruslama, rev_penerusbaru, rev_packinglama, rev_packingbaru, 
 			rev_asuransilama, rev_asuransibaru, rev_alasan, rev_updateid, rev_updatetime
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'USER', NOW())
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
 	`
-	if err := tx.Exec(insLog, input.BTTID, input.CustID, input.HargaLama, input.HargaBaru, input.PenerusLama, input.PenerusBaru, input.PackingLama, input.PackingBaru, input.AsuransiLama, input.AsuransiBaru, input.Alasan).Error; err != nil {
+	if err := tx.Exec(insLog, input.BTTID, input.CustID, input.HargaLama, input.HargaBaru, input.PenerusLama, input.PenerusBaru, input.PackingLama, input.PackingBaru, input.AsuransiLama, input.AsuransiBaru, input.Alasan, username).Error; err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan log audit revisi: " + err.Error()})
 		return

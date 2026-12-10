@@ -208,11 +208,16 @@ func UpdateWebLogin(c *gin.Context) {
 }
 
 func CheckUsername(c *gin.Context) {
-	username := c.Param("username")
-	ptid := c.Query("pt_id")
+	username := strings.TrimSpace(c.Param("username"))
+	ptid := strings.TrimSpace(c.Query("pt_id"))
 
 	if ptid == "" {
-		ptid = "A" // Default fallback
+		if tokenPT, exists := c.Get("pt_id"); exists {
+			ptid = strings.TrimSpace(fmt.Sprintf("%v", tokenPT))
+		}
+	}
+	if ptid == "" || ptid == "<nil>" {
+		ptid = "C" // Default fallback ke DLI
 	}
 
 	gormDB, ok := resolveGormDB(ptid)
@@ -222,16 +227,15 @@ func CheckUsername(c *gin.Context) {
 	}
 
 	var count int64
-
-	// Kita hitung apakah ada username yang sama di tabel webLogin
-	err := gormDB.Table("weblogin").Where("LOWER(username) = LOWER(?)", username).Count(&count).Error
+	err := gormDB.Table("public.weblogin").
+		Where("LOWER(TRIM(username)) = LOWER(?)", username).
+		Count(&count).Error
 
 	if err != nil {
 		c.JSON(500, gin.H{"error": "Gagal cek database"})
 		return
 	}
 
-	// Jika count > 0, berarti exists = true
 	c.JSON(200, gin.H{
 		"exists": count > 0,
 	})
@@ -269,13 +273,17 @@ func CreateUser(c *gin.Context) {
 	}
 
 	var finalUserType string
-	switch strings.ToUpper(userTypeInput) {
-	case "SUPERADMIN", "S":
+	switch strings.ToUpper(strings.TrimSpace(userTypeInput)) {
+	case "SUPERADMIN", "SUPER ADMIN", "S":
 		finalUserType = "S"
 	case "ADMIN", "A":
 		finalUserType = "A"
 	case "SUPERVISOR", "V":
 		finalUserType = "V"
+	case "CHECKER", "C":
+		finalUserType = "C"
+	case "DRIVER", "SOPIR", "DRIVER / SOPIR", "D":
+		finalUserType = "D"
 	default:
 		finalUserType = "U"
 	}
@@ -343,6 +351,20 @@ func CreateUser(c *gin.Context) {
 	realNameVal := input["RealName"]
 	if realNameVal == nil || fmt.Sprintf("%v", realNameVal) == "" {
 		realNameVal = input["real_name"]
+	}
+
+	// Cek duplikat username sebelum INSERT agar pesan error jelas (HTTP 409)
+	var existingCount int64
+	gormDB.Table("public.weblogin").
+		Where("LOWER(TRIM(username)) = LOWER(?)", cleanUsername).
+		Count(&existingCount)
+
+	if existingCount > 0 {
+		c.JSON(http.StatusConflict, gin.H{
+			"status":  "error",
+			"message": fmt.Sprintf("Username '%s' sudah terdaftar di database! Silakan gunakan username lain (misal: purwanto.smg atau NIP 0062402001).", cleanUsername),
+		})
+		return
 	}
 
 	// 9. MULAI TRANSAKSI DATABASE

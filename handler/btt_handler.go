@@ -66,6 +66,33 @@ func UpdateBTT(c *gin.Context) {
 		return
 	}
 
+	// 🔒 PENJAGAAN MUTLAK: BTT yang sudah dibuatkan Invoice aktif tidak boleh direvisi
+	var invoicedInfo struct {
+		InvoiceID string `gorm:"column:artih_id"`
+		NoKW      string `gorm:"column:artih_nokw"`
+	}
+	database.Raw(`
+		SELECT 
+			TRIM(h.artih_id) AS artih_id,
+			COALESCE(NULLIF(TRIM(h.artih_nokw), ''), TRIM(h.artih_id)) AS artih_nokw
+		FROM public.art_t_invoiced d
+		INNER JOIN public.art_t_invoiceh h ON TRIM(h.artih_id) = TRIM(d.artid_artihid)
+		WHERE TRIM(d.artid_bttid::varchar) = TRIM(?)
+		  AND COALESCE(h.artih_delete, 'N') <> 'Y'
+		LIMIT 1
+	`, bttID).Scan(&invoicedInfo)
+
+	if invoicedInfo.InvoiceID != "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":     "error",
+			"invoiced":   true,
+			"invoice_id": invoicedInfo.InvoiceID,
+			"no_kw":      invoicedInfo.NoKW,
+			"message":    fmt.Sprintf("BTT INI SUDAH DIBUAT INVOICE (%s)! BTT harus dikeluarkan terlebih dahulu dari Invoice sebelum dapat direvisi.", invoicedInfo.NoKW),
+		})
+		return
+	}
+
 	var existingBtt struct {
 		BtttTanggal      time.Time `gorm:"column:bttt_tanggal"`
 		BtttKet          string    `gorm:"column:bttt_ket"`
@@ -2133,14 +2160,16 @@ func resolveAgenKode3Digit(database *gorm.DB, rawAgen string) string {
 // Helper: Cek apakah user boleh revisi Biaya Kirim & Biaya Penerus BTT
 func isAllowedEditHargaBTT(c *gin.Context, database *gorm.DB) bool {
 	username := strings.ToUpper(strings.TrimSpace(c.GetString("username")))
-	roleAkses := strings.ToUpper(strings.TrimSpace(c.GetString("role_akses")))
+	userNama := strings.ToUpper(strings.TrimSpace(c.GetString("user_nama")))
+	if userNama == "" {
+		userNama = strings.ToUpper(strings.TrimSpace(c.GetString("nama")))
+	}
 	roleName := strings.ToUpper(strings.TrimSpace(c.GetString("role")))
 
-	if username == "" {
+	if username == "" && userNama == "" {
 		return false
 	}
 
-	// 1. Cek daftar whitelist dari Settings -> Manajemen Konfigurasi (glb_m_param)
 	var whitelistCSV string
 	database.Table("public.glb_m_param").
 		Select("COALESCE(set_varvalue, '')").
@@ -2151,12 +2180,14 @@ func isAllowedEditHargaBTT(c *gin.Context, database *gorm.DB) bool {
 
 	for _, allowed := range strings.Split(whitelistCSV, ",") {
 		cleanAllowed := strings.ToUpper(strings.TrimSpace(allowed))
-		if cleanAllowed != "" && cleanAllowed == username {
+		if cleanAllowed == "" {
+			continue
+		}
+		if username == cleanAllowed || userNama == cleanAllowed || (userNama != "" && strings.Contains(userNama, cleanAllowed)) {
 			return true
 		}
 	}
 
-	// 2. Cek apakah username/nama user tercatat sebagai acc_head (Kepala Akunting) di glb_m_param
 	var accHead string
 	database.Table("public.glb_m_param").
 		Select("UPPER(TRIM(COALESCE(set_varvalue, '')))").
@@ -2165,46 +2196,18 @@ func isAllowedEditHargaBTT(c *gin.Context, database *gorm.DB) bool {
 		Limit(1).
 		Scan(&accHead)
 
-	if accHead != "" && (username == accHead || strings.Contains(accHead, username)) {
-		return true
+	if accHead != "" {
+		if (username != "" && (username == accHead || strings.Contains(accHead, username))) ||
+			(userNama != "" && (userNama == accHead || strings.Contains(accHead, userNama))) {
+			return true
+		}
 	}
 
-	// 3. Cek dari tabel master user (jabatan / nama / role) — blokir cabang selain pusat jika bukan whitelist
-	var userRow struct {
-		UserName string `gorm:"column:user_name"`
-		Jabatan  string `gorm:"column:jabatan"`
-		AgenID   string `gorm:"column:agen_id"`
-	}
-	database.Raw(`
-		SELECT 
-			UPPER(TRIM(COALESCE(to_jsonb(u)->>'user_name', to_jsonb(u)->>'username', ''))) AS user_name,
-			UPPER(TRIM(COALESCE(to_jsonb(u)->>'user_jabatan', to_jsonb(u)->>'jabatan', to_jsonb(u)->>'role_name', ''))) AS jabatan,
-			LPAD(TRIM(COALESCE(to_jsonb(u)->>'user_agenid', to_jsonb(u)->>'agen_id', '001')), 3, '0') AS agen_id
-		FROM public.glb_m_user u
-		WHERE UPPER(TRIM(COALESCE(to_jsonb(u)->>'user_id', to_jsonb(u)->>'username', ''))) = ?
-		LIMIT 1
-	`, username).Scan(&userRow)
-
-	if accHead != "" && userRow.UserName != "" && strings.Contains(accHead, userRow.UserName) {
-		return true
-	}
-
-	// Hanya jabatan Kepala Keuangan / Kepala Akunting di Pusat (001) yang otomatis lolos
-	isPusat := userRow.AgenID == "" || userRow.AgenID == "001"
-	isKepalaKeuangan := strings.Contains(userRow.Jabatan, "KEPALA KEUANGAN") ||
-		strings.Contains(userRow.Jabatan, "KEPALA AKUNTING") ||
-		strings.Contains(roleName, "KEPALA KEUANGAN") ||
-		strings.Contains(roleName, "KEPALA AKUNTING")
-
-	if isPusat && isKepalaKeuangan {
-		return true
-	}
-
-	_ = roleAkses
-	return false
+	return strings.Contains(roleName, "KEPALA KEUANGAN") || strings.Contains(roleName, "KEPALA AKUNTING")
 }
 
 // GET /api/btt/check-edit-harga-permission (Untuk kunci input UI di BttFormModal.jsx)
+// GET /api/btt/check-edit-harga-permission?btt_id=...
 func CheckCanEditHargaBTT(c *gin.Context) {
 	ptID, exists := c.Get("pt_id")
 	if !exists || fmt.Sprintf("%v", ptID) == "" {
@@ -2216,8 +2219,39 @@ func CheckCanEditHargaBTT(c *gin.Context) {
 		return
 	}
 
+	bttID := strings.TrimSpace(c.Query("btt_id"))
+	isInvoiced := false
+	invoiceID := ""
+	noKW := ""
+
+	if bttID != "" {
+		var invInfo struct {
+			InvoiceID string `gorm:"column:artih_id"`
+			NoKW      string `gorm:"column:artih_nokw"`
+		}
+		database.Raw(`
+			SELECT 
+				TRIM(h.artih_id) AS artih_id,
+				COALESCE(NULLIF(TRIM(h.artih_nokw), ''), TRIM(h.artih_id)) AS artih_nokw
+			FROM public.art_t_invoiced d
+			INNER JOIN public.art_t_invoiceh h ON TRIM(h.artih_id) = TRIM(d.artid_artihid)
+			WHERE TRIM(d.artid_bttid::varchar) = TRIM(?)
+			  AND COALESCE(h.artih_delete, 'N') <> 'Y'
+			LIMIT 1
+		`, bttID).Scan(&invInfo)
+
+		if invInfo.InvoiceID != "" {
+			isInvoiced = true
+			invoiceID = invInfo.InvoiceID
+			noKW = invInfo.NoKW
+		}
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"status":         "success",
-		"can_edit_harga": isAllowedEditHargaBTT(c, database),
+		"can_edit_harga": !isInvoiced && isAllowedEditHargaBTT(c, database),
+		"is_invoiced":    isInvoiced,
+		"invoice_id":     invoiceID,
+		"no_kw":          noKW,
 	})
 }

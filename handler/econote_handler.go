@@ -5,6 +5,8 @@ import (
 	"dakotagroup/business-insight-be/models"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -255,10 +257,21 @@ func UpdateEconote(c *gin.Context) {
 		username = "system"
 	}
 
+	noSJInput := strings.TrimSpace(fmt.Sprintf("%v", req["bttt_nosuratjalan"]))
+	if noSJInput == "<nil>" {
+		noSJInput = ""
+	}
+	isManifestCode := regexp.MustCompile(`^\d{3}(JC|SP|LSPB)\d+`).MatchString(strings.ToUpper(noSJInput))
+
 	query := `
 		UPDATE mkt_t_econote 
 		SET bttt_asalname = $1, bttt_tujuannama = $2, bttt_namabarang = $3, 
-		    bttt_nosuratjalan = $4, bttt_jmlunit = $5, bttt_berat = $6, 
+		    bttt_nosuratjalan = CASE 
+		        WHEN $10 = true AND TRIM(COALESCE(bttt_nosuratjalan, '')) <> '' AND TRIM(bttt_nosuratjalan) !~ '^\d{3}(JC|SP|LSPB)' 
+		        THEN bttt_nosuratjalan 
+		        ELSE $4 
+		    END,
+		    bttt_jmlunit = $5, bttt_berat = $6, 
 		    bttt_tagihtujuan = $7, bttt_updateid = $8, bttt_updatetime = NOW()
 		WHERE bttt_id = $9
 	`
@@ -267,12 +280,13 @@ func UpdateEconote(c *gin.Context) {
 		req["bttt_asalname"],
 		req["bttt_tujuannama"],
 		req["bttt_namabarang"],
-		req["bttt_nosuratjalan"],
+		noSJInput,
 		req["bttt_jmlunit"],
 		req["bttt_berat"],
 		req["bttt_tagihtujuan"],
 		username,
 		bttID,
+		isManifestCode,
 	).Error
 
 	if err != nil {
