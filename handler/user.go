@@ -386,6 +386,8 @@ func CreateUser(c *gin.Context) {
 		"serverid":     agenID,
 	}
 
+	tx.Exec(`SELECT setval(pg_get_serial_sequence('public.weblogin', 'id'), COALESCE((SELECT MAX(id) FROM public.weblogin), 0) + 1, false)`)
+
 	// Insert ke public.weblogin
 	if err := tx.Table("public.weblogin").Create(dataBaru).Error; err != nil {
 		tx.Rollback()
