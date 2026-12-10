@@ -66,9 +66,12 @@ func GetPengisianBBMList(c *gin.Context) {
 		filterClause += fmt.Sprintf(` AND UPPER(b.bbm_kendid) LIKE UPPER('%%%s%%') `, noMobil)
 	}
 
+	disetujuiBBM := getParamValue(database, "Disetujui_BBM", "Deni Arjianto")
+
 	queryStr := fmt.Sprintf(`
 		SELECT 
 			? AS pt_nama,
+			? AS disetujui_nama,
 			COALESCE(NULLIF(TRIM(b.bbm_id), ''), '-') AS bbm_id,
 			COALESCE(TRIM(b.bbm_agenid), '') AS bbm_agenid,
 			TO_CHAR(b.bbm_date, 'YYYY-MM-DD HH24:MI:SS') AS bbm_date,
@@ -90,6 +93,31 @@ func GetPengisianBBMList(c *gin.Context) {
 			COALESCE(TRIM(b.bbm_lokasipengisian), '-') AS bbm_lokasipengisian,
 			COALESCE(TRIM(b.bbm_nipsopir1), '') AS bbm_nipsopir1,
 			COALESCE(TRIM(b.bbm_nipsopir2), '') AS bbm_nipsopir2,
+			COALESCE(TRIM(k1.kry_nama), '') AS sopir1_nama,
+			COALESCE(TRIM(k2.kry_nama), '') AS sopir2_nama,
+			COALESCE((
+				SELECT TRIM(p.set_varvalue)
+				FROM public.glb_m_param p
+				WHERE LOWER(TRIM(p.set_varname)) IN (
+					'operasional_' || LOWER(TRIM(COALESCE(a.agen_nama, ''))),
+					'operasional_' || LOWER(TRIM(COALESCE(b.bbm_agenid::varchar, ''))),
+					'operasional_' || LOWER(LTRIM(TRIM(COALESCE(b.bbm_agenid::varchar, '')), '0'))
+				)
+				AND TRIM(COALESCE(p.set_varvalue, '')) <> ''
+				ORDER BY p.id DESC
+				LIMIT 1
+			), '') AS operasional_nama,
+			COALESCE(
+				NULLIF(TRIM(to_jsonb(b)->>'bbm_stsid'), ''),
+				NULLIF(TRIM(to_jsonb(b)->>'bbm_nosurattugas'), ''),
+				st.no_surat_tugas,
+				''
+			) AS no_surat_tugas,
+			COALESCE(
+				NULLIF(TRIM(to_jsonb(b)->>'bbm_trayek'), ''),
+				st.nama_trayek,
+				''
+			) AS nama_trayek,
 			COALESCE(TRIM(b.bbm_aktifyn), 'Y') AS bbm_aktifyn,
 			CASE WHEN COALESCE(TRIM(b.bbm_aktifyn), 'Y') = 'Y' THEN 'YA' ELSE 'TIDAK' END AS aktifjd,
 			COALESCE(cb.cb_id, '') AS cb_id,
@@ -98,6 +126,58 @@ func GetPengisianBBMList(c *gin.Context) {
 		FROM public.opr_t_isibbm b
 		LEFT OUTER JOIN public.glb_m_agen a 
 			ON LTRIM(TRIM(b.bbm_agenid::varchar), '0') = LTRIM(TRIM(a.agen_id::varchar), '0')
+		LEFT OUTER JOIN public.hrd_m_karyawan k1
+			ON TRIM(b.bbm_nipsopir1) <> '' AND TRIM(b.bbm_nipsopir1) = TRIM(k1.kry_nip)
+		LEFT OUTER JOIN public.hrd_m_karyawan k2
+			ON TRIM(b.bbm_nipsopir2) <> '' AND TRIM(b.bbm_nipsopir2) = TRIM(k2.kry_nip)
+		LEFT OUTER JOIN LATERAL (
+			SELECT 
+				TRIM(COALESCE(
+					to_jsonb(s)->>'esj_id',
+					to_jsonb(s)->>'sj_id',
+					to_jsonb(s)->>'sts_id',
+					''
+				)) AS no_surat_tugas,
+				TRIM(COALESCE(
+					to_jsonb(t)->>'trh_nama',
+					to_jsonb(t)->>'trayek_nama',
+					to_jsonb(t)->>'tr_nama',
+					to_jsonb(s)->>'esj_trayek',
+					to_jsonb(s)->>'sj_trayek',
+					''
+				)) AS nama_trayek
+			FROM public.opr_t_esuratjalan s
+			LEFT JOIN public.opr_m_trayekh t 
+				ON TRIM(COALESCE(
+					to_jsonb(s)->>'esj_trayekid',
+					to_jsonb(s)->>'sj_trayekid',
+					to_jsonb(s)->>'esj_trhid',
+					''
+				)) = TRIM(COALESCE(
+					to_jsonb(t)->>'trh_id',
+					to_jsonb(t)->>'trayek_id',
+					to_jsonb(t)->>'tr_id',
+					''
+				))
+			WHERE UPPER(REPLACE(TRIM(COALESCE(
+					to_jsonb(s)->>'esj_kendid',
+					to_jsonb(s)->>'sj_kendid',
+					to_jsonb(s)->>'esj_nopol',
+					''
+				)), ' ', '')) = UPPER(REPLACE(TRIM(b.bbm_kendid), ' ', ''))
+			AND CAST(COALESCE(
+					NULLIF(to_jsonb(s)->>'esj_tanggal', ''),
+					NULLIF(to_jsonb(s)->>'sj_tanggal', ''),
+					NULLIF(to_jsonb(s)->>'esj_tgl', ''),
+					b.bbm_date::text
+				) AS DATE) <= CAST(b.bbm_date AS DATE)
+			ORDER BY COALESCE(
+					NULLIF(to_jsonb(s)->>'esj_tanggal', ''),
+					NULLIF(to_jsonb(s)->>'sj_tanggal', ''),
+					NULLIF(to_jsonb(s)->>'esj_tgl', '')
+				) DESC
+			LIMIT 1
+		) st ON true
 		LEFT OUTER JOIN LATERAL (
 			SELECT TRIM(cb_id) AS cb_id, TRIM(cb_nojurnal) AS cb_nojurnal, COALESCE(cb_aktifyn, 'Y') AS cb_aktifyn
 			FROM public.gl_t_cashbank
@@ -111,6 +191,7 @@ func GetPengisianBBMList(c *gin.Context) {
 
 	type RawResult struct {
 		PTNama             string  `gorm:"column:pt_nama" json:"pt_nama"`
+		DisetujuiNama      string  `gorm:"column:disetujui_nama" json:"disetujui_nama"`
 		BBMID              string  `gorm:"column:bbm_id" json:"bbm_id"`
 		BBMAgenID          string  `gorm:"column:bbm_agenid" json:"bbm_agenid"`
 		BBMDate            string  `gorm:"column:bbm_date" json:"bbm_date"`
@@ -132,10 +213,15 @@ func GetPengisianBBMList(c *gin.Context) {
 		CBID               string  `gorm:"column:cb_id" json:"cb_id"`
 		CBNoJurnal         string  `gorm:"column:cb_nojurnal" json:"cb_nojurnal"`
 		CBAktifYN          string  `gorm:"column:cb_aktifyn" json:"cb_aktifyn"`
+		Sopir1Nama         string  `gorm:"column:sopir1_nama" json:"sopir1_nama"`
+		Sopir2Nama         string  `gorm:"column:sopir2_nama" json:"sopir2_nama"`
+		NoSuratTugas       string  `gorm:"column:no_surat_tugas" json:"no_surat_tugas"`
+		NamaTrayek         string  `gorm:"column:nama_trayek" json:"nama_trayek"`
+		OperasionalNama    string  `gorm:"column:operasional_nama" json:"operasional_nama"`
 	}
 
 	var rawList []RawResult
-	if err := database.Raw(queryStr, ptNama).Scan(&rawList).Error; err != nil {
+	if err := database.Raw(queryStr, ptNama, disetujuiBBM).Scan(&rawList).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal query pengisian BBM: " + err.Error()})
 		return
 	}
@@ -966,4 +1052,135 @@ func getDynamicPTName(database *gorm.DB, ptID string) string {
 		database.Raw(q, ptClean).Scan(&ptName)
 	}
 	return strings.TrimSpace(ptName)
+}
+
+// GET /operasional/pengisian-bbm/surat-tugas-info?kend_id=...&tanggal=...
+func GetSuratTugasByKendaraan(c *gin.Context) {
+	ptID, _ := c.Get("pt_id")
+	ptStr := fmt.Sprintf("%v", ptID)
+	if ptStr == "" || ptStr == "<nil>" {
+		ptStr = "C"
+	}
+	database, ok := db.ResolveDB(ptStr)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	kendID := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(c.Query("kend_id")), " ", ""))
+	tgl := strings.TrimSpace(c.Query("tanggal"))
+	if kendID == "" {
+		c.JSON(http.StatusOK, gin.H{"status": "success", "data": nil})
+		return
+	}
+
+	var res map[string]interface{}
+	database.Raw(`
+		SELECT 
+			TRIM(COALESCE(to_jsonb(s)->>'esj_id', to_jsonb(s)->>'sj_id', '')) AS no_surat_tugas,
+			TRIM(COALESCE(
+				to_jsonb(t)->>'trh_nama',
+				to_jsonb(t)->>'trayek_nama',
+				to_jsonb(t)->>'tr_nama',
+				to_jsonb(s)->>'esj_trayek',
+				''
+			)) AS nama_trayek,
+			TRIM(COALESCE(to_jsonb(s)->>'esj_nipsopir1', to_jsonb(s)->>'sj_nipsopir1', '')) AS nip_sopir1,
+			TRIM(COALESCE(to_jsonb(s)->>'esj_nipsopir2', to_jsonb(s)->>'sj_nipsopir2', '')) AS nip_sopir2
+		FROM public.opr_t_esuratjalan s
+		LEFT JOIN public.opr_m_trayekh t 
+			ON TRIM(COALESCE(to_jsonb(s)->>'esj_trayekid', to_jsonb(s)->>'sj_trayekid', to_jsonb(s)->>'esj_trhid', '')) 
+			 = TRIM(COALESCE(to_jsonb(t)->>'trh_id', to_jsonb(t)->>'trayek_id', to_jsonb(t)->>'tr_id', ''))
+		WHERE UPPER(REPLACE(TRIM(COALESCE(to_jsonb(s)->>'esj_kendid', to_jsonb(s)->>'sj_kendid', to_jsonb(s)->>'esj_nopol', '')), ' ', '')) = ?
+		  AND (? = '' OR CAST(COALESCE(NULLIF(to_jsonb(s)->>'esj_tanggal', ''), NULLIF(to_jsonb(s)->>'sj_tanggal', ''), ?) AS DATE) <= CAST(? AS DATE))
+		ORDER BY COALESCE(NULLIF(to_jsonb(s)->>'esj_tanggal', ''), NULLIF(to_jsonb(s)->>'sj_tanggal', '')) DESC
+		LIMIT 1
+	`, kendID, tgl, tgl, tgl).Scan(&res)
+
+	c.JSON(http.StatusOK, gin.H{"status": "success", "data": res})
+}
+
+// Helper deteksi tabel Surat Tugas & Trayek secara dinamis agar tidak pernah error 42P01
+func resolveSuratTugasJoin(database *gorm.DB) (selectCols string, joinClause string) {
+	var stTable string
+	database.Raw(`
+		SELECT table_name 
+		FROM information_schema.tables 
+		WHERE table_schema = 'public' 
+		  AND (
+			table_name IN ('opr_t_surattugassupir', 'opr_t_surattugas', 'opr_t_sts', 'opr_t_sp', 'opr_t_suratjalan')
+			OR table_name LIKE 'opr_t_surat%'
+		  )
+		ORDER BY CASE 
+			WHEN table_name = 'opr_t_surattugassupir' THEN 0
+			WHEN table_name = 'opr_t_surattugas' THEN 1
+			WHEN table_name = 'opr_t_sts' THEN 2
+			ELSE 3
+		END
+		LIMIT 1
+	`).Scan(&stTable)
+
+	if stTable == "" {
+		// Fallback aman jika tabel surat tugas belum ada di schema public
+		return `
+			COALESCE(NULLIF(TRIM(to_jsonb(b)->>'bbm_stsid'), ''), NULLIF(TRIM(to_jsonb(b)->>'bbm_nosurattugas'), ''), '') AS no_surat_tugas,
+			COALESCE(NULLIF(TRIM(to_jsonb(b)->>'bbm_trayek'), ''), '') AS nama_trayek,
+		`, ""
+	}
+
+	var trayekTable string
+	database.Raw(`
+		SELECT table_name 
+		FROM information_schema.tables 
+		WHERE table_schema = 'public' 
+		  AND (table_name IN ('opr_m_trayek', 'glb_m_trayek', 'mst_trayek') OR table_name LIKE '%_m_trayek')
+		LIMIT 1
+	`).Scan(&trayekTable)
+
+	trayekJoin := ""
+	trayekExpr := `TRIM(COALESCE(to_jsonb(s)->>'sts_trayek', to_jsonb(s)->>'sp_trayek', to_jsonb(s)->>'trayek_nama', ''))`
+	if trayekTable != "" {
+		trayekJoin = fmt.Sprintf(`
+			LEFT JOIN public.%s t 
+				ON TRIM(COALESCE(to_jsonb(s)->>'sts_trayekid', to_jsonb(s)->>'sp_trayekid', to_jsonb(s)->>'trayek_id', '')) 
+				 = TRIM(COALESCE(to_jsonb(t)->>'trayek_id', to_jsonb(t)->>'tr_id', ''))
+		`, trayekTable)
+		trayekExpr = `TRIM(COALESCE(
+			to_jsonb(t)->>'trayek_nama',
+			to_jsonb(t)->>'tr_nama',
+			to_jsonb(s)->>'sts_trayek',
+			to_jsonb(s)->>'sp_trayek',
+			''
+		))`
+	}
+
+	selectCols = `
+		COALESCE(
+			NULLIF(TRIM(to_jsonb(b)->>'bbm_stsid'), ''),
+			NULLIF(TRIM(to_jsonb(b)->>'bbm_nosurattugas'), ''),
+			st.no_surat_tugas,
+			''
+		) AS no_surat_tugas,
+		COALESCE(
+			NULLIF(TRIM(to_jsonb(b)->>'bbm_trayek'), ''),
+			st.nama_trayek,
+			''
+		) AS nama_trayek,
+	`
+
+	joinClause = fmt.Sprintf(`
+		LEFT OUTER JOIN LATERAL (
+			SELECT 
+				TRIM(COALESCE(to_jsonb(s)->>'sts_id', to_jsonb(s)->>'sp_id', to_jsonb(s)->>'st_id', '')) AS no_surat_tugas,
+				%s AS nama_trayek
+			FROM public.%s s
+			%s
+			WHERE UPPER(REPLACE(TRIM(COALESCE(to_jsonb(s)->>'sts_kendid', to_jsonb(s)->>'sp_kendid', to_jsonb(s)->>'kend_id', '')), ' ', '')) = UPPER(REPLACE(TRIM(b.bbm_kendid), ' ', ''))
+			  AND CAST(COALESCE(NULLIF(to_jsonb(s)->>'sts_tanggal', ''), NULLIF(to_jsonb(s)->>'sp_tanggal', ''), NULLIF(to_jsonb(s)->>'st_tanggal', ''), b.bbm_date::text) AS DATE) <= CAST(b.bbm_date AS DATE)
+			ORDER BY COALESCE(NULLIF(to_jsonb(s)->>'sts_tanggal', ''), NULLIF(to_jsonb(s)->>'sp_tanggal', ''), NULLIF(to_jsonb(s)->>'st_tanggal', '')) DESC
+			LIMIT 1
+		) st ON true
+	`, trayekExpr, stTable, trayekJoin)
+
+	return selectCols, joinClause
 }

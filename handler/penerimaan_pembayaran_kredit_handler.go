@@ -684,6 +684,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
 					WHERE TRIM(dd.trectdd_nofpum) IN (TRIM(COALESCE(h.artih_nokw, '')), TRIM(COALESCE(h.artih_id, '')))
 					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
+					  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
 				), 0),
 				0
 			) AS jumlah_tagihan
@@ -695,7 +696,20 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 			)
 		)
 		  AND COALESCE(TRIM(h.artih_delete), 'N') <> 'Y'
-		  AND COALESCE(TRIM(h.artih_terbayar), 'N') <> 'Y'
+		  AND (
+				COALESCE(TRIM(h.artih_terbayar), 'N') <> 'Y'
+				OR (
+					COALESCE(TRIM(h.artih_journalid), '') = ''
+					AND NOT EXISTS (
+						SELECT 1
+						FROM public.art_t_receiptdd dd
+						JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
+						WHERE TRIM(dd.trectdd_nofpum) IN (TRIM(COALESCE(h.artih_nokw, '')), TRIM(COALESCE(h.artih_id, '')))
+						  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
+						  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
+					)
+				)
+		  )
 		  AND (
 				COALESCE(NULLIF(h.artih_sisabayar, 0), h.artih_total, 0) - COALESCE((
 					SELECT SUM(dd.trectdd_jumlah)
@@ -703,6 +717,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
 					WHERE TRIM(dd.trectdd_nofpum) IN (TRIM(COALESCE(h.artih_nokw, '')), TRIM(COALESCE(h.artih_id, '')))
 					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
+					  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
 				), 0)
 		  ) > 0.01
 	`
@@ -1005,16 +1020,18 @@ func PostingPenerimaanPembayaranKreditHandler(c *gin.Context) {
 			return
 		}
 
-		// Update status terbayar & sisa bayar di art_t_invoiceh
+		// Update status terbayar & sisa bayar di art_t_invoiceh (khusus milik customer receipt ini)
 		tx.Exec(`
 			UPDATE public.art_t_invoiceh
-			SET artih_sisabayar = GREATEST(COALESCE(NULLIF(artih_sisabayar, 0), artih_total, 0) - ?, 0),
+			SET artih_dibayar = COALESCE(artih_dibayar, 0) + ?,
+			    artih_sisabayar = GREATEST(COALESCE(NULLIF(artih_sisabayar, 0), artih_total, 0) - ?, 0),
 			    artih_terbayar = CASE 
 			        WHEN GREATEST(COALESCE(NULLIF(artih_sisabayar, 0), artih_total, 0) - ?, 0) <= 0.01 THEN 'Y'
 			        ELSE 'N'
 			    END
-			WHERE TRIM(artih_nokw) = TRIM(?)
-		`, inv.Jumlah, inv.Jumlah, inv.NoFPUM)
+			WHERE (TRIM(artih_nokw) = TRIM(?) OR TRIM(artih_id) = TRIM(?))
+			  AND (TRIM(artih_custid) = TRIM(?) OR UPPER(TRIM(artih_custname)) = UPPER(TRIM(?)))
+		`, inv.Jumlah, inv.Jumlah, inv.Jumlah, inv.NoFPUM, inv.NoFPUM, head.CustID, head.CustName)
 	}
 
 	// 10. Update status posting & nomor jurnal pada art_t_receipth

@@ -182,8 +182,11 @@ func GetInvoiceListHandler(c *gin.Context) {
 	if !bypassTanggal && startDate != "" && endDate != "" {
 		query = query.Where("h.artih_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")
 	}
-	if agenID != "" && agenID != "ALL" {
-		query = query.Where("LPAD(LEFT(h.artih_id, 3), 3, '0') = LPAD(?, 3, '0')", agenID)
+	if agenID != "" && !strings.EqualFold(agenID, "ALL") && !strings.Contains(strings.ToUpper(agenID), "HOLDING") {
+		query = query.Where(`(
+			LPAD(LEFT(TRIM(h.artih_id), 3), 3, '0') = LPAD(TRIM(?), 3, '0')
+			OR UPPER(TRIM(COALESCE(a.agen_nama, ''))) = UPPER(TRIM(?))
+		)`, agenID, agenID)
 	}
 	if customer != "" {
 		query = query.Where("(c.cust_name ILIKE ? OR h.artih_custname ILIKE ? OR h.artih_custid ILIKE ?)", "%"+customer+"%", "%"+customer+"%", "%"+customer+"%")

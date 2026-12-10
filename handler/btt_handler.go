@@ -5,6 +5,7 @@ import (
 	"dakotagroup/business-insight-be/models"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -69,10 +70,18 @@ func UpdateBTT(c *gin.Context) {
 		BtttTanggal      time.Time `gorm:"column:bttt_tanggal"`
 		BtttKet          string    `gorm:"column:bttt_ket"`
 		BtttNoSuratJalan string    `gorm:"column:bttt_nosuratjalan"`
+		BtttHarga        float64   `gorm:"column:bttt_harga"`
+		BtttBiayaPenerus float64   `gorm:"column:bttt_biayapenerus"`
 	}
 
 	database.Table("public.mkt_t_econote").
-		Select("bttt_tanggal, COALESCE(bttt_ket, '') AS bttt_ket, COALESCE(bttt_nosuratjalan, '') AS bttt_nosuratjalan").
+		Select(`
+			bttt_tanggal,
+			COALESCE(bttt_ket, '') AS bttt_ket,
+			COALESCE(bttt_nosuratjalan, '') AS bttt_nosuratjalan,
+			COALESCE(bttt_harga, 0) AS bttt_harga,
+			COALESCE(bttt_biayapenerus, 0) AS bttt_biayapenerus
+		`).
 		Where("TRIM(bttt_id) = ?", bttID).
 		Scan(&existingBtt)
 
@@ -121,6 +130,30 @@ func UpdateBTT(c *gin.Context) {
 	hargaBaru := toFloat(payload["bttt_harga"])
 	biayaPenerus := toFloat(payload["bttt_biayapenerus"])
 	biayaPacking := toFloat(payload["bttt_biayapacking"])
+
+	// 🔒 PROTEKSI REVISI HARGA KIRIM & BIAYA PENERUS
+	hargaBerubah := math.Abs(hargaBaru-existingBtt.BtttHarga) > 0.01
+	penerusBerubah := math.Abs(biayaPenerus-existingBtt.BtttBiayaPenerus) > 0.01
+
+	if (hargaBerubah || penerusBerubah) && !isAllowedEditHargaBTT(c, database) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"status":  "error",
+			"message": "Akses Ditolak! Revisi Biaya Kirim dan Biaya Penerus hanya diizinkan untuk akun yang terdaftar di Konfigurasi Sistem / Kepala Keuangan.",
+		})
+		return
+	}
+
+	// 🔒 PROTEKSI KETAT: Hanya akun Anda & Kepala Keuangan yang boleh mengubah Harga Kirim & Biaya Penerus
+	isHargaChanged := math.Abs(hargaBaru-existingBtt.BtttHarga) > 0.01
+	isPenerusChanged := math.Abs(biayaPenerus-existingBtt.BtttBiayaPenerus) > 0.01
+
+	if (isHargaChanged || isPenerusChanged) && !isAllowedEditHargaBTT(c, database) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"status":  "error",
+			"message": "Akses Ditolak! Perubahan Biaya Kirim dan Biaya Penerus hanya dapat dilakukan oleh akun Anda dan Kepala Keuangan.",
+		})
+		return
+	}
 
 	updates := map[string]interface{}{
 		"bttt_harga":        hargaBaru,
@@ -2095,4 +2128,96 @@ func resolveAgenKode3Digit(database *gorm.DB, rawAgen string) string {
 		return fmt.Sprintf("%03s", agenID)
 	}
 	return agenID
+}
+
+// Helper: Cek apakah user boleh revisi Biaya Kirim & Biaya Penerus BTT
+func isAllowedEditHargaBTT(c *gin.Context, database *gorm.DB) bool {
+	username := strings.ToUpper(strings.TrimSpace(c.GetString("username")))
+	roleAkses := strings.ToUpper(strings.TrimSpace(c.GetString("role_akses")))
+	roleName := strings.ToUpper(strings.TrimSpace(c.GetString("role")))
+
+	if username == "" {
+		return false
+	}
+
+	// 1. Cek daftar whitelist dari Settings -> Manajemen Konfigurasi (glb_m_param)
+	var whitelistCSV string
+	database.Table("public.glb_m_param").
+		Select("COALESCE(set_varvalue, '')").
+		Where("TRIM(LOWER(set_varname)) = 'allow_revisi_harga_btt_users'").
+		Order("set_updatetime DESC NULLS LAST").
+		Limit(1).
+		Scan(&whitelistCSV)
+
+	for _, allowed := range strings.Split(whitelistCSV, ",") {
+		cleanAllowed := strings.ToUpper(strings.TrimSpace(allowed))
+		if cleanAllowed != "" && cleanAllowed == username {
+			return true
+		}
+	}
+
+	// 2. Cek apakah username/nama user tercatat sebagai acc_head (Kepala Akunting) di glb_m_param
+	var accHead string
+	database.Table("public.glb_m_param").
+		Select("UPPER(TRIM(COALESCE(set_varvalue, '')))").
+		Where("TRIM(LOWER(set_varname)) = 'acc_head'").
+		Order("set_updatetime DESC NULLS LAST").
+		Limit(1).
+		Scan(&accHead)
+
+	if accHead != "" && (username == accHead || strings.Contains(accHead, username)) {
+		return true
+	}
+
+	// 3. Cek dari tabel master user (jabatan / nama / role) — blokir cabang selain pusat jika bukan whitelist
+	var userRow struct {
+		UserName string `gorm:"column:user_name"`
+		Jabatan  string `gorm:"column:jabatan"`
+		AgenID   string `gorm:"column:agen_id"`
+	}
+	database.Raw(`
+		SELECT 
+			UPPER(TRIM(COALESCE(to_jsonb(u)->>'user_name', to_jsonb(u)->>'username', ''))) AS user_name,
+			UPPER(TRIM(COALESCE(to_jsonb(u)->>'user_jabatan', to_jsonb(u)->>'jabatan', to_jsonb(u)->>'role_name', ''))) AS jabatan,
+			LPAD(TRIM(COALESCE(to_jsonb(u)->>'user_agenid', to_jsonb(u)->>'agen_id', '001')), 3, '0') AS agen_id
+		FROM public.glb_m_user u
+		WHERE UPPER(TRIM(COALESCE(to_jsonb(u)->>'user_id', to_jsonb(u)->>'username', ''))) = ?
+		LIMIT 1
+	`, username).Scan(&userRow)
+
+	if accHead != "" && userRow.UserName != "" && strings.Contains(accHead, userRow.UserName) {
+		return true
+	}
+
+	// Hanya jabatan Kepala Keuangan / Kepala Akunting di Pusat (001) yang otomatis lolos
+	isPusat := userRow.AgenID == "" || userRow.AgenID == "001"
+	isKepalaKeuangan := strings.Contains(userRow.Jabatan, "KEPALA KEUANGAN") ||
+		strings.Contains(userRow.Jabatan, "KEPALA AKUNTING") ||
+		strings.Contains(roleName, "KEPALA KEUANGAN") ||
+		strings.Contains(roleName, "KEPALA AKUNTING")
+
+	if isPusat && isKepalaKeuangan {
+		return true
+	}
+
+	_ = roleAkses
+	return false
+}
+
+// GET /api/btt/check-edit-harga-permission (Untuk kunci input UI di BttFormModal.jsx)
+func CheckCanEditHargaBTT(c *gin.Context) {
+	ptID, exists := c.Get("pt_id")
+	if !exists || fmt.Sprintf("%v", ptID) == "" {
+		ptID = "C"
+	}
+	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))
+	if !ok {
+		c.JSON(http.StatusOK, gin.H{"can_edit_harga": false})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":         "success",
+		"can_edit_harga": isAllowedEditHargaBTT(c, database),
+	})
 }
