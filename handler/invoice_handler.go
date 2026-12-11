@@ -170,8 +170,24 @@ func GetInvoiceListHandler(c *gin.Context) {
 			COALESCE(h.artih_postingyn, 'N') AS artih_postingyn,
 			COALESCE(h.artih_journalid, '') AS artih_journalid,
 			h.artih_tglacc,
-			COALESCE(TO_CHAR(tf.artitf_tanggal, 'YYYY-MM-DD'), '-') AS tgl_tukar_faktur,
-			COALESCE(NULLIF(TRIM(tf.artitf_nama), ''), '-') AS nama_tukar_faktur,
+			COALESCE(
+				NULLIF(TRIM(COALESCE(
+					to_jsonb(h)->>'artih_tgltukarfaktur',
+					to_jsonb(h)->>'artitf_tanggal',
+					to_jsonb(h)->>'tgl_tukar_faktur',
+					''
+				)), ''),
+				'-'
+			) AS tgl_tukar_faktur,
+			COALESCE(
+				NULLIF(TRIM(COALESCE(
+					to_jsonb(h)->>'artih_namatukarfaktur',
+					to_jsonb(h)->>'artitf_nama',
+					to_jsonb(h)->>'nama_tukar_faktur',
+					''
+				)), ''),
+				'-'
+			) AS nama_tukar_faktur,
 			COALESCE(a.agen_nama, 'DLI PUSAT') AS agen_nama
 		`).
 		Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(LOWER(c.cust_id)) = TRIM(LOWER(h.artih_custid)) OR (TRIM(COALESCE(h.artih_custid, '')) = '' AND TRIM(LOWER(c.cust_name)) = TRIM(LOWER(h.artih_custname)))").
