@@ -385,3 +385,105 @@ func GetMasterKamusBiayaHandler(c *gin.Context) {
 		"data":   list,
 	})
 }
+
+// =========================================================================
+// 7. POST /api/master/uang-muka/create (TAMBAH HEADER BARU + AUTO-ID TR...)
+// =========================================================================
+func CreateMasterUangMukaHeaderHandler(c *gin.Context) {
+	database := getJurnalDB(c)
+	if database == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	var req struct {
+		TrhID      string `json:"trh_id"`
+		TrhName    string `json:"trh_name" binding:"required"`
+		TrhJnsKend string `json:"trh_jnskend" binding:"required"`
+		TrhAktifYN string `json:"trh_aktifyn"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nama Trayek dan Jenis Kendaraan wajib diisi!"})
+		return
+	}
+
+	cleanName := strings.NewReplacer("'", "", "\"", "", "`", "").Replace(strings.ToUpper(strings.TrimSpace(req.TrhName)))
+	trhID := strings.ToUpper(strings.TrimSpace(req.TrhID))
+
+	// Auto-generate kode format TR + YYYY + MM + C + 000001 jika dikosongkan
+	if trhID == "" {
+		ptID := strings.ToUpper(strings.TrimSpace(c.DefaultQuery("pt_id", "C")))
+		var ym string
+		database.Raw(`SELECT TO_CHAR(NOW() AT TIME ZONE 'Asia/Jakarta', 'YYYYMM')`).Scan(&ym)
+		prefix := fmt.Sprintf("TR%s%s", ym, ptID)
+
+		var maxUrut int
+		database.Raw(`
+			SELECT COALESCE(MAX(
+				CAST(NULLIF(REGEXP_REPLACE(SUBSTR(TRIM(trh_id), ?), '[^0-9]', '', 'g'), '') AS BIGINT)
+			), 0)
+			FROM public.opr_m_trayekh
+			WHERE UPPER(TRIM(trh_id)) LIKE ?
+		`, len(prefix)+1, prefix+"%").Scan(&maxUrut)
+
+		trhID = fmt.Sprintf("%s%06d", prefix, maxUrut+1)
+	}
+
+	aktif := "Y"
+	if strings.ToUpper(strings.TrimSpace(req.TrhAktifYN)) == "N" {
+		aktif = "N"
+	}
+
+	if err := database.Exec(`
+		INSERT INTO public.opr_m_trayekh (trh_id, trh_name, trh_jnskend, trh_aktifyn, trh_updateid, trh_updatetime)
+		VALUES (?, ?, ?, ?, 'SYSTEM', CURRENT_TIMESTAMP)
+	`, trhID, cleanName, strings.TrimSpace(req.TrhJnsKend), aktif).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal membuat master uang muka: " + err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"message": "Master Uang Muka berhasil dibuat!",
+		"trh_id":  trhID,
+	})
+}
+
+// =========================================================================
+// 8. GET /api/operasional/surattugas/uang-muka-detail?trh_id=...
+// (Menampilkan rincian komponen biaya & total saat dipilih di Surat Tugas)
+// =========================================================================
+func GetUangMukaDetailForSuratTugas(c *gin.Context) {
+	database := getJurnalDB(c)
+	if database == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	trhID := strings.TrimSpace(c.Query("trh_id"))
+	var items []UangMukaBiayaItem
+	database.Raw(`
+		SELECT 
+			TRIM(tb.tri_bplksubid) AS kode,
+			COALESCE(TRIM(bu.bplku_nama), TRIM(b.bplk_nama), TRIM(i.item_name), 'BIAYA OPERASIONAL') AS nama_biaya,
+			COALESCE(tb.tri_nominal, 0) AS nominal,
+			COALESCE(tb.tri_umyn, 'Y') AS tri_umyn
+		FROM public.opr_m_trayekbplk tb
+		LEFT JOIN public.opr_m_bplk_urut bu ON TRIM(bu.bplku_id) = TRIM(tb.tri_bplksubid)
+		LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(tb.tri_bplksubid)
+		LEFT JOIN public.gl_m_item i ON TRIM(i.item_id) = TRIM(tb.tri_bplksubid)
+		WHERE TRIM(tb.tri_hid) = TRIM(?)
+		ORDER BY tb.tri_bplksubid ASC
+	`, trhID).Scan(&items)
+
+	var total float64
+	for _, it := range items {
+		total += it.Nominal
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status": "success",
+		"items":  items,
+		"total":  total,
+	})
+}

@@ -394,7 +394,17 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 				),
 				''
 			) AS bttt_nosuratjalan,
-			COALESCE(e.bttt_ket::varchar, '') AS bttt_ket,
+			COALESCE(
+				NULLIF(
+					CASE 
+						WHEN TRIM(COALESCE(e.bttt_ket::varchar, '')) ~* '^K\d{3,5}$' THEN ''
+						ELSE TRIM(COALESCE(e.bttt_ket::varchar, ''))
+					END,
+					''
+				),
+				NULLIF(TRIM(COALESCE(to_jsonb(e)->>'ket_do_kembali', '')), ''),
+				''
+			) AS bttt_ket,
 			COALESCE(e.bttt_namabarang::varchar, 'OBAT') AS bttt_namabarang,
 			COALESCE(NULLIF(TRIM(e.bttt_jmlunit::varchar), '')::numeric, 1) AS bttt_jmlunit,
 			GREATEST(

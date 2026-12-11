@@ -493,6 +493,7 @@ func main() {
 			authorized.DELETE("/operasional/surattugas-delete", handler.DeleteSuratTugas)
 			authorized.GET("/operasional/surattugas/gps-history", handler.GetSuratTugasGpsHistory)
 			authorized.GET("/operasional/surattugas/uang-muka-search", handler.GetUangMukaList)
+			authorized.GET("/operasional/surattugas/uang-muka-detail", handler.GetUangMukaDetailForSuratTugas)
 			authorized.GET("/operasional/surattugas/detail-print", handler.GetSuratTugasDetailPrint)
 
 			// 📄 OPERASIONAL: SURAT MUATAN UDARA (SMU)
@@ -896,6 +897,7 @@ func main() {
 			authorized.GET("/master/uang-muka/kamus-biaya", handler.GetMasterKamusBiayaHandler)
 			authorized.GET("/master/uang-muka/export-csv", handler.ExportMasterUangMukaCSVHandler)
 			authorized.POST("/master/uang-muka/import-csv", handler.ImportMasterUangMukaCSVHandler)
+			authorized.POST("/master/uang-muka/create", handler.CreateMasterUangMukaHeaderHandler)
 
 			authorized.GET("/piutang/penerimaan-pembayaran-kredit/unpaid-invoices", handler.GetUnpaidInvoicesHandler)
 			authorized.POST("/piutang/penerimaan-pembayaran-kredit/posting", handler.PostingPenerimaanPembayaranKreditHandler)

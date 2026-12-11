@@ -210,14 +210,15 @@ func UpdateSuratTugas(c *gin.Context) {
 	updateHeader := `
 		UPDATE public.opr_t_esuratjalan 
 		SET sjh_kendid = ?, 
-		    sjh_sopir1_nip = ?, 
-		    sjh_sopir2_nip = ?, 
-		    sjh_assid = ?, 
-		    sjh_startagenid = ?, 
-		    sjh_endagenid = ?, 
-		    sjh_keterangan = ?, 
-		    sjh_updateid = ?, 
-		    sjh_updatetime = ?
+			sjh_sopir1_nip = ?, 
+			sjh_sopir2_nip = ?, 
+			sjh_assid = ?, 
+			sjh_trayekid = ?,
+			sjh_startagenid = ?, 
+			sjh_endagenid = ?, 
+			sjh_keterangan = ?, 
+			sjh_updateid = ?, 
+			sjh_updatetime = ?
 		WHERE sjh_id = ?
 	`
 
@@ -446,20 +447,14 @@ func GetSuratTugasDetailPrint(c *gin.Context) {
 		queryBiaya := `
 			SELECT 
 				COALESCE(tb.tri_bplksubid, '') AS kode,
-				CASE 
-					WHEN RIGHT(RTRIM(LTRIM(tb.tri_bplksubid)), 3) = '137' THEN 'BBM LK'
-					WHEN RIGHT(RTRIM(LTRIM(tb.tri_bplksubid)), 3) = '138' THEN 'Biaya Operasional BPLK'
-					WHEN RIGHT(RTRIM(LTRIM(tb.tri_bplksubid)), 3) = '139' THEN 'Biaya Retribusi LK'
-					WHEN RIGHT(RTRIM(LTRIM(tb.tri_bplksubid)), 3) = '140' THEN 'Biaya Tol LK'
-					WHEN RIGHT(RTRIM(LTRIM(tb.tri_bplksubid)), 3) = '141' THEN 'Biaya Retribusi LK'
-					WHEN RIGHT(RTRIM(LTRIM(tb.tri_bplksubid)), 3) = '142' THEN 'Biaya Penyebrangan LK'
-					WHEN RIGHT(RTRIM(LTRIM(tb.tri_bplksubid)), 3) = '144' THEN 'Biaya Bongkar Muat / Parkir'
-					ELSE 'BIAYA OPERASIONAL'
-				END AS nama_biaya,
+				COALESCE(bu.bplku_nama, b.bplk_nama, i.item_name, 'BIAYA OPERASIONAL') AS nama_biaya,
 				COALESCE(tb.tri_nominal, 0) AS nominal
 			FROM public.opr_m_trayekbplk tb
-			WHERE RTRIM(LTRIM(tb.tri_hid)) = RTRIM(LTRIM(?))
-			  AND tb.tri_umyn = 'Y'
+			LEFT JOIN public.opr_m_bplk_urut bu ON TRIM(bu.bplku_id) = TRIM(tb.tri_bplksubid)
+			LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(tb.tri_bplksubid)
+			LEFT JOIN public.gl_m_item i ON TRIM(i.item_id) = TRIM(tb.tri_bplksubid)
+			WHERE TRIM(tb.tri_hid) = TRIM(?)
+			AND tb.tri_umyn = 'Y'
 			ORDER BY tb.tri_bplksubid ASC
 		`
 		database.Raw(queryBiaya, trayekID).Scan(&rincianBiaya)
