@@ -484,6 +484,7 @@ func main() {
 			authorized.GET("/operasional/pengisian-bbm/kendaraan-list", handler.GetKendaraanBBMList)
 			authorized.GET("/operasional/pengisian-bbm/next-voucher", handler.GetNextVoucherBBM)
 			authorized.GET("/operasional/pengisian-bbm/surat-tugas-info", handler.GetSuratTugasByKendaraan)
+			authorized.GET("/operasional/pengisian-bbm/surat-tugas-list", handler.GetSuratTugasBBMList)
 
 			// 📄 OPERASIONAL: SURAT TUGAS SUPIR / SURAT JALAN
 			authorized.GET("/operasional/surattugas-list", handler.GetSuratTugasList)

@@ -98,32 +98,46 @@ func computeNeracaSaldoData(database *gorm.DB, blInt int, tahunStr, pilcab, caba
 	useCabangFilter := strings.ToUpper(strings.TrimSpace(pilcab)) == "Y" && strings.TrimSpace(cabangID) != ""
 
 	var args []interface{}
-	query := fmt.Sprintf(`
-		SELECT 
-			TRIM(m.tmsca_caid) AS ca_id,
-			COALESCE(TRIM(c.ca_name), TRIM(m.tmsca_caid)) AS ca_name,
-			COALESCE(TRIM(c.ca_jenis), 'D') AS ca_jenis,
-			COALESCE(SUM(%s), 0) AS sad,
-			COALESCE(SUM(%s), 0) AS sak,
-			COALESCE(SUM(%s), 0) AS mut_d,
-			COALESCE(SUM(%s), 0) AS mut_k,
-			COALESCE(SUM(%s), 0) AS mut_ytd_d,
-			COALESCE(SUM(%s), 0) AS mut_ytd_k
-		FROM public.gl_t_mutasisaldoca m
-		LEFT JOIN public.gl_m_chartaccount c ON TRIM(m.tmsca_caid) = TRIM(c.ca_id)
-		WHERE CAST(m.tmsca_tahun AS VARCHAR) = ?
-		  AND TRIM(m.tmsca_caid) <> 'C102010200'
-		  AND COALESCE(TRIM(c.ca_type), 'D') = 'D'
-		  AND COALESCE(TRIM(c.ca_aktifyn), 'Y') = 'Y'
+	subQuery := fmt.Sprintf(`
+		WITH agg_mutasi AS (
+			SELECT 
+				TRIM(m.tmsca_caid) AS ca_id,
+				COALESCE(SUM(%s), 0) AS sad,
+				COALESCE(SUM(%s), 0) AS sak,
+				COALESCE(SUM(%s), 0) AS mut_d,
+				COALESCE(SUM(%s), 0) AS mut_k,
+				COALESCE(SUM(%s), 0) AS mut_ytd_d,
+				COALESCE(SUM(%s), 0) AS mut_ytd_k
+			FROM public.gl_t_mutasisaldoca m
+			WHERE CAST(m.tmsca_tahun AS VARCHAR) = ?
+			  AND TRIM(m.tmsca_caid) <> 'C102010200'
 	`, filSAD, filSAK, filD, filK, filYTDD, filYTDK)
 	args = append(args, tahunStr)
 
 	if useCabangFilter {
-		query += " AND LPAD(TRIM(m.tmsca_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
+		subQuery += " AND LPAD(TRIM(m.tmsca_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
 		args = append(args, cabangID)
 	}
 
-	query += " GROUP BY TRIM(m.tmsca_caid), COALESCE(TRIM(c.ca_name), TRIM(m.tmsca_caid)), COALESCE(TRIM(c.ca_jenis), 'D') ORDER BY TRIM(m.tmsca_caid) ASC"
+	subQuery += `
+			GROUP BY TRIM(m.tmsca_caid)
+		)
+		SELECT 
+			a.ca_id,
+			COALESCE(TRIM(c.ca_name), a.ca_id) AS ca_name,
+			COALESCE(TRIM(c.ca_jenis), 'D') AS ca_jenis,
+			a.sad,
+			a.sak,
+			a.mut_d,
+			a.mut_k,
+			a.mut_ytd_d,
+			a.mut_ytd_k
+		FROM agg_mutasi a
+		INNER JOIN public.gl_m_chartaccount c ON TRIM(c.ca_id) = a.ca_id
+		WHERE COALESCE(TRIM(c.ca_type), 'D') = 'D'
+		  AND COALESCE(TRIM(c.ca_aktifyn), 'Y') = 'Y'
+		ORDER BY a.ca_id ASC
+	`
 
 	var rawResults []struct {
 		CaID    string  `gorm:"column:ca_id"`
@@ -137,7 +151,7 @@ func computeNeracaSaldoData(database *gorm.DB, blInt int, tahunStr, pilcab, caba
 		MutYTDK float64 `gorm:"column:mut_ytd_k"`
 	}
 
-	if err := database.Raw(query, args...).Scan(&rawResults).Error; err != nil {
+	if err := database.Raw(subQuery, args...).Scan(&rawResults).Error; err != nil {
 		return nil, neracaSaldoSummary{}, err
 	}
 

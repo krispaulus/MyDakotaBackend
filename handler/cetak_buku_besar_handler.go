@@ -82,7 +82,19 @@ func computeBukuBesarData(database *gorm.DB, tanggalStart, tanggalEnd, akuna, ak
 
 	useCabang := cabangID != "" && strings.ToUpper(cabangID) != "ALL"
 
-	// 1. Ambil daftar COA aktif (identik query detilCAID_cmd ASP lawas)
+	// Helper filter rentang akun COA
+	buildAkunFilter := func(colExpr string, args *[]interface{}) string {
+		if akuna != "" && akune != "" {
+			*args = append(*args, akuna, akune)
+			return fmt.Sprintf(" AND %s BETWEEN TRIM(?) AND TRIM(?)", colExpr)
+		} else if akuna != "" {
+			*args = append(*args, "%"+akuna+"%")
+			return fmt.Sprintf(" AND %s ILIKE ?", colExpr)
+		}
+		return ""
+	}
+
+	// 1. Ambil daftar COA aktif
 	var coaArgs []interface{}
 	queryCoa := `
 		SELECT DISTINCT
@@ -116,14 +128,7 @@ func computeBukuBesarData(database *gorm.DB, tanggalStart, tanggalEnd, akuna, ak
 		}
 	}
 
-	if akuna != "" && akune != "" {
-		queryCoa += " AND TRIM(ca.ca_id) BETWEEN TRIM(?) AND TRIM(?)"
-		coaArgs = append(coaArgs, akuna, akune)
-	} else if akuna != "" {
-		queryCoa += " AND TRIM(ca.ca_id) ILIKE ?"
-		coaArgs = append(coaArgs, "%"+akuna+"%")
-	}
-
+	queryCoa += buildAkunFilter("TRIM(ca.ca_id)", &coaArgs)
 	queryCoa += " ORDER BY ca_id ASC"
 
 	var coaList []struct {
@@ -134,77 +139,144 @@ func computeBukuBesarData(database *gorm.DB, tanggalStart, tanggalEnd, akuna, ak
 	if err := database.Raw(queryCoa, coaArgs...).Scan(&coaList).Error; err != nil {
 		return nil, err
 	}
+	if len(coaList) == 0 {
+		return []bukuBesarAccountResult{}, nil
+	}
 
-	// Cek apakah tabel gl_t_mutasisaldoca tersedia di DB
-	var hasMutasiTable bool
+	// 2. BULK QUERY SALDO AWAL (1x Query untuk semua akun)
+	type saBulkRow struct {
+		CaID     string  `gorm:"column:ca_id"`
+		SADebet  float64 `gorm:"column:sadebet"`
+		SAKredit float64 `gorm:"column:sakredit"`
+	}
+	saMap := make(map[string]saBulkRow, len(coaList))
+
 	var tblCheck *string
 	database.Raw("SELECT to_regclass('public.gl_t_mutasisaldoca')::text").Scan(&tblCheck)
-	hasMutasiTable = tblCheck != nil && *tblCheck != ""
+	if tblCheck != nil && *tblCheck != "" {
+		var saArgs []interface{}
+		saQuery := fmt.Sprintf(`
+			SELECT 
+				TRIM(tmsca_caid) AS ca_id,
+				COALESCE(SUM(%s), 0) AS sadebet,
+				COALESCE(SUM(%s), 0) AS sakredit
+			FROM public.gl_t_mutasisaldoca
+			WHERE CAST(tmsca_tahun AS VARCHAR) = ?
+		`, filD, filK)
+		saArgs = append(saArgs, fmt.Sprintf("%d", tahun))
 
+		if useCabang {
+			saQuery += " AND LPAD(TRIM(tmsca_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
+			saArgs = append(saArgs, cabangID)
+		}
+		saQuery += buildAkunFilter("TRIM(tmsca_caid)", &saArgs)
+		saQuery += " GROUP BY TRIM(tmsca_caid)"
+
+		var saRows []saBulkRow
+		database.Raw(saQuery, saArgs...).Scan(&saRows)
+		for _, r := range saRows {
+			saMap[r.CaID] = r
+		}
+	}
+
+	// 3. BULK QUERY TAMBAHAN MUTASI HARIAN (1x Query jika tanggalStart > tanggal 1)
+	type tbBulkRow struct {
+		CaID    string  `gorm:"column:ca_id"`
+		TDebet  float64 `gorm:"column:tdebet"`
+		TKredit float64 `gorm:"column:tkredit"`
+	}
+	tbMap := make(map[string]tbBulkRow, len(coaList))
+
+	if hari > 1 {
+		awalBulan := fmt.Sprintf("%04d-%02d-01 00:00:00", tahun, bulan)
+		sehariSebelum := tglA.AddDate(0, 0, -1).Format("2006-01-02") + " 23:59:59"
+
+		var tbArgs []interface{}
+		tbQuery := `
+			SELECT 
+				TRIM(d.tjurd_acccode) AS ca_id,
+				COALESCE(SUM(d.tjurd_debet), 0) AS tdebet,
+				COALESCE(SUM(d.tjurd_kredit), 0) AS tkredit
+			FROM public.gl_t_jurnalh h
+			INNER JOIN public.gl_t_jurnald d ON TRIM(d.tjurd_tjurhno) = TRIM(h.tjurh_no)
+			WHERE COALESCE(TRIM(h.tjurh_deleteyn), 'N') = 'N'
+			  AND h.tjurh_tanggal BETWEEN ? AND ?
+		`
+		tbArgs = append(tbArgs, awalBulan, sehariSebelum)
+		if useCabang {
+			tbQuery += " AND LPAD(TRIM(d.tjurd_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
+			tbArgs = append(tbArgs, cabangID)
+		}
+		tbQuery += buildAkunFilter("TRIM(d.tjurd_acccode)", &tbArgs)
+		tbQuery += " GROUP BY TRIM(d.tjurd_acccode)"
+
+		var tbRows []tbBulkRow
+		database.Raw(tbQuery, tbArgs...).Scan(&tbRows)
+		for _, r := range tbRows {
+			tbMap[r.CaID] = r
+		}
+	}
+
+	// 4. BULK QUERY MUTASI DETAIL PERIODE BERJALAN (1x Query untuk semua akun)
+	type detBulkRow struct {
+		CaID       string  `gorm:"column:ca_id"`
+		NoJurnal   string  `gorm:"column:no_jurnal"`
+		Tanggal    string  `gorm:"column:tanggal"`
+		Keterangan string  `gorm:"column:keterangan"`
+		Debet      float64 `gorm:"column:debet"`
+		Kredit     float64 `gorm:"column:kredit"`
+	}
+	var detArgs []interface{}
+	queryDetail := `
+		SELECT 
+			TRIM(d.tjurd_acccode) AS ca_id,
+			COALESCE(TRIM(d.tjurd_tjurhno), TRIM(h.tjurh_no), '-') AS no_jurnal,
+			CASE 
+				WHEN h.tjurh_tanggal IS NULL THEN '-'
+				ELSE TO_CHAR(h.tjurh_tanggal::timestamp, 'DD/MM/YYYY')
+			END AS tanggal,
+			COALESCE(NULLIF(TRIM(d.tjurd_keterangan), ''), NULLIF(TRIM(h.tjurh_keterangan), ''), '-') AS keterangan,
+			COALESCE(d.tjurd_debet, 0) AS debet,
+			COALESCE(d.tjurd_kredit, 0) AS kredit
+		FROM public.gl_t_jurnalh h
+		INNER JOIN public.gl_t_jurnald d ON TRIM(d.tjurd_tjurhno) = TRIM(h.tjurh_no)
+		WHERE COALESCE(TRIM(h.tjurh_deleteyn), 'N') = 'N'
+		  AND h.tjurh_tanggal BETWEEN ? AND ?
+	`
+	detArgs = append(detArgs, tanggalStart+" 00:00:00", tanggalEnd+" 23:59:59")
+
+	if useCabang {
+		queryDetail += " AND LPAD(TRIM(d.tjurd_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
+		detArgs = append(detArgs, cabangID)
+	}
+	queryDetail += buildAkunFilter("TRIM(d.tjurd_acccode)", &detArgs)
+	queryDetail += " ORDER BY TRIM(d.tjurd_acccode) ASC, h.tjurh_tanggal ASC, h.tjurh_no ASC"
+
+	var allDetails []detBulkRow
+	database.Raw(queryDetail, detArgs...).Scan(&allDetails)
+
+	detailMap := make(map[string][]detBulkRow, len(coaList))
+	for _, det := range allDetails {
+		detailMap[det.CaID] = append(detailMap[det.CaID], det)
+	}
+
+	// 5. Susun hasil akhir di memori (tanpa query database lagi)
 	results := make([]bukuBesarAccountResult, 0, len(coaList))
 
 	for _, coa := range coaList {
 		caID := strings.TrimSpace(coa.CaID)
 		caJenis := strings.ToUpper(strings.TrimSpace(coa.CaJenis))
+		rawDetails := detailMap[caID]
 
-		// A. Hitung Saldo Awal dari tabel gl_t_mutasisaldoca (identik TMSCA_cmd ASP)
-		var sD, sK float64
-		if hasMutasiTable {
-			var saArgs []interface{}
-			saQuery := fmt.Sprintf(`
-				SELECT COALESCE(SUM(%s), 0) AS sadebet, COALESCE(SUM(%s), 0) AS sakredit
-				FROM public.gl_t_mutasisaldoca
-				WHERE CAST(tmsca_tahun AS VARCHAR) = ?
-				  AND TRIM(tmsca_caid) = TRIM(?)
-			`, filD, filK)
-			saArgs = append(saArgs, fmt.Sprintf("%d", tahun), caID)
-
-			if useCabang {
-				saQuery += " AND LPAD(TRIM(tmsca_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
-				saArgs = append(saArgs, cabangID)
-			}
-
-			var saRow struct {
-				SADebet  float64 `gorm:"column:sadebet"`
-				SAKredit float64 `gorm:"column:sakredit"`
-			}
-			database.Raw(saQuery, saArgs...).Scan(&saRow)
-			sD = saRow.SADebet
-			sK = saRow.SAKredit
+		if piltrans == "A" && len(rawDetails) == 0 {
+			continue
 		}
 
-		// B. Tambahan mutasi jika tanggalStart bukan tanggal 1 (identik dy > 0 di ASP lawas)
-		var tbD, tbK float64
-		if hari > 1 {
-			awalBulan := fmt.Sprintf("%04d-%02d-01 00:00:00", tahun, bulan)
-			sehariSebelum := tglA.AddDate(0, 0, -1).Format("2006-01-02") + " 23:59:59"
+		saRow := saMap[caID]
+		tbRow := tbMap[caID]
 
-			var tbArgs []interface{}
-			tbQuery := `
-				SELECT COALESCE(SUM(d.tjurd_debet), 0) AS tdebet, COALESCE(SUM(d.tjurd_kredit), 0) AS tkredit
-				FROM public.gl_t_jurnald d
-				LEFT JOIN public.gl_t_jurnalh h ON TRIM(h.tjurh_no) = TRIM(d.tjurd_tjurhno)
-				WHERE COALESCE(TRIM(h.tjurh_deleteyn), 'N') = 'N'
-				  AND TRIM(d.tjurd_acccode) = TRIM(?)
-				  AND h.tjurh_tanggal BETWEEN ? AND ?
-			`
-			tbArgs = append(tbArgs, caID, awalBulan, sehariSebelum)
-			if useCabang {
-				tbQuery += " AND LPAD(TRIM(d.tjurd_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
-				tbArgs = append(tbArgs, cabangID)
-			}
-
-			var tbRow struct {
-				TDebet  float64 `gorm:"column:tdebet"`
-				TKredit float64 `gorm:"column:tkredit"`
-			}
-			database.Raw(tbQuery, tbArgs...).Scan(&tbRow)
-			tbD = tbRow.TDebet
-			tbK = tbRow.TKredit
-		}
-
-		sDebetTotal := sD + tbD
-		sKreditTotal := sK + tbK
+		sDebetTotal := saRow.SADebet + tbRow.TDebet
+		sKreditTotal := saRow.SAKredit + tbRow.TKredit
 
 		var saDebet, saKredit float64
 		if caJenis == "D" || caJenis == "DEBET" {
@@ -219,46 +291,6 @@ func computeBukuBesarData(database *gorm.DB, tanggalStart, tanggalEnd, akuna, ak
 			} else {
 				saDebet = (sKreditTotal - sDebetTotal) * -1
 			}
-		}
-
-		// C. Query Mutasi Detail Periode Berjalan (urut ASC agar running saldo akurat)
-		var detArgs []interface{}
-		queryDetail := `
-			SELECT 
-				COALESCE(TRIM(d.tjurd_tjurhno), TRIM(h.tjurh_no), '-') AS no_jurnal,
-				CASE 
-					WHEN h.tjurh_tanggal IS NULL THEN '-'
-					ELSE TO_CHAR(h.tjurh_tanggal::timestamp, 'DD/MM/YYYY')
-				END AS tanggal,
-				COALESCE(NULLIF(TRIM(d.tjurd_keterangan), ''), NULLIF(TRIM(h.tjurh_keterangan), ''), '-') AS keterangan,
-				COALESCE(d.tjurd_debet, 0) AS debet,
-				COALESCE(d.tjurd_kredit, 0) AS kredit
-			FROM public.gl_t_jurnald d
-			LEFT JOIN public.gl_t_jurnalh h ON TRIM(d.tjurd_tjurhno) = TRIM(h.tjurh_no)
-			WHERE COALESCE(TRIM(h.tjurh_deleteyn), 'N') = 'N'
-			  AND TRIM(d.tjurd_acccode) = TRIM(?)
-			  AND h.tjurh_tanggal BETWEEN ? AND ?
-		`
-		detArgs = append(detArgs, caID, tanggalStart+" 00:00:00", tanggalEnd+" 23:59:59")
-
-		if useCabang {
-			queryDetail += " AND LPAD(TRIM(d.tjurd_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
-			detArgs = append(detArgs, cabangID)
-		}
-
-		queryDetail += " ORDER BY h.tjurh_tanggal ASC, h.tjurh_no ASC"
-
-		var rawDetails []struct {
-			NoJurnal   string  `gorm:"column:no_jurnal"`
-			Tanggal    string  `gorm:"column:tanggal"`
-			Keterangan string  `gorm:"column:keterangan"`
-			Debet      float64 `gorm:"column:debet"`
-			Kredit     float64 `gorm:"column:kredit"`
-		}
-		database.Raw(queryDetail, detArgs...).Scan(&rawDetails)
-
-		if piltrans == "A" && len(rawDetails) == 0 {
-			continue
 		}
 
 		var tDebet, tKredit float64
@@ -290,8 +322,6 @@ func computeBukuBesarData(database *gorm.DB, tanggalStart, tanggalEnd, akuna, ak
 			})
 		}
 
-		// Sesuai formula summary ASP lawas:
-		// Kolom Debet = SADebet + tdebet | Kolom Kredit = SAKredit + tkredit
 		grandDebet := saDebet + tDebet
 		grandKredit := saKredit + tKredit
 		var saldoAkhir float64

@@ -46,10 +46,13 @@ func GetPengisianBBMList(c *gin.Context) {
 	noMobil := strings.TrimSpace(c.Query("no_mobil"))
 	chkTgl := strings.TrimSpace(c.Query("chktgl"))
 
-	filterClause := ""
+	var whereClauses []string
+	var args []interface{}
+	args = append(args, ptNama, getParamValue(database, "Disetujui_BBM", "Deni Arjianto"))
 
 	if (chkTgl == "true" || chkTgl == "on") && tgla != "" && tgle != "" {
-		filterClause += fmt.Sprintf(` AND CAST(b.bbm_date AS DATE) BETWEEN '%s' AND '%s' `, tgla, tgle)
+		whereClauses = append(whereClauses, "b.bbm_date >= ?::timestamp AND b.bbm_date < (?::date + INTERVAL '1 day')")
+		args = append(args, tgla+" 00:00:00", tgle)
 	}
 
 	if agenID != "" {
@@ -57,17 +60,24 @@ func GetPengisianBBMList(c *gin.Context) {
 		if agenNoZero == "" {
 			agenNoZero = "0"
 		}
-		filterClause += fmt.Sprintf(` AND LTRIM(TRIM(b.bbm_agenid::varchar), '0') = '%s' `, agenNoZero)
+		whereClauses = append(whereClauses, "LTRIM(TRIM(b.bbm_agenid::varchar), '0') = ?")
+		args = append(args, agenNoZero)
 	} else if agenNama != "" {
-		filterClause += fmt.Sprintf(` AND (UPPER(a.agen_nama) LIKE UPPER('%%%s%%') OR UPPER(b.bbm_agenid) LIKE UPPER('%%%s%%')) `, agenNama, agenNama)
+		whereClauses = append(whereClauses, "(UPPER(a.agen_nama) LIKE UPPER(?) OR UPPER(b.bbm_agenid) LIKE UPPER(?))")
+		args = append(args, "%"+agenNama+"%", "%"+agenNama+"%")
 	}
 
 	if noMobil != "" {
-		filterClause += fmt.Sprintf(` AND UPPER(b.bbm_kendid) LIKE UPPER('%%%s%%') `, noMobil)
+		whereClauses = append(whereClauses, "UPPER(b.bbm_kendid) LIKE UPPER(?)")
+		args = append(args, "%"+noMobil+"%")
 	}
 
-	disetujuiBBM := getParamValue(database, "Disetujui_BBM", "Deni Arjianto")
+	filterSQL := ""
+	if len(whereClauses) > 0 {
+		filterSQL = " AND " + strings.Join(whereClauses, " AND ")
+	}
 
+	// STEP 1: Ambil 500 baris utama opr_t_isibbm secara cepat tanpa LATERAL subquery
 	queryStr := fmt.Sprintf(`
 		SELECT 
 			? AS pt_nama,
@@ -95,34 +105,17 @@ func GetPengisianBBMList(c *gin.Context) {
 			COALESCE(TRIM(b.bbm_nipsopir2), '') AS bbm_nipsopir2,
 			COALESCE(TRIM(k1.kry_nama), '') AS sopir1_nama,
 			COALESCE(TRIM(k2.kry_nama), '') AS sopir2_nama,
-			COALESCE((
-				SELECT TRIM(p.set_varvalue)
-				FROM public.glb_m_param p
-				WHERE LOWER(TRIM(p.set_varname)) IN (
-					'operasional_' || LOWER(TRIM(COALESCE(a.agen_nama, ''))),
-					'operasional_' || LOWER(TRIM(COALESCE(b.bbm_agenid::varchar, ''))),
-					'operasional_' || LOWER(LTRIM(TRIM(COALESCE(b.bbm_agenid::varchar, '')), '0'))
-				)
-				AND TRIM(COALESCE(p.set_varvalue, '')) <> ''
-				ORDER BY p.id DESC
-				LIMIT 1
-			), '') AS operasional_nama,
 			COALESCE(
 				NULLIF(TRIM(to_jsonb(b)->>'bbm_stsid'), ''),
 				NULLIF(TRIM(to_jsonb(b)->>'bbm_nosurattugas'), ''),
-				st.no_surat_tugas,
 				''
 			) AS no_surat_tugas,
 			COALESCE(
 				NULLIF(TRIM(to_jsonb(b)->>'bbm_trayek'), ''),
-				st.nama_trayek,
 				''
 			) AS nama_trayek,
 			COALESCE(TRIM(b.bbm_aktifyn), 'Y') AS bbm_aktifyn,
-			CASE WHEN COALESCE(TRIM(b.bbm_aktifyn), 'Y') = 'Y' THEN 'YA' ELSE 'TIDAK' END AS aktifjd,
-			COALESCE(cb.cb_id, '') AS cb_id,
-			COALESCE(cb.cb_nojurnal, '') AS cb_nojurnal,
-			COALESCE(cb.cb_aktifyn, 'Y') AS cb_aktifyn
+			CASE WHEN COALESCE(TRIM(b.bbm_aktifyn), 'Y') = 'Y' THEN 'YA' ELSE 'TIDAK' END AS aktifjd
 		FROM public.opr_t_isibbm b
 		LEFT OUTER JOIN public.glb_m_agen a 
 			ON LTRIM(TRIM(b.bbm_agenid::varchar), '0') = LTRIM(TRIM(a.agen_id::varchar), '0')
@@ -130,64 +123,10 @@ func GetPengisianBBMList(c *gin.Context) {
 			ON TRIM(b.bbm_nipsopir1) <> '' AND TRIM(b.bbm_nipsopir1) = TRIM(k1.kry_nip)
 		LEFT OUTER JOIN public.hrd_m_karyawan k2
 			ON TRIM(b.bbm_nipsopir2) <> '' AND TRIM(b.bbm_nipsopir2) = TRIM(k2.kry_nip)
-		LEFT OUTER JOIN LATERAL (
-			SELECT 
-				TRIM(COALESCE(
-					to_jsonb(s)->>'esj_id',
-					to_jsonb(s)->>'sj_id',
-					to_jsonb(s)->>'sts_id',
-					''
-				)) AS no_surat_tugas,
-				TRIM(COALESCE(
-					to_jsonb(t)->>'trh_nama',
-					to_jsonb(t)->>'trayek_nama',
-					to_jsonb(t)->>'tr_nama',
-					to_jsonb(s)->>'esj_trayek',
-					to_jsonb(s)->>'sj_trayek',
-					''
-				)) AS nama_trayek
-			FROM public.opr_t_esuratjalan s
-			LEFT JOIN public.opr_m_trayekh t 
-				ON TRIM(COALESCE(
-					to_jsonb(s)->>'esj_trayekid',
-					to_jsonb(s)->>'sj_trayekid',
-					to_jsonb(s)->>'esj_trhid',
-					''
-				)) = TRIM(COALESCE(
-					to_jsonb(t)->>'trh_id',
-					to_jsonb(t)->>'trayek_id',
-					to_jsonb(t)->>'tr_id',
-					''
-				))
-			WHERE UPPER(REPLACE(TRIM(COALESCE(
-					to_jsonb(s)->>'esj_kendid',
-					to_jsonb(s)->>'sj_kendid',
-					to_jsonb(s)->>'esj_nopol',
-					''
-				)), ' ', '')) = UPPER(REPLACE(TRIM(b.bbm_kendid), ' ', ''))
-			AND CAST(COALESCE(
-					NULLIF(to_jsonb(s)->>'esj_tanggal', ''),
-					NULLIF(to_jsonb(s)->>'sj_tanggal', ''),
-					NULLIF(to_jsonb(s)->>'esj_tgl', ''),
-					b.bbm_date::text
-				) AS DATE) <= CAST(b.bbm_date AS DATE)
-			ORDER BY COALESCE(
-					NULLIF(to_jsonb(s)->>'esj_tanggal', ''),
-					NULLIF(to_jsonb(s)->>'sj_tanggal', ''),
-					NULLIF(to_jsonb(s)->>'esj_tgl', '')
-				) DESC
-			LIMIT 1
-		) st ON true
-		LEFT OUTER JOIN LATERAL (
-			SELECT TRIM(cb_id) AS cb_id, TRIM(cb_nojurnal) AS cb_nojurnal, COALESCE(cb_aktifyn, 'Y') AS cb_aktifyn
-			FROM public.gl_t_cashbank
-			WHERE TRIM(b.bbm_id) <> '' AND cb_ket LIKE '%%' || TRIM(b.bbm_id) || '%%' AND COALESCE(cb_aktifyn, 'Y') = 'Y'
-			ORDER BY cb_tanggal DESC LIMIT 1
-		) cb ON true
 		WHERE 1=1 %s
 		ORDER BY b.bbm_date DESC, b.bbm_id DESC
 		LIMIT 500
-	`, filterClause)
+	`, filterSQL)
 
 	type RawResult struct {
 		PTNama             string  `gorm:"column:pt_nama" json:"pt_nama"`
@@ -210,20 +149,189 @@ func GetPengisianBBMList(c *gin.Context) {
 		BBMNipSopir2       string  `gorm:"column:bbm_nipsopir2" json:"bbm_nipsopir2"`
 		BBMAktifYN         string  `gorm:"column:bbm_aktifyn" json:"bbm_aktifyn"`
 		AktifJD            string  `gorm:"column:aktifjd" json:"aktifjd"`
-		CBID               string  `gorm:"column:cb_id" json:"cb_id"`
-		CBNoJurnal         string  `gorm:"column:cb_nojurnal" json:"cb_nojurnal"`
-		CBAktifYN          string  `gorm:"column:cb_aktifyn" json:"cb_aktifyn"`
+		CBID               string  `gorm:"-" json:"cb_id"`
+		CBNoJurnal         string  `gorm:"-" json:"cb_nojurnal"`
+		CBAktifYN          string  `gorm:"-" json:"cb_aktifyn"`
 		Sopir1Nama         string  `gorm:"column:sopir1_nama" json:"sopir1_nama"`
 		Sopir2Nama         string  `gorm:"column:sopir2_nama" json:"sopir2_nama"`
 		NoSuratTugas       string  `gorm:"column:no_surat_tugas" json:"no_surat_tugas"`
 		NamaTrayek         string  `gorm:"column:nama_trayek" json:"nama_trayek"`
-		OperasionalNama    string  `gorm:"column:operasional_nama" json:"operasional_nama"`
+		OperasionalNama    string  `gorm:"-" json:"operasional_nama"`
 	}
 
 	var rawList []RawResult
-	if err := database.Raw(queryStr, ptNama, disetujuiBBM).Scan(&rawList).Error; err != nil {
+	if err := database.Raw(queryStr, args...).Scan(&rawList).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal query pengisian BBM: " + err.Error()})
 		return
+	}
+
+	if len(rawList) == 0 {
+		c.JSON(http.StatusOK, gin.H{"status": "success", "data": []RawResult{}, "count": 0})
+		return
+	}
+
+	// STEP 2: Bulk load parameter operasional_* (1x query)
+	var paramRows []struct {
+		VarName  string `gorm:"column:var_name"`
+		VarValue string `gorm:"column:var_value"`
+	}
+	database.Raw(`
+		SELECT LOWER(TRIM(set_varname)) AS var_name, TRIM(set_varvalue) AS var_value
+		FROM public.glb_m_param
+		WHERE LOWER(TRIM(set_varname)) LIKE 'operasional_%'
+		  AND TRIM(COALESCE(set_varvalue, '')) <> ''
+		ORDER BY id ASC
+	`).Scan(&paramRows)
+
+	opParamMap := make(map[string]string, len(paramRows))
+	for _, p := range paramRows {
+		opParamMap[p.VarName] = p.VarValue
+	}
+
+	// Kumpulkan bbm_id, rentang tanggal, dan plat nomor yang membutuhkan lookup surat tugas
+	bbmIDSet := make(map[string]bool, len(rawList))
+	kendSet := make(map[string]bool)
+	var kendList []string
+	minDate := rawList[len(rawList)-1].BBMDate
+	if len(minDate) >= 10 {
+		minDate = minDate[:10]
+	}
+
+	for _, r := range rawList {
+		if r.BBMID != "" && r.BBMID != "-" {
+			bbmIDSet[r.BBMID] = true
+		}
+		if r.NoSuratTugas == "" || r.NamaTrayek == "" {
+			cleanKend := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(r.BBMKendID), " ", ""))
+			if cleanKend != "" && cleanKend != "-" && !kendSet[cleanKend] {
+				kendSet[cleanKend] = true
+				kendList = append(kendList, cleanKend)
+			}
+		}
+	}
+
+	// STEP 3: Bulk lookup status posting CashBank (1x query)
+	type cbInfo struct {
+		CBID       string
+		CBNoJurnal string
+		CBAktifYN  string
+	}
+	cbMap := make(map[string]cbInfo, len(bbmIDSet))
+
+	var cbRows []struct {
+		CBID       string `gorm:"column:cb_id"`
+		CBNoJurnal string `gorm:"column:cb_nojurnal"`
+		CBAktifYN  string `gorm:"column:cb_aktifyn"`
+		BBMToken   string `gorm:"column:bbm_token"`
+	}
+	database.Raw(`
+		SELECT 
+			TRIM(cb_id) AS cb_id,
+			TRIM(cb_nojurnal) AS cb_nojurnal,
+			COALESCE(cb_aktifyn, 'Y') AS cb_aktifyn,
+			SPLIT_PART(TRIM(cb_ket), ' ', 1) AS bbm_token
+		FROM public.gl_t_cashbank
+		WHERE COALESCE(cb_aktifyn, 'Y') = 'Y'
+		  AND cb_ket LIKE '% - BBM%'
+		  AND (? = '' OR cb_tanggal >= (?::date - INTERVAL '7 days'))
+		ORDER BY cb_tanggal ASC
+	`, minDate, minDate).Scan(&cbRows)
+
+	for _, cr := range cbRows {
+		if bbmIDSet[cr.BBMToken] {
+			cbMap[cr.BBMToken] = cbInfo{
+				CBID:       cr.CBID,
+				CBNoJurnal: cr.CBNoJurnal,
+				CBAktifYN:  cr.CBAktifYN,
+			}
+		}
+	}
+
+	// STEP 4: Bulk lookup Surat Tugas & Trayek terbaru per plat nomor (1x query)
+	type stInfo struct {
+		NoST   string
+		Trayek string
+	}
+	stMap := make(map[string]stInfo, len(kendList))
+
+	if len(kendList) > 0 {
+		var stRows []struct {
+			KendNorm     string `gorm:"column:kend_norm"`
+			NoSuratTugas string `gorm:"column:no_surat_tugas"`
+			NamaTrayek   string `gorm:"column:nama_trayek"`
+		}
+		database.Raw(`
+			SELECT DISTINCT ON (kend_norm)
+				kend_norm,
+				no_surat_tugas,
+				nama_trayek
+			FROM (
+				SELECT
+					UPPER(REPLACE(TRIM(COALESCE(to_jsonb(s)->>'esj_kendid', to_jsonb(s)->>'sj_kendid', to_jsonb(s)->>'esj_nopol', '')), ' ', '')) AS kend_norm,
+					TRIM(COALESCE(to_jsonb(s)->>'esj_id', to_jsonb(s)->>'sj_id', to_jsonb(s)->>'sts_id', '')) AS no_surat_tugas,
+					TRIM(COALESCE(
+						to_jsonb(t)->>'trh_nama',
+						to_jsonb(t)->>'trayek_nama',
+						to_jsonb(t)->>'tr_nama',
+						to_jsonb(s)->>'esj_trayek',
+						to_jsonb(s)->>'sj_trayek',
+						''
+					)) AS nama_trayek,
+					COALESCE(NULLIF(to_jsonb(s)->>'esj_tanggal', ''), NULLIF(to_jsonb(s)->>'sj_tanggal', ''), NULLIF(to_jsonb(s)->>'esj_tgl', ''), '') AS tgl_sort
+				FROM public.opr_t_esuratjalan s
+				LEFT JOIN public.opr_m_trayekh t 
+					ON TRIM(COALESCE(to_jsonb(s)->>'esj_trayekid', to_jsonb(s)->>'sj_trayekid', to_jsonb(s)->>'esj_trhid', ''))
+					 = TRIM(COALESCE(to_jsonb(t)->>'trh_id', to_jsonb(t)->>'trayek_id', to_jsonb(t)->>'tr_id', ''))
+				WHERE UPPER(REPLACE(TRIM(COALESCE(to_jsonb(s)->>'esj_kendid', to_jsonb(s)->>'sj_kendid', to_jsonb(s)->>'esj_nopol', '')), ' ', '')) IN (?)
+			) sub
+			ORDER BY kend_norm, tgl_sort DESC
+		`, kendList).Scan(&stRows)
+
+		for _, sr := range stRows {
+			stMap[sr.KendNorm] = stInfo{
+				NoST:   sr.NoSuratTugas,
+				Trayek: sr.NamaTrayek,
+			}
+		}
+	}
+
+	// Gabungkan seluruh data di memori Go
+	for i := range rawList {
+		r := &rawList[i]
+
+		// Nama Operasional dari opParamMap
+		agenLower := strings.ToLower(strings.TrimSpace(r.AgenNama))
+		idLower := strings.ToLower(strings.TrimSpace(r.BBMAgenID))
+		idNoZeroLower := strings.ToLower(strings.TrimLeft(strings.TrimSpace(r.BBMAgenID), "0"))
+		if v, ok := opParamMap["operasional_"+agenLower]; ok {
+			r.OperasionalNama = v
+		} else if v, ok := opParamMap["operasional_"+idLower]; ok {
+			r.OperasionalNama = v
+		} else if v, ok := opParamMap["operasional_"+idNoZeroLower]; ok {
+			r.OperasionalNama = v
+		}
+
+		// Status Posting CashBank
+		if cb, ok := cbMap[r.BBMID]; ok {
+			r.CBID = cb.CBID
+			r.CBNoJurnal = cb.CBNoJurnal
+			r.CBAktifYN = cb.CBAktifYN
+		} else {
+			r.CBAktifYN = "Y"
+		}
+
+		// Surat Tugas & Trayek
+		if r.NoSuratTugas == "" || r.NamaTrayek == "" {
+			cleanKend := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(r.BBMKendID), " ", ""))
+			if st, ok := stMap[cleanKend]; ok {
+				if r.NoSuratTugas == "" {
+					r.NoSuratTugas = st.NoST
+				}
+				if r.NamaTrayek == "" {
+					r.NamaTrayek = st.Trayek
+				}
+			}
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -273,6 +381,12 @@ func GetSopirBBMList(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
 }
 
+type IsiBBMPayload struct {
+	models.OprTIsiBBM
+	NoSuratTugas string `json:"no_surat_tugas"`
+	NamaTrayek   string `json:"nama_trayek"`
+}
+
 // =========================================================================
 // 3. CREATE PENGISIAN BBM
 // =========================================================================
@@ -285,11 +399,12 @@ func CreatePengisianBBM(c *gin.Context) {
 		return
 	}
 
-	var req models.OprTIsiBBM
-	if err := c.ShouldBindJSON(&req); err != nil {
+	var payload IsiBBMPayload
+	if err := c.ShouldBindJSON(&payload); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Format data tidak valid: " + err.Error()})
 		return
 	}
+	req := &payload.OprTIsiBBM
 
 	if strings.TrimSpace(req.BBMAgenID) == "" {
 		if tokenAgen, exists := c.Get("agen_id"); exists && tokenAgen != nil {
@@ -351,10 +466,17 @@ func CreatePengisianBBM(c *gin.Context) {
 	req.BBMUpdateID = fmt.Sprintf("%v", username)
 	req.BBMAktifYN = "Y"
 
-	if err := database.Create(&req).Error; err != nil {
+	if err := database.Create(req).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal merekam transaksi pengisian BBM: " + err.Error()})
 		return
 	}
+
+	ensureBBMExtraColumns(database)
+	database.Exec(`
+		UPDATE public.opr_t_isibbm 
+		SET bbm_nosurattugas = ?, bbm_trayek = ? 
+		WHERE TRIM(bbm_id) = TRIM(?)
+	`, strings.ToUpper(strings.TrimSpace(payload.NoSuratTugas)), strings.ToUpper(strings.TrimSpace(payload.NamaTrayek)), req.BBMID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -375,12 +497,14 @@ func UpdatePengisianBBM(c *gin.Context) {
 		return
 	}
 
-	var req models.OprTIsiBBM
-	if err := c.ShouldBindJSON(&req); err != nil {
+	var payload IsiBBMPayload
+	if err := c.ShouldBindJSON(&payload); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Input tidak valid: " + err.Error()})
 		return
 	}
+	req := payload.OprTIsiBBM
 
+	ensureBBMExtraColumns(database)
 	now := time.Now().Format("2006-01-02 15:04:05")
 
 	updateSQL := `
@@ -394,6 +518,8 @@ func UpdatePengisianBBM(c *gin.Context) {
 		    bbm_lokasipengisian = ?, 
 		    bbm_nipsopir1 = ?, 
 		    bbm_nipsopir2 = ?, 
+		    bbm_nosurattugas = ?,
+		    bbm_trayek = ?,
 		    bbm_updateid = ?, 
 		    bbm_updatetime = ?
 		WHERE TRIM(bbm_id) = TRIM(?)
@@ -410,6 +536,8 @@ func UpdatePengisianBBM(c *gin.Context) {
 		req.BBMLokasiPengisian,
 		req.BBMNipSopir1,
 		req.BBMNipSopir2,
+		strings.ToUpper(strings.TrimSpace(payload.NoSuratTugas)),
+		strings.ToUpper(strings.TrimSpace(payload.NamaTrayek)),
 		fmt.Sprintf("%v", username),
 		now,
 		req.BBMID,
@@ -1183,4 +1311,76 @@ func resolveSuratTugasJoin(database *gorm.DB) (selectCols string, joinClause str
 	`, trayekExpr, stTable, trayekJoin)
 
 	return selectCols, joinClause
+}
+
+func ensureBBMExtraColumns(database *gorm.DB) {
+	database.Exec(`ALTER TABLE public.opr_t_isibbm ADD COLUMN IF NOT EXISTS bbm_nosurattugas VARCHAR(50) DEFAULT ''`)
+	database.Exec(`ALTER TABLE public.opr_t_isibbm ADD COLUMN IF NOT EXISTS bbm_trayek VARCHAR(150) DEFAULT ''`)
+}
+
+// =========================================================================
+// GET SUGGESTION DAFTAR SURAT TUGAS SUPIR (Untuk Autocomplete Form BBM)
+// GET /operasional/pengisian-bbm/surat-tugas-list?agen_id=...
+// =========================================================================
+func GetSuratTugasBBMList(c *gin.Context) {
+	ptID, _ := c.Get("pt_id")
+	ptStr := fmt.Sprintf("%v", ptID)
+	if ptStr == "" || ptStr == "<nil>" {
+		ptStr = "C"
+	}
+	database, ok := db.ResolveDB(ptStr)
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	agenID := strings.TrimSpace(c.Query("agen_id"))
+	agenNoZero := strings.TrimLeft(agenID, "0")
+
+	type SuratTugasRow struct {
+		NoSuratTugas string `gorm:"column:no_surat_tugas" json:"no_surat_tugas"`
+		NoMobil      string `gorm:"column:no_mobil" json:"no_mobil"`
+		NamaTrayek   string `gorm:"column:nama_trayek" json:"nama_trayek"`
+		NipSopir1    string `gorm:"column:nip_sopir1" json:"nip_sopir1"`
+		NipSopir2    string `gorm:"column:nip_sopir2" json:"nip_sopir2"`
+		Sopir1Nama   string `gorm:"column:sopir1_nama" json:"sopir1_nama"`
+		Tanggal      string `gorm:"column:tanggal" json:"tanggal"`
+	}
+
+	var list []SuratTugasRow
+	database.Raw(`
+		SELECT 
+			TRIM(COALESCE(to_jsonb(s)->>'esj_id', to_jsonb(s)->>'sj_id', '')) AS no_surat_tugas,
+			UPPER(REPLACE(TRIM(COALESCE(to_jsonb(s)->>'esj_kendid', to_jsonb(s)->>'sj_kendid', to_jsonb(s)->>'esj_nopol', '')), ' ', '')) AS no_mobil,
+			TRIM(COALESCE(
+				NULLIF(to_jsonb(s)->>'esj_tugas', ''),
+				NULLIF(to_jsonb(s)->>'esj_ket', ''),
+				NULLIF(to_jsonb(s)->>'esj_keterangan', ''),
+				NULLIF(to_jsonb(t)->>'trh_nama', ''),
+				NULLIF(to_jsonb(t)->>'trayek_nama', ''),
+				NULLIF(to_jsonb(t)->>'tr_nama', ''),
+				NULLIF(to_jsonb(s)->>'esj_trayek', ''),
+				NULLIF(to_jsonb(s)->>'sj_trayek', ''),
+				''
+			)) AS nama_trayek,
+			TRIM(COALESCE(to_jsonb(s)->>'esj_nipsopir1', to_jsonb(s)->>'sj_nipsopir1', '')) AS nip_sopir1,
+			TRIM(COALESCE(to_jsonb(s)->>'esj_nipsopir2', to_jsonb(s)->>'sj_nipsopir2', '')) AS nip_sopir2,
+			COALESCE(TRIM(k1.kry_nama), '') AS sopir1_nama,
+			COALESCE(NULLIF(to_jsonb(s)->>'esj_tanggal', ''), NULLIF(to_jsonb(s)->>'sj_tanggal', ''), '') AS tanggal
+		FROM public.opr_t_esuratjalan s
+		LEFT JOIN public.opr_m_trayekh t 
+			ON TRIM(COALESCE(to_jsonb(s)->>'esj_trayekid', to_jsonb(s)->>'sj_trayekid', to_jsonb(s)->>'esj_trhid', ''))
+			 = TRIM(COALESCE(to_jsonb(t)->>'trh_id', to_jsonb(t)->>'trayek_id', to_jsonb(t)->>'tr_id', ''))
+		LEFT JOIN public.hrd_m_karyawan k1
+			ON TRIM(COALESCE(to_jsonb(s)->>'esj_nipsopir1', to_jsonb(s)->>'sj_nipsopir1', '')) <> ''
+			AND TRIM(COALESCE(to_jsonb(s)->>'esj_nipsopir1', to_jsonb(s)->>'sj_nipsopir1', '')) = TRIM(k1.kry_nip)
+		WHERE TRIM(COALESCE(to_jsonb(s)->>'esj_id', to_jsonb(s)->>'sj_id', '')) <> ''
+		  AND COALESCE(to_jsonb(s)->>'esj_aktifyn', to_jsonb(s)->>'sj_aktifyn', 'Y') = 'Y'
+		  AND (? = '' OR LTRIM(TRIM(COALESCE(to_jsonb(s)->>'esj_agenid', to_jsonb(s)->>'sj_agenid', '')), '0') = ?)
+		ORDER BY COALESCE(NULLIF(to_jsonb(s)->>'esj_tanggal', ''), NULLIF(to_jsonb(s)->>'sj_tanggal', '')) DESC,
+		         TRIM(COALESCE(to_jsonb(s)->>'esj_id', to_jsonb(s)->>'sj_id', '')) DESC
+		LIMIT 300
+	`, agenNoZero, agenNoZero).Scan(&list)
+
+	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
 }
