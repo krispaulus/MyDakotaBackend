@@ -292,10 +292,16 @@ func GetUangMukaList(c *gin.Context) {
 		SELECT 
 			RTRIM(LTRIM(trh_id)) AS trh_id, 
 			RTRIM(LTRIM(trh_name)) AS trh_name 
-		FROM public.opr_m_trayekh 
-		WHERE trh_aktifyn = 'Y' 
-		  AND (UPPER(trh_id) LIKE UPPER(?) OR UPPER(trh_name) LIKE UPPER(?))
-		ORDER BY trh_name ASC
+		FROM public.opr_m_trayekh th
+		WHERE th.trh_aktifyn = 'Y' 
+		AND EXISTS (
+			SELECT 1 FROM public.opr_m_trayekbplk tb 
+			WHERE TRIM(tb.tri_hid) = TRIM(th.trh_id) 
+				AND tb.tri_umyn = 'Y'
+				AND COALESCE(tb.tri_nominal, 0) > 0
+		)
+		AND (UPPER(th.trh_id) LIKE UPPER(?) OR UPPER(th.trh_name) LIKE UPPER(?))
+		ORDER BY th.trh_name ASC
 		LIMIT 25
 	`
 

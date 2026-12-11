@@ -17,15 +17,51 @@ func GetLoperList(c *gin.Context) {
 	database, _ := db.ResolveDB(fmt.Sprintf("%v", ptID))
 
 	loperID := strings.TrimSpace(c.Query("loper_id"))
+	if loperID == "" {
+		loperID = strings.TrimSpace(c.Query("no_loper"))
+	}
 	tgla := strings.TrimSpace(c.Query("tgla"))
 	tgle := strings.TrimSpace(c.Query("tgle"))
+	sopir := strings.TrimSpace(c.Query("sopir"))
+	noMobil := strings.TrimSpace(c.Query("no_mobil"))
+	kerani := strings.TrimSpace(c.Query("kerani"))
+	noBtt := strings.TrimSpace(c.Query("no_btt"))
 
-	filterClause := ""
+	var conds []string
+	var args []interface{}
+
 	if loperID != "" {
-		filterClause += fmt.Sprintf(` AND UPPER(l.loper_eid) LIKE UPPER('%%%s%%') `, loperID)
+		conds = append(conds, `UPPER(TRIM(l.loper_eid)) LIKE UPPER(?)`)
+		args = append(args, "%"+loperID+"%")
 	}
 	if tgla != "" && tgle != "" {
-		filterClause += fmt.Sprintf(` AND CAST(l.loper_tanggal AS DATE) BETWEEN '%s' AND '%s' `, tgla, tgle)
+		conds = append(conds, `CAST(l.loper_tanggal AS DATE) BETWEEN ?::date AND ?::date`)
+		args = append(args, tgla, tgle)
+	}
+	if sopir != "" {
+		conds = append(conds, `(UPPER(COALESCE(s.kry_nama, '')) LIKE UPPER(?) OR UPPER(TRIM(COALESCE(l.loper_nipsopir, ''))) LIKE UPPER(?))`)
+		args = append(args, "%"+sopir+"%", "%"+sopir+"%")
+	}
+	if noMobil != "" {
+		conds = append(conds, `UPPER(REPLACE(TRIM(COALESCE(l.loper_nomobil, '')), ' ', '')) LIKE UPPER(?)`)
+		args = append(args, "%"+strings.ReplaceAll(noMobil, " ", "")+"%")
+	}
+	if kerani != "" {
+		conds = append(conds, `(UPPER(COALESCE(k.kry_nama, '')) LIKE UPPER(?) OR UPPER(TRIM(COALESCE(l.loper_nipkerani, ''))) LIKE UPPER(?))`)
+		args = append(args, "%"+kerani+"%", "%"+kerani+"%")
+	}
+	if noBtt != "" {
+		conds = append(conds, `EXISTS (
+			SELECT 1 FROM public.opr_t_eloperdetail d2
+			WHERE TRIM(d2.loperd_eloperid) = TRIM(l.loper_eid)
+			  AND UPPER(TRIM(d2.loperd_bttid)) LIKE UPPER(?)
+		)`)
+		args = append(args, "%"+noBtt+"%")
+	}
+
+	filterClause := ""
+	if len(conds) > 0 {
+		filterClause = " AND " + strings.Join(conds, " AND ")
 	}
 
 	queryStr := fmt.Sprintf(`
@@ -67,7 +103,7 @@ func GetLoperList(c *gin.Context) {
 	}
 
 	var list []RawLoper
-	if err := database.Raw(queryStr).Scan(&list).Error; err != nil {
+	if err := database.Raw(queryStr, args...).Scan(&list).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal query list loper: " + err.Error()})
 		return
 	}

@@ -163,16 +163,24 @@ func GetLSPBReportList(c *gin.Context) {
 				COALESCE(NULLIF(lt.udara, 0), v."Udara", 0)::int AS udara,
 				COALESCE(NULLIF(regexp_replace(COALESCE(t.harilibur::text, ''), '[^0-9-]', '', 'g'), '')::int, 0) AS hari_libur_manual,
 
-				CASE 
-					WHEN NULLIF(TRIM(COALESCE(t.tanggal_diterima::text, v."Tanggal_Diterima"::text, '')), '') IS NOT NULL THEN
-						CASE 
-							WHEN COALESCE(t.tanggal_diterima::text, v."Tanggal_Diterima"::text) LIKE '%%/%%/%%' 
-								THEN TO_DATE(SPLIT_PART(COALESCE(t.tanggal_diterima::text, v."Tanggal_Diterima"::text), ' ', 1), 'MM/DD/YYYY')
-							ELSE SPLIT_PART(COALESCE(t.tanggal_diterima::text, v."Tanggal_Diterima"::text), ' ', 1)::date
-						END
-					ELSE NULL
-				END AS dt_diterima,
-				COALESCE(NULLIF(TRIM(t.nama_penerima), ''), NULLIF(TRIM(v."Nama_Penerima"), ''), '') AS nama_penerima,
+				COALESCE(
+					CASE 
+						WHEN NULLIF(TRIM(COALESCE(t.tanggal_diterima::text, v."Tanggal_Diterima"::text, '')), '') IS NOT NULL THEN
+							CASE 
+								WHEN COALESCE(t.tanggal_diterima::text, v."Tanggal_Diterima"::text) LIKE '%%/%%/%%' 
+									THEN TO_DATE(SPLIT_PART(COALESCE(t.tanggal_diterima::text, v."Tanggal_Diterima"::text), ' ', 1), 'MM/DD/YYYY')
+								ELSE SPLIT_PART(COALESCE(t.tanggal_diterima::text, v."Tanggal_Diterima"::text), ' ', 1)::date
+							END
+						ELSE NULL
+					END,
+					bbl.bbl_dt_diterima
+				) AS dt_diterima,
+				COALESCE(
+					NULLIF(TRIM(t.nama_penerima), ''),
+					NULLIF(TRIM(v."Nama_Penerima"), ''),
+					NULLIF(TRIM(bbl.bbl_penerima), ''),
+					''
+				) AS nama_penerima,
 
 				CASE 
 					WHEN UPPER(COALESCE(NULLIF(TRIM(t.keterangan), ''), v."Keterangan", '')) LIKE '%%GAGAL%%' THEN 1
@@ -228,11 +236,21 @@ func GetLSPBReportList(c *gin.Context) {
 				WHERE COALESCE(h.artih_delete, 'N') <> 'Y'
 				GROUP BY TRIM(d.artid_bttid::varchar)
 			) inv ON inv.btt_key = TRIM(t.nomorbtt::varchar)
-
 			LEFT JOIN public.mkt_m_service s
 				ON s.serv_id::text = COALESCE(e.bttt_servid::text, v."bttt_servid"::text, '')
 			LEFT JOIN public.mkt_m_customer m 
 				ON m.cust_id = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))
+			LEFT JOIN LATERAL (
+				SELECT 
+					b.bbl_tanggal::date AS bbl_dt_diterima,
+					COALESCE(NULLIF(TRIM(to_jsonb(b)->>'bbl_penerima'), ''), NULLIF(TRIM(to_jsonb(b)->>'bbl_namapenerima'), ''), '') AS bbl_penerima
+				FROM public.opr_t_ebbl b
+				WHERE TRIM(b.bbl_bttid) = TRIM(t.nomorbtt)
+				  AND UPPER(TRIM(COALESCE(b.bbl_terimayn, ''))) = 'Y'
+				  AND COALESCE(TRIM(b.bbl_aktifyn), 'Y') = 'Y'
+				ORDER BY b.bbl_tanggal DESC
+				LIMIT 1
+			) bbl ON TRUE
 			LEFT JOIN LATERAL (
 				SELECT l.darat, l.laut, l.udara
 				FROM public.opr_t_transportplanningleadtime l

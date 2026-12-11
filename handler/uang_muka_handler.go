@@ -63,17 +63,17 @@ func GetMasterUangMukaListHandler(c *gin.Context) {
 		args = append(args, "%"+search+"%", "%"+search+"%")
 	}
 
+	whereSQL := ""
+	if len(whereConds) > 0 {
+		whereSQL = "WHERE " + strings.Join(whereConds, " AND ")
+	}
+
 	// 🌟 Mengadopsi file lawas: Hanya tampilkan trayek yang memiliki relasi biaya BPLK aktif (dengan TRIM agar kebal spasi SQL Server)
 	whereConds = append(whereConds, `EXISTS (
 		SELECT 1 FROM public.opr_m_trayekbplk tb 
 		WHERE TRIM(tb.tri_hid) = TRIM(th.trh_id) 
 		  AND COALESCE(TRIM(tb.tri_bplkid), '') <> ''
 	)`)
-
-	whereSQL := ""
-	if len(whereConds) > 0 {
-		whereSQL = "WHERE " + strings.Join(whereConds, " AND ")
-	}
 
 	// 🌟 Query List dengan pembersihan spasi TRIM() di semua tabel relasi
 	query := fmt.Sprintf(`
