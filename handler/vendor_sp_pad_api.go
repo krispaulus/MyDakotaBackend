@@ -1,0 +1,314 @@
+package handler
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+
+	"dakotagroup/business-insight-be/db"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+// Middleware autentikasi API Key khusus Vendor Ekspedisi Lain
+// Middleware autentikasi API Key khusus Vendor Ekspedisi Lain (dari Manajemen Configurasi / glb_m_param)
+func VendorAPIKeyAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		apiKey := strings.TrimSpace(c.GetHeader("X-API-Key"))
+		if apiKey == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"status":  "error",
+				"message": "Header X-API-Key wajib disertakan",
+			})
+			return
+		}
+
+		database, ok := db.ResolveDB("C")
+		if !ok || database == nil {
+			database = db.GetDB()
+		}
+
+		var cfg struct {
+			VarName string `gorm:"column:var_name"`
+			Desc    string `gorm:"column:var_desc"`
+		}
+
+		// Parameterized query ke public.glb_m_param (aman dari SQL injection)
+		err := database.Raw(`
+			SELECT 
+				TRIM(set_varname) AS var_name,
+				COALESCE(NULLIF(TRIM(set_description), ''), TRIM(set_varname)) AS var_desc
+			FROM public.glb_m_param
+			WHERE UPPER(TRIM(set_varname)) LIKE 'VENDOR_API_%'
+			  AND TRIM(set_varvalue) = ?
+			LIMIT 1
+		`, apiKey).Scan(&cfg).Error
+
+		if err != nil || cfg.VarName == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"status":  "error",
+				"message": "API Key tidak valid atau belum terdaftar di Manajemen Configurasi",
+			})
+			return
+		}
+
+		// Ambil nama vendor dari nama variabel (contoh: VENDOR_API_LSJ -> LSJ)
+		vendorLabel := strings.TrimPrefix(strings.ToUpper(cfg.VarName), "VENDOR_API_")
+		c.Set("vendor_name", vendorLabel)
+		c.Next()
+	}
+}
+
+func resolveVendorDB() *gorm.DB {
+	database, ok := db.ResolveDB("C")
+	if !ok || database == nil {
+		return db.GetDB()
+	}
+	return database
+}
+
+// 1. ENDPOINT GET SP-PAD BY NOMOR SP-PAD (Hasil Scan QR)
+// GET /api/vendor/sp-pad/:no_sp_pad
+func VendorGetSPPAD(c *gin.Context) {
+	noSP := strings.ToUpper(strings.TrimSpace(c.Param("no_sp_pad")))
+	if noSP == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor SP-PAD wajib diisi"})
+		return
+	}
+
+	database := resolveVendorDB()
+
+	var header struct {
+		NoSPPAD      string `gorm:"column:no_sp_pad" json:"no_sp_pad"`
+		TanggalSP    string `gorm:"column:tanggal_sp" json:"tanggal_sp"`
+		CabangAsal   string `gorm:"column:cabang_asal" json:"cabang_asal"`
+		ExpedisiLain string `gorm:"column:expedisi_lain" json:"expedisi_lain"`
+		NoMobil      string `gorm:"column:no_mobil" json:"no_mobil"`
+		SuratTugas   string `gorm:"column:surat_tugas" json:"surat_tugas"`
+		StatusAktif  string `gorm:"column:status_aktif" json:"status_aktif"`
+	}
+
+	err := database.Raw(`
+		SELECT 
+			TRIM(h.spp_eid) AS no_sp_pad,
+			TO_CHAR(h.spp_tanggal, 'YYYY-MM-DD HH24:MI:SS') AS tanggal_sp,
+			COALESCE(TRIM(a.agen_nama), '-') AS cabang_asal,
+			COALESCE(TRIM(h.spp_expedisilain), '-') AS expedisi_lain,
+			COALESCE(TRIM(sj.sjh_kendid), '-') AS no_mobil,
+			COALESCE(TRIM(h.spp_surattugas), '-') AS surat_tugas,
+			COALESCE(TRIM(h.spp_aktifyn), 'Y') AS status_aktif
+		FROM public.opr_t_esp_pad h
+		LEFT JOIN public.glb_m_agen a ON TRIM(h.spp_asalagenid::varchar) = TRIM(a.agen_id::varchar)
+		LEFT JOIN public.opr_t_esuratjalan sj ON TRIM(h.spp_surattugas) = TRIM(sj.sjh_id)
+		WHERE UPPER(TRIM(h.spp_eid)) = ?
+		LIMIT 1
+	`, noSP).Scan(&header).Error
+
+	if err != nil || header.NoSPPAD == "" {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Nomor SP-PAD tidak ditemukan"})
+		return
+	}
+
+	type BTTBrief struct {
+		NoBTT    string `gorm:"column:no_btt" json:"no_btt"`
+		NoSJ     string `gorm:"column:no_sj" json:"no_sj"`
+		Penerima string `gorm:"column:penerima" json:"penerima"`
+		Kota     string `gorm:"column:kota" json:"kota"`
+		Koli     int    `gorm:"column:koli" json:"koli"`
+	}
+
+	bttList := make([]BTTBrief, 0)
+	database.Raw(`
+		SELECT 
+			TRIM(pd.sppd_bttid) AS no_btt,
+			COALESCE(NULLIF(TRIM(e.bttt_nosuratjalan), ''), '-') AS no_sj,
+			COALESCE(TRIM(e.bttt_tujuannama), '-') AS penerima,
+			COALESCE(TRIM(e.bttt_tujuankota), '-') AS kota,
+			COALESCE(NULLIF(e.bttt_jmlunit, 0), 1)::int AS koli
+		FROM public.opr_t_esp_paddetil pd
+		LEFT JOIN public.mkt_t_econote e ON LEFT(TRIM(pd.sppd_bttid), 16) = LEFT(TRIM(e.bttt_id), 16)
+		WHERE UPPER(TRIM(pd.sppd_esptid)) = ?
+		ORDER BY pd.sppd_bttid ASC
+	`, noSP).Scan(&bttList)
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":     "success",
+		"sp_pad":     header,
+		"total_btt":  len(bttList),
+		"daftar_btt": bttList,
+	})
+}
+
+// 2. ENDPOINT GET DETAIL BTT (Koli, Berat, Volume, Ukuran, Isi, Pengirim, Penerima)
+// GET /api/vendor/btt/:no_btt
+func VendorGetBTTDetail(c *gin.Context) {
+	noBTT := strings.ToUpper(strings.TrimSpace(c.Param("no_btt")))
+	if len(noBTT) > 16 {
+		noBTT = noBTT[:16]
+	}
+	if noBTT == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor BTT wajib diisi"})
+		return
+	}
+
+	database := resolveVendorDB()
+
+	var detail struct {
+		NoBTT          string  `gorm:"column:no_btt" json:"no_btt"`
+		NoSuratJalan   string  `gorm:"column:no_surat_jalan" json:"no_surat_jalan"`
+		TanggalBTT     string  `gorm:"column:tanggal_btt" json:"tanggal_btt"`
+		Koli           int     `gorm:"column:koli" json:"koli"`
+		BeratAsli      float64 `gorm:"column:berat_asli" json:"berat_asli"`
+		BeratVolume    float64 `gorm:"column:berat_volume" json:"berat_volume"`
+		Ukuran         string  `gorm:"column:ukuran" json:"ukuran"`
+		IsiKiriman     string  `gorm:"column:isi_kiriman" json:"isi_kiriman"`
+		PengirimNama   string  `gorm:"column:pengirim_nama" json:"pengirim_nama"`
+		PengirimAlamat string  `gorm:"column:pengirim_alamat" json:"pengirim_alamat"`
+		PengirimKota   string  `gorm:"column:pengirim_kota" json:"pengirim_kota"`
+		PengirimTelp   string  `gorm:"column:pengirim_telp" json:"pengirim_telp"`
+		PenerimaNama   string  `gorm:"column:penerima_nama" json:"penerima_nama"`
+		PenerimaAlamat string  `gorm:"column:penerima_alamat" json:"penerima_alamat"`
+		PenerimaKota   string  `gorm:"column:penerima_kota" json:"penerima_kota"`
+		PenerimaTelp   string  `gorm:"column:penerima_telp" json:"penerima_telp"`
+	}
+
+	// Pastikan BTT tersebut memang terdaftar di salah satu SP-PAD aktif
+	err := database.Raw(`
+		SELECT 
+			TRIM(e.bttt_id) AS no_btt,
+			COALESCE(NULLIF(TRIM(e.bttt_nosuratjalan), ''), '-') AS no_surat_jalan,
+			COALESCE(TO_CHAR(e.bttt_tanggal, 'YYYY-MM-DD'), '-') AS tanggal_btt,
+			COALESCE(NULLIF(e.bttt_jmlunit, 0), 1)::int AS koli,
+			COALESCE(e.bttt_berat, 0) AS berat_asli,
+			COALESCE(e.bttt_beratvol, 0) AS berat_volume,
+			COALESCE(NULLIF(TRIM(e.bttt_ukuran::varchar), ''), '-') AS ukuran,
+			COALESCE(NULLIF(TRIM(e.bttt_isikiriman), ''), NULLIF(TRIM(e.bttt_keterangan), ''), '-') AS isi_kiriman,
+			COALESCE(TRIM(e.bttt_asalname), '-') AS pengirim_nama,
+			COALESCE(TRIM(e.bttt_asalalamat), '-') AS pengirim_alamat,
+			COALESCE(TRIM(e.bttt_asalkota), '-') AS pengirim_kota,
+			COALESCE(TRIM(e.bttt_asaltelp), '-') AS pengirim_telp,
+			COALESCE(TRIM(e.bttt_tujuannama), '-') AS penerima_nama,
+			COALESCE(TRIM(e.bttt_tujuanalamat), '-') AS penerima_alamat,
+			COALESCE(TRIM(e.bttt_tujuankota), '-') AS penerima_kota,
+			COALESCE(TRIM(e.bttt_tujuantelp), '-') AS penerima_telp
+		FROM public.mkt_t_econote e
+		INNER JOIN public.opr_t_esp_paddetil pd ON LEFT(TRIM(pd.sppd_bttid), 16) = LEFT(TRIM(e.bttt_id), 16)
+		WHERE UPPER(LEFT(TRIM(e.bttt_id), 16)) = ?
+		LIMIT 1
+	`, noBTT).Scan(&detail).Error
+
+	if err != nil || detail.NoBTT == "" {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Detail BTT tidak ditemukan atau tidak terdaftar pada SP-PAD"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status": "success",
+		"data":   detail,
+	})
+}
+
+// 3. ENDPOINT GET BARCODE KOLI PER BTT
+// GET /api/vendor/btt/:no_btt/koli
+func VendorGetBTTKoliBarcode(c *gin.Context) {
+	noBTT := strings.ToUpper(strings.TrimSpace(c.Param("no_btt")))
+	if len(noBTT) > 16 {
+		noBTT = noBTT[:16]
+	}
+	if noBTT == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor BTT wajib diisi"})
+		return
+	}
+
+	database := resolveVendorDB()
+
+	type KoliBarcode struct {
+		BarcodeKoli string  `gorm:"column:barcode_koli" json:"barcode_koli"`
+		UrutanKoli  int     `gorm:"column:urutan_koli" json:"urutan_koli"`
+		BeratKoli   float64 `gorm:"column:berat_koli" json:"berat_koli"`
+	}
+
+	// Sesuaikan nama tabel koli Anda (misal mkt_t_econote_koli atau opr_t_loadingd)
+	koliList := make([]KoliBarcode, 0)
+	database.Raw(`
+		SELECT DISTINCT
+			TRIM(d.loadd_bttkoliid) AS barcode_koli,
+			ROW_NUMBER() OVER (ORDER BY d.loadd_bttkoliid ASC)::int AS urutan_koli,
+			0::numeric AS berat_koli
+		FROM public.opr_t_loadingd d
+		INNER JOIN public.opr_t_esp_paddetil pd ON LEFT(TRIM(pd.sppd_bttid), 16) = LEFT(TRIM(d.loadd_bttkoliid), 16)
+		WHERE UPPER(LEFT(TRIM(d.loadd_bttkoliid), 16)) = ?
+		ORDER BY barcode_koli ASC
+	`, noBTT).Scan(&koliList)
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":     "success",
+		"no_btt":     noBTT,
+		"total_koli": len(koliList),
+		"koli_list":  koliList,
+	})
+}
+
+// 4. ENDPOINT FLAG SERAH TERIMA BARANG DI VENDOR (Saat Vendor Scan QR)
+// POST /api/vendor/sp-pad/:no_sp_pad/ack
+// 4. ENDPOINT FLAG SERAH TERIMA BARANG DI VENDOR (Saat Vendor Scan QR)
+// POST /api/vendor/sp-pad/:no_sp_pad/ack
+func VendorAcknowledgeSPPAD(c *gin.Context) {
+	noSP := strings.ToUpper(strings.TrimSpace(c.Param("no_sp_pad")))
+	vendorName, _ := c.Get("vendor_name")
+
+	var req struct {
+		PenerimaVendor string `json:"penerima_vendor"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	updateBy := strings.TrimSpace(fmt.Sprintf("%v", vendorName))
+	if strings.TrimSpace(req.PenerimaVendor) != "" {
+		updateBy = fmt.Sprintf("%s (%s)", updateBy, strings.ToUpper(strings.TrimSpace(req.PenerimaVendor)))
+	}
+	if len(updateBy) > 30 {
+		updateBy = updateBy[:30]
+	}
+
+	database := resolveVendorDB()
+
+	var currentStatus string
+	err := database.Raw(`
+		SELECT COALESCE(TRIM(spp_aktifyn), 'Y')
+		FROM public.opr_t_esp_pad
+		WHERE UPPER(TRIM(spp_eid)) = ?
+		LIMIT 1
+	`, noSP).Scan(&currentStatus).Error
+
+	if err != nil || currentStatus == "" {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Nomor SP-PAD tidak ditemukan"})
+		return
+	}
+	if currentStatus == "N" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "SP-PAD ini sudah berstatus Non-Aktif / Batal"})
+		return
+	}
+
+	// Update langsung ke kolom existing spp_aktifyn = 'V' (Diterima Vendor)
+	res := database.Exec(`
+		UPDATE public.opr_t_esp_pad
+		SET spp_aktifyn = 'V',
+		    spp_updateid = ?,
+		    spp_updatetime = CURRENT_TIMESTAMP
+		WHERE UPPER(TRIM(spp_eid)) = ?
+	`, updateBy, noSP)
+
+	if res.Error != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update status SP-PAD: " + res.Error.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":      "success",
+		"message":     "Barang pada SP-PAD berhasil ditandai Diterima Vendor",
+		"no_sp_pad":   noSP,
+		"status_sp":   "Diterima Vendor",
+		"diterima_by": updateBy,
+	})
+}

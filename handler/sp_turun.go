@@ -50,7 +50,7 @@ func GetDetailSPNaik(c *gin.Context) {
 	currentDatabase, _ := db.ResolveDB(currentTenant)
 
 	// 1. Ambil Header SP Naik dari Database Asal
-	var headerSP map[string]interface{}
+	var header map[string]interface{}
 	sourceDatabase.Raw(`
 		SELECT 
 			TRIM(h.spt_eid) AS spt_eid,
@@ -59,20 +59,34 @@ func GetDetailSPNaik(c *gin.Context) {
 			TRIM(h.spt_tujuanagenid) AS spt_tujuanagenid,
 			COALESCE(a2.agen_nama, h.spt_tujuanagenid, '-') AS tujuan_pengiriman,
 			TO_CHAR(h.spt_tanggal::timestamp, 'YYYY-MM-DD') AS tgl_berangkat,
-			COALESCE(h.spt_nomobil, '-') AS spt_nomobil,
-			COALESCE(k.kry_nama, h.spt_namasopir, '-') AS spt_namasopir,
-			COALESCE(h.spt_surattugas, '-') AS spt_surattugas,
-			COALESCE(h.spt_transityn, 'N') AS spt_transityn,
-			COALESCE(h.spt_boronganyn, 'N') AS spt_boronganyn
+			COALESCE(NULLIF(TRIM(h.spt_nomobil), ''), NULLIF(TRIM(sj.sjh_kendid), ''), '-') AS spt_nomobil,
+			COALESCE(
+				NULLIF(TRIM(k.kry_nama), ''),
+				NULLIF(TRIM(to_jsonb(h)->>'spt_namasopir'), ''),
+				NULLIF(TRIM(to_jsonb(h)->>'spt_sopir1'), ''),
+				'-'
+			) AS spt_namasopir,
+			COALESCE(NULLIF(TRIM(to_jsonb(h)->>'spt_surattugas'), ''), NULLIF(TRIM(sj.sjh_id), ''), '-') AS spt_surattugas,
+			COALESCE(NULLIF(TRIM(to_jsonb(h)->>'spt_transityn'), ''), 'N') AS spt_transityn,
+			COALESCE(NULLIF(TRIM(to_jsonb(h)->>'spt_boronganyn'), ''), 'N') AS spt_boronganyn
 		FROM public.opr_t_esp_terima h
 		LEFT JOIN public.glb_m_agen a1 ON TRIM(a1.agen_id::varchar) = TRIM(h.spt_asalagenid::varchar)
 		LEFT JOIN public.glb_m_agen a2 ON TRIM(a2.agen_id::varchar) = TRIM(h.spt_tujuanagenid::varchar)
-		LEFT JOIN public.hrd_m_karyawan k ON TRIM(k.kry_nip::varchar) = TRIM(h.spt_nipsopir::varchar)
+		LEFT JOIN public.opr_t_esuratjalan sj 
+			ON TRIM(sj.sjh_id::varchar) = TRIM(COALESCE(to_jsonb(h)->>'spt_surattugas', to_jsonb(h)->>'spt_sjhid', ''))
+		LEFT JOIN public.hrd_m_karyawan k 
+			ON TRIM(k.kry_nip::varchar) = TRIM(COALESCE(
+				NULLIF(to_jsonb(h)->>'spt_nipsopir', ''),
+				NULLIF(to_jsonb(h)->>'spt_nipsopir1', ''),
+				NULLIF(TRIM(to_jsonb(h)->>'spt_sopir1_nip'), ''),
+				sj.sjh_sopir1_nip::varchar,
+				''
+			))
 		WHERE TRIM(h.spt_eid) = TRIM(?) AND COALESCE(h.spt_aktifyn, 'Y') = 'Y'
 		LIMIT 1
-	`, spID).Scan(&headerSP)
+	`, spID).Scan(&header)
 
-	if len(headerSP) == 0 {
+	if len(header) == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": fmt.Sprintf("Dokumen SP [%s] tidak ditemukan atau belum diproses!", spID)})
 		return
 	}
@@ -109,7 +123,7 @@ func GetDetailSPNaik(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
-		"header":  headerSP,
+		"header":  header,
 		"details": finalBTTList,
 	})
 }

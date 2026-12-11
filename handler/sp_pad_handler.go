@@ -87,7 +87,12 @@ func GetListSPPAD(c *gin.Context) {
 			COALESCE(TRIM(d1.kry_nama), TRIM(sj.sjh_sopir1_nip), '-') AS sopir1,
 			COALESCE(TRIM(d2.kry_nama), TRIM(sj.sjh_sopir2_nip), '') AS sopir2,
 			COUNT(pd.sppd_bttid)::int AS jumlah_btt,
-			CASE WHEN COALESCE(TRIM(p.spp_aktifyn), 'Y') = 'Y' THEN 'Aktif' ELSE 'Non-Aktif' END AS status_aktif
+
+			CASE 
+				WHEN COALESCE(TRIM(p.spp_aktifyn), 'Y') = 'V' THEN 'Diterima Vendor'
+				WHEN COALESCE(TRIM(p.spp_aktifyn), 'Y') = 'Y' THEN 'Aktif'
+				ELSE 'Non-Aktif' 
+			END AS status_aktif
 		FROM public.opr_t_esp_pad p
 		LEFT JOIN public.opr_t_esp_paddetil pd ON TRIM(pd.sppd_esptid) = TRIM(p.spp_eid)
 		LEFT JOIN public.glb_m_agen a ON TRIM(CAST(p.spp_asalagenid AS VARCHAR)) = TRIM(CAST(a.agen_id AS VARCHAR))

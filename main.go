@@ -76,6 +76,14 @@ func main() {
 	r.GET("/api/logistik/lspb", handler.GetLSPBReportAPI)
 	r.GET("/api/logistik/lspb/update/", handler.UpdateLSPBFetchStatusAPI)
 	r.GET("/api/logistik/lspb/update", handler.UpdateLSPBFetchStatusAPI)
+	// API Khusus Vendor Ekspedisi Lain (Autentikasi menggunakan Header X-API-Key)
+	vendorGroup := api.Group("/vendor", handler.VendorAPIKeyAuth())
+	{
+		vendorGroup.GET("/sp-pad/:no_sp_pad", handler.VendorGetSPPAD)
+		vendorGroup.GET("/btt/:no_btt", handler.VendorGetBTTDetail)
+		vendorGroup.GET("/btt/:no_btt/koli", handler.VendorGetBTTKoliBarcode)
+		vendorGroup.POST("/sp-pad/:no_sp_pad/ack", handler.VendorAcknowledgeSPPAD)
+	}
 	{
 		api.POST("/login", handler.LoginHandler)
 		api.GET("/public/login-banner", handler.GetLoginBannerHandler)
@@ -180,11 +188,16 @@ func main() {
 			authorized.GET("/operasional/fleet-drivers", handler.GetFleetAndDrivers)
 			authorized.GET("/operasional/pool-btt", handler.GetPoolBTT)
 
-			// =========================================================================
-			authorized.GET("/operasional/sp-turun/preview", handler.GetDetailSPNaik)
-			authorized.POST("/operasional/sp-turun/initial", handler.SaveInitialSPTurun)
-			authorized.POST("/operasional/sp-turun/autosave", handler.AutoSaveRowSPTurun)
+			// 📦 OPERASIONAL: SURAT PENGANTAR TURUN (SP TURUN)
 			authorized.GET("/operasional/sp-turun/history", handler.GetHistorySPTurun)
+			authorized.GET("/operasional/sp-turun/preview", handler.GetDetailSPNaik)
+			authorized.GET("/operasional/sp-turun/detail-sp-naik", handler.GetDetailSPNaik)
+			authorized.POST("/operasional/sp-turun/initial", handler.SaveInitialSPTurun)
+			authorized.POST("/operasional/sp-turun/save-initial", handler.SaveInitialSPTurun)
+			authorized.GET("/operasional/sp-turun/detail", handler.GetSPTurunDetailEdit)
+			authorized.POST("/operasional/sp-turun/autosave", handler.AutoSaveRowSPTurun)
+			authorized.PUT("/operasional/sp-turun/autosave-row", handler.AutoSaveRowSPTurun)
+			authorized.DELETE("/operasional/sp-turun/delete", handler.DeleteSPTurun)
 
 			// 📄 OPERASIONAL: LOPER
 			authorized.GET("/operasional/loper-list", handler.GetLoperList)
@@ -932,7 +945,6 @@ func main() {
 			authorized.DELETE("/master/hari-libur/delete/:id", handler.DeleteHariLibur)
 
 			authorized.GET("/piutang/penerimaan-pembayaran-kredit/banks", handler.GetReceiptBanksHandler)
-
 		}
 	}
 
@@ -970,8 +982,8 @@ func CorsMiddleware() gin.HandlerFunc {
 		}
 
 		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
-		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With")
 		c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE")
+		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, X-API-Key, accept, origin, Cache-Control, X-Requested-With")
 
 		if c.Request.Method == "OPTIONS" {
 			c.AbortWithStatus(204)
