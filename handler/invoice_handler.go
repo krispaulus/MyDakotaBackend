@@ -381,7 +381,10 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 			COALESCE(e.bttt_ket::varchar, '') AS bttt_ket,
 			COALESCE(e.bttt_namabarang::varchar, 'OBAT') AS bttt_namabarang,
 			COALESCE(NULLIF(TRIM(e.bttt_jmlunit::varchar), '')::numeric, 1) AS bttt_jmlunit,
-			COALESCE(NULLIF(TRIM(e.bttt_berat::varchar), '')::numeric, 1) AS bttt_berat,
+			GREATEST(
+				COALESCE(NULLIF(TRIM(e.bttt_berat::varchar), '')::numeric, 1),
+				COALESCE(NULLIF(TRIM(e.bttt_beratvol::varchar), '')::numeric, 0)
+			) AS bttt_berat,
 			COALESCE(NULLIF(TRIM(e.bttt_beratvol::varchar), '')::numeric, 0) AS bttt_beratvol,
 			COALESCE(NULLIF(regexp_replace(COALESCE(e.bttt_ukuran::varchar, ''), '[^0-9.]', '', 'g'), '')::numeric, 0) AS bttt_ukuran,
 			COALESCE(NULLIF(TRIM(e.bttt_harga::varchar), '')::numeric, 0) AS bttt_harga,
@@ -480,7 +483,10 @@ func GetUnbilledBTTHandler(c *gin.Context) {
 			) AS bttt_nosuratjalan,
 			COALESCE(e.bttt_namabarang::varchar, '') AS bttt_namabarang,
 			COALESCE(NULLIF(TRIM(e.bttt_jmlunit::varchar), '')::numeric, 0) AS bttt_jmlunit,
-			COALESCE(NULLIF(TRIM(e.bttt_berat::varchar), '')::numeric, 0) AS bttt_berat,
+			GREATEST(
+				COALESCE(NULLIF(TRIM(e.bttt_berat::varchar), '')::numeric, 0),
+				COALESCE(NULLIF(TRIM(e.bttt_beratvol::varchar), '')::numeric, 0)
+			) AS bttt_berat,
 			COALESCE(NULLIF(regexp_replace(COALESCE(e.bttt_ukuran::varchar, ''), '[^0-9.]', '', 'g'), '')::numeric, 0) AS bttt_ukuran,
 			COALESCE(NULLIF(TRIM(e.bttt_harga::varchar), '')::numeric, 0) AS bttt_harga,
 			COALESCE(NULLIF(TRIM(e.bttt_biayapenerus::varchar), '')::numeric, 0) AS bttt_biayapenerus,

@@ -624,6 +624,7 @@ func GetKasBankAccountsHandler(c *gin.Context) {
 }
 
 // 1. GET /api/piutang/penerimaan-pembayaran-kredit/unpaid-invoices
+// 1. GET /api/piutang/penerimaan-pembayaran-kredit/unpaid-invoices
 func GetUnpaidInvoicesHandler(c *gin.Context) {
 	database := getJurnalDB(c)
 	if database == nil {
@@ -653,8 +654,26 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 
 	var list []UnpaidItem
 
-	// Fallback ke artih_id jika artih_nokw kosong, dan cocokkan cust_id maupun cust_name
+	// 1. Wajib berstatus POSTED (artih_postingyn = 'Y')
+	// 2. Pencocokan customer mencakup seluruh variasi cust_id dengan nama customer yang sama (lintas cabang/migrasi)
+	// 3. Menghitung sisa tagihan dari artih_total dikurangi pelunasan yang sudah POSTED di art_t_receiptdd
+	// 4. Tanpa LIMIT 100 agar invoice bulan lama (September, dll.) tetap muncul lengkap
 	query := `
+		WITH target_cust AS (
+			SELECT TRIM(UPPER(COALESCE(cust_name, ''))) AS cname
+			FROM public.mkt_m_customer
+			WHERE TRIM(LOWER(cust_id)) = TRIM(LOWER(?))
+			LIMIT 1
+		),
+		valid_cust_ids AS (
+			SELECT TRIM(LOWER(cust_id)) AS cid
+			FROM public.mkt_m_customer
+			WHERE TRIM(LOWER(cust_id)) = TRIM(LOWER(?))
+			   OR (
+					(SELECT cname FROM target_cust) <> ''
+					AND TRIM(UPPER(COALESCE(cust_name, ''))) = (SELECT cname FROM target_cust)
+			   )
+		)
 		SELECT 
 			CASE 
 				WHEN RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) = '/OJ' THEN 'Order Jemput'
@@ -678,7 +697,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 				ELSE ROUND(COALESCE(h.artih_total, 0) - (COALESCE(h.artih_total, 0) / 1.011), 2)
 			END AS ppn,
 			GREATEST(
-				COALESCE(NULLIF(h.artih_sisabayar, 0), h.artih_total, 0) - COALESCE((
+				COALESCE(h.artih_total, 0) - COALESCE((
 					SELECT SUM(dd.trectdd_jumlah)
 					FROM public.art_t_receiptdd dd
 					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
@@ -690,28 +709,16 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 			) AS jumlah_tagihan
 		FROM public.art_t_invoiceh h
 		WHERE (
-			TRIM(LOWER(h.artih_custid)) = TRIM(LOWER(?))
-			OR TRIM(UPPER(h.artih_custname)) = (
-				SELECT TRIM(UPPER(cust_name)) FROM public.mkt_m_customer WHERE TRIM(LOWER(cust_id)) = TRIM(LOWER(?)) LIMIT 1
+			TRIM(LOWER(COALESCE(h.artih_custid, ''))) IN (SELECT cid FROM valid_cust_ids)
+			OR (
+				(SELECT cname FROM target_cust) <> ''
+				AND TRIM(UPPER(COALESCE(h.artih_custname, ''))) = (SELECT cname FROM target_cust)
 			)
 		)
 		  AND COALESCE(TRIM(h.artih_delete), 'N') <> 'Y'
+		  AND COALESCE(TRIM(h.artih_postingyn), 'N') = 'Y'
 		  AND (
-				COALESCE(TRIM(h.artih_terbayar), 'N') <> 'Y'
-				OR (
-					COALESCE(TRIM(h.artih_journalid), '') = ''
-					AND NOT EXISTS (
-						SELECT 1
-						FROM public.art_t_receiptdd dd
-						JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
-						WHERE TRIM(dd.trectdd_nofpum) IN (TRIM(COALESCE(h.artih_nokw, '')), TRIM(COALESCE(h.artih_id, '')))
-						  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
-						  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
-					)
-				)
-		  )
-		  AND (
-				COALESCE(NULLIF(h.artih_sisabayar, 0), h.artih_total, 0) - COALESCE((
+				COALESCE(h.artih_total, 0) - COALESCE((
 					SELECT SUM(dd.trectdd_jumlah)
 					FROM public.art_t_receiptdd dd
 					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
@@ -724,6 +731,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 
 	var args []interface{}
 	args = append(args, custID, custID)
+
 	// Filter radio tipe dokumen
 	if tipe != "" && tipe != "ALL" && tipe != "SEMUA" {
 		if tipe == "ORDER JEMPUT" || tipe == "OJ" {
@@ -743,7 +751,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 		args = append(args, "%"+q+"%", "%"+q+"%")
 	}
 
-	query += " ORDER BY h.artih_tanggal DESC LIMIT 100"
+	query += " ORDER BY h.artih_tanggal ASC, h.artih_id ASC"
 
 	if err := database.Raw(query, args...).Scan(&list).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal query faktur: " + err.Error()})

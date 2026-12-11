@@ -1334,8 +1334,7 @@ func GetSuratTugasBBMList(c *gin.Context) {
 		return
 	}
 
-	agenID := strings.TrimSpace(c.Query("agen_id"))
-	agenNoZero := strings.TrimLeft(agenID, "0")
+	qParam := strings.ToUpper(strings.TrimSpace(c.Query("q")))
 
 	type SuratTugasRow struct {
 		NoSuratTugas string `gorm:"column:no_surat_tugas" json:"no_surat_tugas"`
@@ -1344,43 +1343,75 @@ func GetSuratTugasBBMList(c *gin.Context) {
 		NipSopir1    string `gorm:"column:nip_sopir1" json:"nip_sopir1"`
 		NipSopir2    string `gorm:"column:nip_sopir2" json:"nip_sopir2"`
 		Sopir1Nama   string `gorm:"column:sopir1_nama" json:"sopir1_nama"`
-		Tanggal      string `gorm:"column:tanggal" json:"tanggal"`
 	}
 
-	var list []SuratTugasRow
+	list := make([]SuratTugasRow, 0)
 	database.Raw(`
-		SELECT 
-			TRIM(COALESCE(to_jsonb(s)->>'esj_id', to_jsonb(s)->>'sj_id', '')) AS no_surat_tugas,
-			UPPER(REPLACE(TRIM(COALESCE(to_jsonb(s)->>'esj_kendid', to_jsonb(s)->>'sj_kendid', to_jsonb(s)->>'esj_nopol', '')), ' ', '')) AS no_mobil,
-			TRIM(COALESCE(
-				NULLIF(to_jsonb(s)->>'esj_tugas', ''),
-				NULLIF(to_jsonb(s)->>'esj_ket', ''),
-				NULLIF(to_jsonb(s)->>'esj_keterangan', ''),
-				NULLIF(to_jsonb(t)->>'trh_nama', ''),
-				NULLIF(to_jsonb(t)->>'trayek_nama', ''),
-				NULLIF(to_jsonb(t)->>'tr_nama', ''),
-				NULLIF(to_jsonb(s)->>'esj_trayek', ''),
-				NULLIF(to_jsonb(s)->>'sj_trayek', ''),
-				''
-			)) AS nama_trayek,
-			TRIM(COALESCE(to_jsonb(s)->>'esj_nipsopir1', to_jsonb(s)->>'sj_nipsopir1', '')) AS nip_sopir1,
-			TRIM(COALESCE(to_jsonb(s)->>'esj_nipsopir2', to_jsonb(s)->>'sj_nipsopir2', '')) AS nip_sopir2,
-			COALESCE(TRIM(k1.kry_nama), '') AS sopir1_nama,
-			COALESCE(NULLIF(to_jsonb(s)->>'esj_tanggal', ''), NULLIF(to_jsonb(s)->>'sj_tanggal', ''), '') AS tanggal
-		FROM public.opr_t_esuratjalan s
-		LEFT JOIN public.opr_m_trayekh t 
-			ON TRIM(COALESCE(to_jsonb(s)->>'esj_trayekid', to_jsonb(s)->>'sj_trayekid', to_jsonb(s)->>'esj_trhid', ''))
-			 = TRIM(COALESCE(to_jsonb(t)->>'trh_id', to_jsonb(t)->>'trayek_id', to_jsonb(t)->>'tr_id', ''))
-		LEFT JOIN public.hrd_m_karyawan k1
-			ON TRIM(COALESCE(to_jsonb(s)->>'esj_nipsopir1', to_jsonb(s)->>'sj_nipsopir1', '')) <> ''
-			AND TRIM(COALESCE(to_jsonb(s)->>'esj_nipsopir1', to_jsonb(s)->>'sj_nipsopir1', '')) = TRIM(k1.kry_nip)
-		WHERE TRIM(COALESCE(to_jsonb(s)->>'esj_id', to_jsonb(s)->>'sj_id', '')) <> ''
-		  AND COALESCE(to_jsonb(s)->>'esj_aktifyn', to_jsonb(s)->>'sj_aktifyn', 'Y') = 'Y'
-		  AND (? = '' OR LTRIM(TRIM(COALESCE(to_jsonb(s)->>'esj_agenid', to_jsonb(s)->>'sj_agenid', '')), '0') = ?)
-		ORDER BY COALESCE(NULLIF(to_jsonb(s)->>'esj_tanggal', ''), NULLIF(to_jsonb(s)->>'sj_tanggal', '')) DESC,
-		         TRIM(COALESCE(to_jsonb(s)->>'esj_id', to_jsonb(s)->>'sj_id', '')) DESC
-		LIMIT 300
-	`, agenNoZero, agenNoZero).Scan(&list)
+		SELECT * FROM (
+			SELECT 
+				UPPER(TRIM(COALESCE(
+					NULLIF(to_jsonb(s)->>'esj_id', ''),
+					NULLIF(to_jsonb(s)->>'sj_id', ''),
+					NULLIF(to_jsonb(s)->>'sp_id', ''),
+					NULLIF(to_jsonb(s)->>'st_id', ''),
+					NULLIF(to_jsonb(s)->>'sts_id', ''),
+					NULLIF(to_jsonb(s)->>'suratjalan_id', ''),
+					(SELECT v FROM jsonb_each_text(to_jsonb(s)) WHERE k LIKE '%id' AND v ~ '^[0-9]{3}[A-Z]{2}[0-9]+' LIMIT 1),
+					''
+				))) AS no_surat_tugas,
+				UPPER(REPLACE(TRIM(COALESCE(
+					NULLIF(to_jsonb(s)->>'esj_kendid', ''),
+					NULLIF(to_jsonb(s)->>'sj_kendid', ''),
+					NULLIF(to_jsonb(s)->>'sp_kendid', ''),
+					NULLIF(to_jsonb(s)->>'esj_nopol', ''),
+					NULLIF(to_jsonb(s)->>'kend_id', ''),
+					(SELECT v FROM jsonb_each_text(to_jsonb(s)) WHERE (k LIKE '%kend%' OR k LIKE '%nopol%' OR k LIKE '%mobil%') AND v ~ '^[A-Z]{1,2}\s*[0-9]{1,4}' LIMIT 1),
+					''
+				)), ' ', '')) AS no_mobil,
+				UPPER(TRIM(COALESCE(
+					NULLIF(to_jsonb(t)->>'trh_nama', ''),
+					NULLIF(to_jsonb(t)->>'trayek_nama', ''),
+					NULLIF(to_jsonb(s)->>'esj_tugas', ''),
+					NULLIF(to_jsonb(s)->>'sp_tugas', ''),
+					NULLIF(to_jsonb(s)->>'esj_ket', ''),
+					NULLIF(to_jsonb(s)->>'sp_ket', ''),
+					''
+				))) AS nama_trayek,
+				TRIM(COALESCE(
+					NULLIF(to_jsonb(s)->>'esj_nipsopir1', ''),
+					NULLIF(to_jsonb(s)->>'sj_nipsopir1', ''),
+					NULLIF(to_jsonb(s)->>'sp_nipsopir1', ''),
+					''
+				)) AS nip_sopir1,
+				TRIM(COALESCE(
+					NULLIF(to_jsonb(s)->>'esj_nipsopir2', ''),
+					NULLIF(to_jsonb(s)->>'sj_nipsopir2', ''),
+					NULLIF(to_jsonb(s)->>'sp_nipsopir2', ''),
+					''
+				)) AS nip_sopir2,
+				COALESCE(TRIM(k1.kry_nama), '') AS sopir1_nama
+			FROM public.opr_t_esuratjalan s
+			LEFT JOIN public.opr_m_trayekh t 
+				ON TRIM(COALESCE(
+					NULLIF(to_jsonb(s)->>'esj_trayekid', ''),
+					NULLIF(to_jsonb(s)->>'sj_trayekid', ''),
+					NULLIF(to_jsonb(s)->>'sp_trayekid', ''),
+					NULLIF(to_jsonb(s)->>'esj_trhid', ''),
+					''
+				)) = TRIM(COALESCE(to_jsonb(t)->>'trh_id', to_jsonb(t)->>'trayek_id', ''))
+			LEFT JOIN public.hrd_m_karyawan k1
+				ON TRIM(COALESCE(
+					NULLIF(to_jsonb(s)->>'esj_nipsopir1', ''),
+					NULLIF(to_jsonb(s)->>'sj_nipsopir1', ''),
+					NULLIF(to_jsonb(s)->>'sp_nipsopir1', ''),
+					''
+				)) = TRIM(k1.kry_nip)
+		) sub
+		WHERE sub.no_surat_tugas <> ''
+		  AND (? = '' OR sub.no_surat_tugas LIKE '%' || ? || '%')
+		ORDER BY sub.no_surat_tugas DESC
+		LIMIT 200
+	`, qParam, qParam).Scan(&list)
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
 }
