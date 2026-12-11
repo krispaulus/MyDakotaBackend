@@ -173,7 +173,6 @@ func VendorGetBTTDetail(c *gin.Context) {
 		PenerimaTelp   string  `gorm:"column:penerima_telp" json:"penerima_telp"`
 	}
 
-	// Pastikan BTT tersebut memang terdaftar di salah satu SP-PAD aktif
 	err := database.Raw(`
 		SELECT 
 			TRIM(e.bttt_id) AS no_btt,
@@ -183,7 +182,12 @@ func VendorGetBTTDetail(c *gin.Context) {
 			COALESCE(e.bttt_berat, 0) AS berat_asli,
 			COALESCE(e.bttt_beratvol, 0) AS berat_volume,
 			COALESCE(NULLIF(TRIM(e.bttt_ukuran::varchar), ''), '-') AS ukuran,
-			COALESCE(NULLIF(TRIM(e.bttt_isikiriman), ''), NULLIF(TRIM(e.bttt_keterangan), ''), '-') AS isi_kiriman,
+			COALESCE(
+				NULLIF(TRIM(e.bttt_isikiriman), ''),
+				NULLIF(TRIM(e.bttt_namabarang), ''),
+				NULLIF(TRIM(e.bttt_ket), ''),
+				'-'
+			) AS isi_kiriman,
 			COALESCE(TRIM(e.bttt_asalname), '-') AS pengirim_nama,
 			COALESCE(TRIM(e.bttt_asalalamat), '-') AS pengirim_alamat,
 			COALESCE(TRIM(e.bttt_asalkota), '-') AS pengirim_kota,
@@ -198,7 +202,11 @@ func VendorGetBTTDetail(c *gin.Context) {
 		LIMIT 1
 	`, noBTT).Scan(&detail).Error
 
-	if err != nil || detail.NoBTT == "" {
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Query error: " + err.Error()})
+		return
+	}
+	if detail.NoBTT == "" {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Detail BTT tidak ditemukan atau tidak terdaftar pada SP-PAD"})
 		return
 	}
