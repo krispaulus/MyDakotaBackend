@@ -191,13 +191,13 @@ func UpdateBTT(c *gin.Context) {
 	}
 
 	// 1. Jaga tanggal asli BTT: hanya update tanggal jika allow_edit_tanggal == true
-	if allowEditTgl, ok := payload["allow_edit_tanggal"].(bool); ok && allowEditTgl {
-		if v := cleanStringVal(payload["bttt_tanggal"]); v != "" {
-			if parsedTgl, errT := time.Parse("2006-01-02", v); errT == nil {
-				updates["bttt_tanggal"] = parsedTgl
-			}
-		}
-	}
+	// if allowEditTgl, ok := payload["allow_edit_tanggal"].(bool); ok && allowEditTgl {
+	// 	if v := cleanStringVal(payload["bttt_tanggal"]); v != "" {
+	// 		if parsedTgl, errT := time.Parse("2006-01-02", v); errT == nil {
+	// 			updates["bttt_tanggal"] = parsedTgl
+	// 		}
+	// 	}
+	// }
 
 	if v := cleanStringVal(payload["bttt_nosuratjalan"]); v != "" {
 		existingSJ := strings.TrimSpace(existingBtt.BtttNoSuratJalan)

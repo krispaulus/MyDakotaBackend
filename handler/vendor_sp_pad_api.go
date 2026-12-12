@@ -370,3 +370,182 @@ func isVendorAuthorizedForSP(expedisiLain string, vendorLabel string) bool {
 	}
 	return strings.Contains(exp, vnd)
 }
+
+// ENDPOINT ALL-IN-ONE: SCAN QR SP-PAD -> AUTO FLAG DITERIMA VENDOR + RETURN FULL DATA (HEADER + DETAIL BTT + BARCODE KOLI)
+// POST /api/vendor/sp-pad/:no_sp_pad/scan
+func VendorScanAllInOneSPPAD(c *gin.Context) {
+	noSP := strings.ToUpper(strings.TrimSpace(c.Param("no_sp_pad")))
+	if noSP == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor SP-PAD wajib diisi"})
+		return
+	}
+
+	vendorName := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", c.MustGet("vendor_name"))))
+
+	var req struct {
+		PenerimaVendor string `json:"penerima_vendor"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	database := resolveVendorDB()
+
+	// 1. Ambil Header SP-PAD & Validasi Kepemilikan Vendor
+	var header struct {
+		NoSPPAD      string `gorm:"column:no_sp_pad" json:"no_sp_pad"`
+		TanggalSP    string `gorm:"column:tanggal_sp" json:"tanggal_sp"`
+		CabangAsal   string `gorm:"column:cabang_asal" json:"cabang_asal"`
+		ExpedisiLain string `gorm:"column:expedisi_lain" json:"expedisi_lain"`
+		NoMobil      string `gorm:"column:no_mobil" json:"no_mobil"`
+		SuratTugas   string `gorm:"column:surat_tugas" json:"surat_tugas"`
+		StatusAktif  string `gorm:"column:status_aktif" json:"status_aktif"`
+	}
+
+	err := database.Raw(`
+		SELECT 
+			TRIM(h.spp_eid) AS no_sp_pad,
+			TO_CHAR(h.spp_tanggal, 'YYYY-MM-DD HH24:MI:SS') AS tanggal_sp,
+			COALESCE(TRIM(a.agen_nama), '-') AS cabang_asal,
+			COALESCE(TRIM(h.spp_expedisilain), '-') AS expedisi_lain,
+			COALESCE(TRIM(sj.sjh_kendid), '-') AS no_mobil,
+			COALESCE(TRIM(h.spp_surattugas), '-') AS surat_tugas,
+			COALESCE(TRIM(h.spp_aktifyn), 'Y') AS status_aktif
+		FROM public.opr_t_esp_pad h
+		LEFT JOIN public.glb_m_agen a ON TRIM(h.spp_asalagenid::varchar) = TRIM(a.agen_id::varchar)
+		LEFT JOIN public.opr_t_esuratjalan sj ON TRIM(h.spp_surattugas) = TRIM(sj.sjh_id)
+		WHERE UPPER(TRIM(h.spp_eid)) = ?
+		LIMIT 1
+	`, noSP).Scan(&header).Error
+
+	if err != nil || header.NoSPPAD == "" {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Nomor SP-PAD tidak ditemukan"})
+		return
+	}
+	if !isVendorAuthorizedForSP(header.ExpedisiLain, vendorName) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"status":  "error",
+			"message": fmt.Sprintf("Akses ditolak: SP-PAD ini bukan untuk vendor %s", vendorName),
+		})
+		return
+	}
+	if header.StatusAktif == "N" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "SP-PAD ini sudah berstatus Non-Aktif / Batal"})
+		return
+	}
+
+	// 2. Otomatis Set Flag Diterima Vendor ('V') saat QR di-scan (hanya jika belum 'V')
+	updateBy := vendorName
+	if strings.TrimSpace(req.PenerimaVendor) != "" {
+		updateBy = fmt.Sprintf("%s (%s)", vendorName, strings.ToUpper(strings.TrimSpace(req.PenerimaVendor)))
+	}
+	if len(updateBy) > 30 {
+		updateBy = updateBy[:30]
+	}
+
+	if header.StatusAktif != "V" {
+		if err := database.Exec(`
+			UPDATE public.opr_t_esp_pad
+			SET spp_aktifyn = 'V',
+			    spp_updateid = ?,
+			    spp_updatetime = CURRENT_TIMESTAMP
+			WHERE UPPER(TRIM(spp_eid)) = ?
+		`, updateBy, noSP).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal mencatat status Diterima Vendor: " + err.Error()})
+			return
+		}
+		header.StatusAktif = "V"
+	}
+
+	// 3. Tarik Seluruh Detail BTT dalam SP-PAD sekaligus
+	type BTTFullDetail struct {
+		NoBTT          string   `gorm:"column:no_btt" json:"no_btt"`
+		NoSuratJalan   string   `gorm:"column:no_surat_jalan" json:"no_surat_jalan"`
+		TanggalBTT     string   `gorm:"column:tanggal_btt" json:"tanggal_btt"`
+		Koli           int      `gorm:"column:koli" json:"koli"`
+		BeratAsli      float64  `gorm:"column:berat_asli" json:"berat_asli"`
+		BeratVolume    float64  `gorm:"column:berat_volume" json:"berat_volume"`
+		Ukuran         string   `gorm:"column:ukuran" json:"ukuran"`
+		IsiKiriman     string   `gorm:"column:isi_kiriman" json:"isi_kiriman"`
+		PengirimNama   string   `gorm:"column:pengirim_nama" json:"pengirim_nama"`
+		PengirimAlamat string   `gorm:"column:pengirim_alamat" json:"pengirim_alamat"`
+		PengirimKota   string   `gorm:"column:pengirim_kota" json:"pengirim_kota"`
+		PengirimTelp   string   `gorm:"column:pengirim_telp" json:"pengirim_telp"`
+		PenerimaNama   string   `gorm:"column:penerima_nama" json:"penerima_nama"`
+		PenerimaAlamat string   `gorm:"column:penerima_alamat" json:"penerima_alamat"`
+		PenerimaKota   string   `gorm:"column:penerima_kota" json:"penerima_kota"`
+		PenerimaTelp   string   `gorm:"column:penerima_telp" json:"penerima_telp"`
+		BarcodeKoli    []string `gorm:"-" json:"barcode_koli"`
+	}
+
+	bttList := make([]BTTFullDetail, 0)
+	database.Raw(`
+		SELECT 
+			TRIM(pd.sppd_bttid) AS no_btt,
+			COALESCE(NULLIF(TRIM(e.bttt_nosuratjalan), ''), '-') AS no_surat_jalan,
+			COALESCE(TO_CHAR(e.bttt_tanggal, 'YYYY-MM-DD'), '-') AS tanggal_btt,
+			COALESCE(NULLIF(e.bttt_jmlunit, 0), 1)::int AS koli,
+			COALESCE(e.bttt_berat, 0) AS berat_asli,
+			COALESCE(e.bttt_beratvol, 0) AS berat_volume,
+			COALESCE(NULLIF(TRIM(e.bttt_ukuran::varchar), ''), '-') AS ukuran,
+			COALESCE(
+				NULLIF(TRIM(e.bttt_isikiriman), ''),
+				NULLIF(TRIM(e.bttt_namabarang), ''),
+				NULLIF(TRIM(e.bttt_ket), ''),
+				'-'
+			) AS isi_kiriman,
+			COALESCE(TRIM(e.bttt_asalname), '-') AS pengirim_nama,
+			COALESCE(TRIM(e.bttt_asalalamat), '-') AS pengirim_alamat,
+			COALESCE(TRIM(e.bttt_asalkota), '-') AS pengirim_kota,
+			COALESCE(TRIM(e.bttt_asaltelp), '-') AS pengirim_telp,
+			COALESCE(TRIM(e.bttt_tujuannama), '-') AS penerima_nama,
+			COALESCE(TRIM(e.bttt_tujuanalamat), '-') AS penerima_alamat,
+			COALESCE(TRIM(e.bttt_tujuankota), '-') AS penerima_kota,
+			COALESCE(TRIM(e.bttt_tujuantelp), '-') AS penerima_telp
+		FROM public.opr_t_esp_paddetil pd
+		LEFT JOIN public.mkt_t_econote e ON LEFT(TRIM(pd.sppd_bttid), 16) = LEFT(TRIM(e.bttt_id), 16)
+		WHERE UPPER(TRIM(pd.sppd_esptid)) = ?
+		ORDER BY pd.sppd_bttid ASC
+	`, noSP).Scan(&bttList)
+
+	// 4. Tarik Semua Barcode Koli untuk seluruh BTT di SP-PAD ini dalam 1 query, lalu pasangkan ke tiap BTT
+	type KoliRow struct {
+		NoBTT       string `gorm:"column:no_btt"`
+		BarcodeKoli string `gorm:"column:barcode_koli"`
+	}
+	koliRows := make([]KoliRow, 0)
+	database.Raw(`
+		SELECT DISTINCT
+			LEFT(TRIM(pd.sppd_bttid), 16) AS no_btt,
+			TRIM(d.loadd_bttkoliid) AS barcode_koli
+		FROM public.opr_t_esp_paddetil pd
+		INNER JOIN public.opr_t_loadingd d ON LEFT(TRIM(pd.sppd_bttid), 16) = LEFT(TRIM(d.loadd_bttkoliid), 16)
+		WHERE UPPER(TRIM(pd.sppd_esptid)) = ?
+		ORDER BY barcode_koli ASC
+	`, noSP).Scan(&koliRows)
+
+	koliMap := make(map[string][]string)
+	for _, kr := range koliRows {
+		koliMap[kr.NoBTT] = append(koliMap[kr.NoBTT], kr.BarcodeKoli)
+	}
+
+	for i := range bttList {
+		btt16 := bttList[i].NoBTT
+		if len(btt16) > 16 {
+			btt16 = btt16[:16]
+		}
+		if list, ok := koliMap[btt16]; ok {
+			bttList[i].BarcodeKoli = list
+		} else {
+			bttList[i].BarcodeKoli = make([]string, 0)
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":      "success",
+		"message":     "SP-PAD berhasil dipindai dan ditandai Diterima Vendor",
+		"status_sp":   "Diterima Vendor",
+		"diterima_by": updateBy,
+		"sp_pad":      header,
+		"total_btt":   len(bttList),
+		"daftar_btt":  bttList,
+	})
+}
