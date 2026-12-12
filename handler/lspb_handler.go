@@ -540,6 +540,11 @@ func SaveLSPB(c *gin.Context) {
 	tglPIApprove := parseDateOrNil(getStr("tanggal_pi_disetujui"))
 	tglDiterima := parseDateOrNil(getStr("tanggal_diterima"))
 
+	if tglDiterima != nil && namaPenerima == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nama penerima harus terisi"})
+		return
+	}
+
 	invYN := getBoolYN("inv")
 	grnYN := getBoolYN("grn")
 	fpYN := getBoolYN("faktur_pajak")
