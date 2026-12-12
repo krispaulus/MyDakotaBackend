@@ -554,6 +554,11 @@ func SaveLSPB(c *gin.Context) {
 	keterangan := strings.ToUpper(getStr("keterangan"))
 	namaPenerima := strings.ToUpper(getStr("nama_penerima"))
 
+	if namaPenerima == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nama penerima harus terisi"})
+		return
+	}
+
 	tglHandover := parseDateOrNil(getStr("tanggal_handover"))
 	tglBerangkat := parseDateOrNil(getStr("tanggal_berangkat"))
 	tglKendTiba := parseDateOrNil(getStr("tanggal_kendaraan_tiba"))
