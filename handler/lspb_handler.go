@@ -535,9 +535,13 @@ func SaveLSPB(c *gin.Context) {
 	tglPIApprove := parseDateOrNil(getStr("tanggal_pi_disetujui"))
 	tglDiterima := parseDateOrNil(getStr("tanggal_diterima"))
 
-	// Hanya wajib isi Nama Penerima jika Tanggal Diterima sudah diisi
+	// Validasi dua arah Receive Info
 	if tglDiterima != nil && namaPenerima == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nama penerima harus terisi"})
+		return
+	}
+	if namaPenerima != "" && tglDiterima == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Tanggal diterima harus terisi"})
 		return
 	}
 
