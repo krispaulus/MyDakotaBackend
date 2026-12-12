@@ -170,34 +170,43 @@ func GetInvoiceListHandler(c *gin.Context) {
 			COALESCE(h.artih_postingyn, 'N') AS artih_postingyn,
 			COALESCE(h.artih_journalid, '') AS artih_journalid,
 			h.artih_tglacc,
-			COALESCE(
-				NULLIF(TRIM(COALESCE(
-					to_jsonb(h)->>'artih_tgltukarfaktur',
-					to_jsonb(h)->>'artitf_tanggal',
-					to_jsonb(h)->>'tgl_tukar_faktur',
-					''
-				)), ''),
-				'-'
-			) AS tgl_tukar_faktur,
-			COALESCE(
-				NULLIF(TRIM(COALESCE(
-					to_jsonb(h)->>'artih_namatukarfaktur',
-					to_jsonb(h)->>'artitf_nama',
-					to_jsonb(h)->>'nama_tukar_faktur',
-					''
-				)), ''),
-				'-'
-			) AS nama_tukar_faktur,
+			COALESCE(TO_CHAR(tf.tgl_tukar, 'YYYY-MM-DD'), '-') AS tgl_tukar_faktur,
+			COALESCE(NULLIF(TRIM(tf.nama_tukar), ''), '-') AS nama_tukar_faktur,
 			COALESCE(a.agen_nama, 'DLI PUSAT') AS agen_nama
 		`).
 		Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(LOWER(c.cust_id)) = TRIM(LOWER(h.artih_custid)) OR (TRIM(COALESCE(h.artih_custid, '')) = '' AND TRIM(LOWER(c.cust_name)) = TRIM(LOWER(h.artih_custname)))").
 		Joins("LEFT JOIN public.glb_m_agen a ON a.agen_id::varchar = LPAD(LEFT(h.artih_id, 3), 3, '0')").
 		Joins(`LEFT JOIN (
-			SELECT d.artid_artihid, SUM(r.trectddd_bayar) AS total_terbayar
-			FROM public.art_t_invoiced d
-			LEFT JOIN public.art_t_receiptdddd r ON TRIM(r.trectddd_nobtt) = TRIM(d.artid_bttid)
-			GROUP BY d.artid_artihid
-		) rp ON TRIM(rp.artid_artihid) = TRIM(h.artih_id)`)
+ 		SELECT
+ 			TRIM(artitf_artihid) AS tf_id,
+ 			MAX(artitf_tanggal) AS tgl_tukar,
+ 			MAX(COALESCE(artitf_nama, '')) AS nama_tukar
+ 		FROM public.art_t_invoicetf
+ 		WHERE TRIM(COALESCE(artitf_artihid, '')) <> ''
+			GROUP BY TRIM(artitf_artihid)
+			) tf ON (
+				TRIM(LOWER(tf.tf_id)) = TRIM(LOWER(h.artih_id))
+				OR (
+					TRIM(tf.tf_id) ~ '^[0-9]{11}$'
+					AND TRIM(LOWER(h.artih_id)) = LOWER(
+						LEFT(TRIM(tf.tf_id), 3) || RIGHT(TRIM(tf.tf_id), 4) || '/' ||
+						SUBSTRING(TRIM(tf.tf_id), 4, 2) || '/20' || SUBSTRING(TRIM(tf.tf_id), 6, 2) || '/FP'
+					)
+				)
+				OR (
+					TRIM(h.artih_id) ~ '^[0-9]{11}$'
+					AND TRIM(LOWER(tf.tf_id)) = LOWER(
+						LEFT(TRIM(h.artih_id), 3) || RIGHT(TRIM(h.artih_id), 4) || '/' ||
+						SUBSTRING(TRIM(h.artih_id), 4, 2) || '/20' || SUBSTRING(TRIM(h.artih_id), 6, 2) || '/FP'
+					)
+				)
+			)`).
+		Joins(`LEFT JOIN (
+				SELECT d.artid_artihid, SUM(r.trectddd_bayar) AS total_terbayar
+				FROM public.art_t_invoiced d
+				LEFT JOIN public.art_t_receiptdddd r ON TRIM(r.trectddd_nobtt) = TRIM(d.artid_bttid)
+				GROUP BY d.artid_artihid
+			) rp ON TRIM(rp.artid_artihid) = TRIM(h.artih_id)`)
 
 	if !bypassTanggal && startDate != "" && endDate != "" {
 		query = query.Where("h.artih_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")

@@ -624,7 +624,6 @@ func GetKasBankAccountsHandler(c *gin.Context) {
 }
 
 // 1. GET /api/piutang/penerimaan-pembayaran-kredit/unpaid-invoices
-// 1. GET /api/piutang/penerimaan-pembayaran-kredit/unpaid-invoices
 func GetUnpaidInvoicesHandler(c *gin.Context) {
 	database := getJurnalDB(c)
 	if database == nil {
@@ -654,10 +653,10 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 
 	var list []UnpaidItem
 
-	// 1. Wajib berstatus POSTED (artih_postingyn = 'Y')
-	// 2. Pencocokan customer mencakup seluruh variasi cust_id dengan nama customer yang sama (lintas cabang/migrasi)
-	// 3. Menghitung sisa tagihan dari artih_total dikurangi pelunasan yang sudah POSTED di art_t_receiptdd
-	// 4. Tanpa LIMIT 100 agar invoice bulan lama (September, dll.) tetap muncul lengkap
+	// 1. Wajib berstatus POSTED (artih_postingyn = 'Y') dan tidak batal (artih_delete <> 'Y')
+	// 2. Kecualikan invoice yang sudah ditandai lunas di header (artih_terbayar = 'Y')
+	// 3. Cocokkan seluruh varian nomor invoice/kwitansi (artih_nokw, artih_id, format /FP, format 11-digit) pada art_t_receiptdd
+	// 4. Hitung juga pelunasan level BTT dari art_t_receiptdddd jika ada
 	query := `
 		WITH target_cust AS (
 			SELECT TRIM(UPPER(COALESCE(cust_name, ''))) AS cname
@@ -673,6 +672,31 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 					(SELECT cname FROM target_cust) <> ''
 					AND TRIM(UPPER(COALESCE(cust_name, ''))) = (SELECT cname FROM target_cust)
 			   )
+		),
+		inv_base AS (
+			SELECT 
+				h.*,
+				CASE 
+					WHEN TRIM(COALESCE(h.artih_id, '')) ~ '^[0-9]{11}$' THEN
+						SUBSTRING(TRIM(h.artih_id), 1, 3) || RIGHT(TRIM(h.artih_id), 4) || '/' || TO_CHAR(h.artih_tanggal, 'MM/YYYY') || '/FP'
+					ELSE COALESCE(TRIM(h.artih_id), TRIM(h.artih_nokw))
+				END AS fmt_fp,
+				CASE 
+					WHEN TRIM(COALESCE(h.artih_id, '')) ~ '^[0-9]{3}[0-9]{4}/[0-9]{2}/[0-9]{4}/FP$' THEN
+						SUBSTRING(TRIM(h.artih_id), 1, 3) || SUBSTRING(TRIM(h.artih_id), 9, 2) || SUBSTRING(TRIM(h.artih_id), 14, 2) || SUBSTRING(TRIM(h.artih_id), 4, 4)
+					ELSE TRIM(COALESCE(h.artih_id, ''))
+				END AS fmt_11digit
+			FROM public.art_t_invoiceh h
+			WHERE (
+				TRIM(LOWER(COALESCE(h.artih_custid, ''))) IN (SELECT cid FROM valid_cust_ids)
+				OR (
+					(SELECT cname FROM target_cust) <> ''
+					AND TRIM(UPPER(COALESCE(h.artih_custname, ''))) = (SELECT cname FROM target_cust)
+				)
+			)
+			  AND COALESCE(TRIM(h.artih_delete), 'N') <> 'Y'
+			  AND COALESCE(TRIM(h.artih_postingyn), 'N') = 'Y'
+			  AND COALESCE(UPPER(TRIM(h.artih_terbayar)), 'N') <> 'Y'
 		)
 		SELECT 
 			CASE 
@@ -682,11 +706,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 				ELSE 'Invoice'
 			END AS tipe,
 			COALESCE(NULLIF(TRIM(h.artih_nokw), ''), TRIM(h.artih_id)) AS no_kwitansi,
-			CASE 
-				WHEN TRIM(COALESCE(h.artih_id, '')) ~ '^[0-9]{11}$' THEN
-					SUBSTRING(TRIM(h.artih_id), 1, 3) || RIGHT(TRIM(h.artih_id), 4) || '/' || TO_CHAR(h.artih_tanggal, 'MM/YYYY') || '/FP'
-				ELSE COALESCE(TRIM(h.artih_id), TRIM(h.artih_nokw))
-			END AS no_invoice,
+			h.fmt_fp AS no_invoice,
 			h.artih_tanggal AS tanggal,
 			CASE 
 				WHEN COALESCE(h.artih_dpp, 0) > 0 THEN h.artih_dpp
@@ -697,36 +717,55 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 				ELSE ROUND(COALESCE(h.artih_total, 0) - (COALESCE(h.artih_total, 0) / 1.011), 2)
 			END AS ppn,
 			GREATEST(
-				COALESCE(h.artih_total, 0) - COALESCE((
+				COALESCE(h.artih_total, 0) - GREATEST(
+					COALESCE((
+						SELECT SUM(dd.trectdd_jumlah)
+						FROM public.art_t_receiptdd dd
+						JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
+						WHERE TRIM(UPPER(dd.trectdd_nofpum)) IN (
+							TRIM(UPPER(COALESCE(h.artih_nokw, ''))),
+							TRIM(UPPER(COALESCE(h.artih_id, ''))),
+							TRIM(UPPER(h.fmt_fp)),
+							TRIM(UPPER(h.fmt_11digit))
+						)
+						  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
+						  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
+					), 0),
+					COALESCE((
+						SELECT SUM(rc.trectddd_bayar)
+						FROM public.art_t_invoiced invd
+						JOIN public.art_t_receiptdddd rc ON TRIM(rc.trectddd_nobtt) = TRIM(invd.artid_bttid)
+						WHERE TRIM(invd.artid_artihid) IN (TRIM(COALESCE(h.artih_id, '')), TRIM(h.fmt_11digit))
+					), 0),
+					COALESCE(h.artih_dibayar, 0)
+				),
+				0
+			) AS jumlah_tagihan
+		FROM inv_base h
+		WHERE (
+			COALESCE(h.artih_total, 0) - GREATEST(
+				COALESCE((
 					SELECT SUM(dd.trectdd_jumlah)
 					FROM public.art_t_receiptdd dd
 					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
-					WHERE TRIM(dd.trectdd_nofpum) IN (TRIM(COALESCE(h.artih_nokw, '')), TRIM(COALESCE(h.artih_id, '')))
+					WHERE TRIM(UPPER(dd.trectdd_nofpum)) IN (
+						TRIM(UPPER(COALESCE(h.artih_nokw, ''))),
+						TRIM(UPPER(COALESCE(h.artih_id, ''))),
+						TRIM(UPPER(h.fmt_fp)),
+						TRIM(UPPER(h.fmt_11digit))
+					)
 					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
 					  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
 				), 0),
-				0
-			) AS jumlah_tagihan
-		FROM public.art_t_invoiceh h
-		WHERE (
-			TRIM(LOWER(COALESCE(h.artih_custid, ''))) IN (SELECT cid FROM valid_cust_ids)
-			OR (
-				(SELECT cname FROM target_cust) <> ''
-				AND TRIM(UPPER(COALESCE(h.artih_custname, ''))) = (SELECT cname FROM target_cust)
+				COALESCE((
+					SELECT SUM(rc.trectddd_bayar)
+					FROM public.art_t_invoiced invd
+					JOIN public.art_t_receiptdddd rc ON TRIM(rc.trectddd_nobtt) = TRIM(invd.artid_bttid)
+					WHERE TRIM(invd.artid_artihid) IN (TRIM(COALESCE(h.artih_id, '')), TRIM(h.fmt_11digit))
+				), 0),
+				COALESCE(h.artih_dibayar, 0)
 			)
-		)
-		  AND COALESCE(TRIM(h.artih_delete), 'N') <> 'Y'
-		  AND COALESCE(TRIM(h.artih_postingyn), 'N') = 'Y'
-		  AND (
-				COALESCE(h.artih_total, 0) - COALESCE((
-					SELECT SUM(dd.trectdd_jumlah)
-					FROM public.art_t_receiptdd dd
-					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
-					WHERE TRIM(dd.trectdd_nofpum) IN (TRIM(COALESCE(h.artih_nokw, '')), TRIM(COALESCE(h.artih_id, '')))
-					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
-					  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
-				), 0)
-		  ) > 0.01
+		) > 0.01
 	`
 
 	var args []interface{}
@@ -747,8 +786,8 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 
 	// Filter pencarian dokumen / kwitansi
 	if q != "" {
-		query += " AND (h.artih_nokw ILIKE ? OR h.artih_id ILIKE ?)"
-		args = append(args, "%"+q+"%", "%"+q+"%")
+		query += " AND (h.artih_nokw ILIKE ? OR h.artih_id ILIKE ? OR h.fmt_fp ILIKE ?)"
+		args = append(args, "%"+q+"%", "%"+q+"%", "%"+q+"%")
 	}
 
 	query += " ORDER BY h.artih_tanggal ASC, h.artih_id ASC"

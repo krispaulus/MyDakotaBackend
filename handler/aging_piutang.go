@@ -98,7 +98,11 @@ func GetAgingPiutangHandler(c *gin.Context) {
 			COALESCE(c.cust_name, h.artih_custname) AS cust_name,
 			LPAD(LEFT(TRIM(h.artih_id), 3), 3, '0') AS cabang_id,
 			COALESCE(a.agen_nama, 'DLI PUSAT') AS cabang_nama,
-			TRIM(h.artih_id) AS no_invoice,
+			CASE 
+				WHEN TRIM(COALESCE(h.artih_id, '')) ~ '^[0-9]{11}$' THEN
+					SUBSTRING(TRIM(h.artih_id), 1, 3) || RIGHT(TRIM(h.artih_id), 4) || '/' || TO_CHAR(h.artih_tanggal, 'MM/YYYY') || '/FP'
+				ELSE TRIM(h.artih_id)
+			END AS no_invoice,
 			TO_CHAR(h.artih_tanggal, 'YYYY-MM-DD') AS tgl_invoice,
 			COALESCE(TO_CHAR(tf.tgl_tukar, 'YYYY-MM-DD'), '-') AS tgl_tukar,
 			COALESCE(NULLIF(TRIM(tf.nama_tukar), ''), '-') AS nama_tukar,
