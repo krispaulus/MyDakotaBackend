@@ -28,27 +28,56 @@ func GetSuratTugasList(c *gin.Context) {
 
 	tgla := strings.TrimSpace(c.Query("tgla"))
 	tgle := strings.TrimSpace(c.Query("tgle"))
+	cabang := strings.TrimSpace(c.Query("cabang"))
 	noSt := strings.TrimSpace(c.Query("no_st"))
 	noMobil := strings.TrimSpace(c.Query("no_mobil"))
+	nipSopir := strings.TrimSpace(c.Query("nip_sopir"))
 	sopirNama := strings.TrimSpace(c.Query("sopir_nama"))
+	tugasID := strings.TrimSpace(c.Query("tugas_id"))
+	trayekID := strings.TrimSpace(c.Query("trayek_id"))
 	chkTgl := strings.TrimSpace(c.Query("chktgl"))
 
 	filterClause := ""
 
-	if (chkTgl == "true" || chkTgl == "on") && tgla != "" && tgle != "" {
+	// Filter Cabang dinamis (mendukung format '1' maupun '001' dari glb_m_agen tanpa hardcode)
+	if cabang != "" && strings.ToUpper(cabang) != "ALL" {
+		cabangNoZero := strings.TrimLeft(cabang, "0")
+		if cabangNoZero == "" {
+			cabangNoZero = "0"
+		}
+		filterClause += fmt.Sprintf(` AND (
+			LTRIM(TRIM(COALESCE(s.sjh_startagenid::varchar, '')), '0') = '%s'
+			OR LTRIM(LEFT(TRIM(s.sjh_id), 3), '0') = '%s'
+		) `, cabangNoZero, cabangNoZero)
+	}
+
+	// Jika mencari spesifik No. ST / No. Mobil / NIP Sopir, bypass filter tanggal agar jadwal berangkat besok tetap tampil
+	if noSt == "" && noMobil == "" && nipSopir == "" && (chkTgl == "true" || chkTgl == "on") && tgla != "" && tgle != "" {
 		filterClause += fmt.Sprintf(` AND CAST(s.sjh_tanggal AS DATE) BETWEEN '%s' AND '%s' `, tgla, tgle)
 	}
 
 	if noSt != "" {
-		filterClause += fmt.Sprintf(` AND UPPER(s.sjh_id) LIKE UPPER('%%%s%%') `, noSt)
+		filterClause += fmt.Sprintf(` AND UPPER(TRIM(s.sjh_id)) LIKE UPPER('%%%s%%') `, noSt)
 	}
 
 	if noMobil != "" {
-		filterClause += fmt.Sprintf(` AND UPPER(s.sjh_kendid) LIKE UPPER('%%%s%%') `, noMobil)
+		filterClause += fmt.Sprintf(` AND UPPER(REPLACE(TRIM(s.sjh_kendid), ' ', '')) LIKE UPPER('%%%s%%') `, strings.ReplaceAll(noMobil, " ", ""))
+	}
+
+	if nipSopir != "" {
+		filterClause += fmt.Sprintf(` AND (UPPER(TRIM(s.sjh_sopir1_nip)) LIKE UPPER('%%%s%%') OR UPPER(TRIM(s.sjh_sopir2_nip)) LIKE UPPER('%%%s%%')) `, nipSopir, nipSopir)
 	}
 
 	if sopirNama != "" {
 		filterClause += fmt.Sprintf(` AND (UPPER(sp1.kry_nama) LIKE UPPER('%%%s%%') OR UPPER(sp2.kry_nama) LIKE UPPER('%%%s%%') OR UPPER(s.sjh_sopir1_nip) LIKE UPPER('%%%s%%')) `, sopirNama, sopirNama, sopirNama)
+	}
+
+	if tugasID != "" {
+		filterClause += fmt.Sprintf(` AND TRIM(COALESCE(s.sjh_assid::varchar, '')) = '%s' `, tugasID)
+	}
+
+	if trayekID != "" {
+		filterClause += fmt.Sprintf(` AND TRIM(COALESCE(s.sjh_trayekid::varchar, '')) = '%s' `, trayekID)
 	}
 
 	queryStr := fmt.Sprintf(`
@@ -192,11 +221,15 @@ func CreateSuratTugas(c *gin.Context) {
 // ✏️ 3. UPDATE SURAT TUGAS
 func UpdateSuratTugas(c *gin.Context) {
 	ptID, _ := c.Get("pt_id")
-	username, _ := c.Get("username")
 	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))
 	if !ok {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
 		return
+	}
+
+	username := "SYSTEM"
+	if u, exists := c.Get("username"); exists && fmt.Sprintf("%v", u) != "" && fmt.Sprintf("%v", u) != "<nil>" {
+		username = fmt.Sprintf("%v", u)
 	}
 
 	var req models.SuratTugasReq
@@ -205,34 +238,39 @@ func UpdateSuratTugas(c *gin.Context) {
 		return
 	}
 
+	if strings.TrimSpace(req.SJHID) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor Surat Tugas (sjh_id) wajib diisi"})
+		return
+	}
+
 	now := time.Now().Format("2006-01-02 15:04:05")
 
 	updateHeader := `
 		UPDATE public.opr_t_esuratjalan 
 		SET sjh_kendid = ?, 
-			sjh_sopir1_nip = ?, 
-			sjh_sopir2_nip = ?, 
-			sjh_assid = ?, 
-			sjh_trayekid = ?,
-			sjh_startagenid = ?, 
-			sjh_endagenid = ?, 
-			sjh_keterangan = ?, 
-			sjh_updateid = ?, 
-			sjh_updatetime = ?
-		WHERE sjh_id = ?
+		    sjh_sopir1_nip = ?, 
+		    sjh_sopir2_nip = ?, 
+		    sjh_assid = ?, 
+		    sjh_trayekid = ?, 
+		    sjh_startagenid = ?, 
+		    sjh_endagenid = ?, 
+		    sjh_keterangan = ?, 
+		    sjh_updateid = ?, 
+		    sjh_updatetime = ?
+		WHERE TRIM(sjh_id) = TRIM(?)
 	`
 
 	if err := database.Exec(
 		updateHeader,
-		req.SJHKendID, req.SJHSopir1Nip, req.SJHSopir2Nip, req.SJHAssID,
+		req.SJHKendID, req.SJHSopir1Nip, req.SJHSopir2Nip, req.SJHAssID, req.SJHTrayekID,
 		req.SJHStartAgenID, req.SJHEndAgenID, req.SJHKeterangan,
-		fmt.Sprintf("%v", username), now, req.SJHID,
+		username, now, req.SJHID,
 	).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal memperbarui Surat Tugas: " + err.Error()})
 		return
 	}
 
-	database.Exec(`DELETE FROM public.opr_t_esuratjalanrealisasi WHERE sjr_sjhid = ?`, req.SJHID)
+	database.Exec(`DELETE FROM public.opr_t_esuratjalanrealisasi WHERE TRIM(sjr_sjhid) = TRIM(?)`, req.SJHID)
 	if req.NominalUM > 0 {
 		insertUM := `
 			INSERT INTO public.opr_t_esuratjalanrealisasi (sjr_sjhid, sjr_ket, sjr_nominal, sjr_nominalum)
@@ -549,17 +587,16 @@ func GetPublicSuratTugasDetailHandler(c *gin.Context) {
 		return
 	}
 
-	noSuratTugas := strings.TrimSpace(c.Query("no"))
+	noSuratTugas := strings.ToUpper(strings.TrimSpace(c.Query("no")))
 	if noSuratTugas == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor surat tugas wajib diisi"})
 		return
 	}
 
-	// Ekstrak 4 digit nomor urut terakhir (misal: 9422)
-	digits := regexp.MustCompile(`\D`).ReplaceAllString(noSuratTugas, "")
-	urut := ""
-	if len(digits) >= 4 {
-		urut = digits[len(digits)-4:]
+	// Fallback aman jika QR memakai format 14 digit lama (tanpa tanggal DD) tetap mengunci prefix cabang + YYYYMM
+	fallbackPattern := noSuratTugas
+	if len(noSuratTugas) == 14 && strings.Contains(noSuratTugas, "JC") {
+		fallbackPattern = noSuratTugas[:11] + "__" + noSuratTugas[11:]
 	}
 
 	query := `
@@ -573,28 +610,29 @@ func GetPublicSuratTugasDetailHandler(c *gin.Context) {
 			COALESCE(sp1.kry_nip, '-') AS nip_pengemudi,
 			COALESCE(sp2.kry_nama, s.sjh_sopir2_nip, '-') AS pengemudi_2,
 			COALESCE(a.ass_nama, 'LOPER') AS tugas,
-			COALESCE(trh.trh_name, cEnd.agen_nama, 'LOPER DALAM KOTA') AS trayek_nama,
-			COALESCE(cStart.agen_nama, 'DLI PUSAT') AS cbg_asal,
-			COALESCE(s.sjh_startagenid, '001') AS start_agen_id,
+			COALESCE(trh.trh_name, cEnd.agen_nama, '-') AS trayek_nama,
+			COALESCE(cStart.agen_nama, '-') AS cbg_asal,
+			COALESCE(s.sjh_startagenid, '') AS start_agen_id,
 			COALESCE(cEnd.agen_nama, '-') AS cbg_tujuan,
 			CASE 
 				WHEN COALESCE(s.sjh_completeyn, 'N') = 'Y' OR s.sjh_approve = 'PROSES' THEN 'PROSES'
 				ELSE 'DRAFT'
 			END AS status,
-			COALESCE(s.sjh_keterangan, 'LOPER DALAM KOTA') AS keterangan,
+			COALESCE(s.sjh_keterangan, '-') AS keterangan,
 			COALESCE(r.sjr_nominalum, r.sjr_nominal, 0) AS nominal_um
 		FROM public.opr_t_esuratjalan s
 		LEFT JOIN public.hrd_m_karyawan sp1 ON CAST(s.sjh_sopir1_nip AS VARCHAR) = CAST(sp1.kry_nip AS VARCHAR)
 		LEFT JOIN public.hrd_m_karyawan sp2 ON CAST(s.sjh_sopir2_nip AS VARCHAR) = CAST(sp2.kry_nip AS VARCHAR)
-		LEFT JOIN public.glb_m_agen cStart ON CAST(s.sjh_startagenid AS VARCHAR) = CAST(cStart.agen_id AS VARCHAR)
-		LEFT JOIN public.glb_m_agen cEnd ON CAST(s.sjh_endagenid AS VARCHAR) = CAST(cEnd.agen_id AS VARCHAR)
+		LEFT JOIN public.glb_m_agen cStart ON LTRIM(TRIM(s.sjh_startagenid::varchar), '0') = LTRIM(TRIM(cStart.agen_id::varchar), '0')
+		LEFT JOIN public.glb_m_agen cEnd ON LTRIM(TRIM(s.sjh_endagenid::varchar), '0') = LTRIM(TRIM(cEnd.agen_id::varchar), '0')
 		LEFT JOIN public.opr_m_assignment a ON CAST(s.sjh_assid AS VARCHAR) = CAST(a.ass_id AS VARCHAR)
 		LEFT JOIN public.opr_m_trayekh trh ON CAST(s.sjh_trayekid AS VARCHAR) = CAST(trh.trh_id AS VARCHAR)
 		LEFT JOIN public.opr_t_esuratjalanrealisasi r ON s.sjh_id = r.sjr_sjhid
-		WHERE s.sjh_id = ? 
-		   OR s.sjh_id LIKE ? 
-		   OR s.sjh_id LIKE ?
-		ORDER BY s.sjh_tanggal DESC
+		WHERE UPPER(TRIM(s.sjh_id)) = ?
+		   OR UPPER(TRIM(s.sjh_id)) LIKE ?
+		ORDER BY 
+			CASE WHEN UPPER(TRIM(s.sjh_id)) = ? THEN 0 ELSE 1 END ASC,
+			s.sjh_tanggal DESC
 		LIMIT 1
 	`
 
@@ -617,14 +655,14 @@ func GetPublicSuratTugasDetailHandler(c *gin.Context) {
 		NominalUM    float64   `gorm:"column:nominal_um"`
 	}
 
-	err := database.Raw(query, noSuratTugas, "%"+noSuratTugas+"%", "%"+urut).Scan(&detail).Error
+	err := database.Raw(query, noSuratTugas, fallbackPattern, noSuratTugas).Scan(&detail).Error
 	if err != nil || detail.RawSJHID == "" {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Surat tugas tidak ditemukan"})
 		return
 	}
 
 	// 🌟 Ubah nomor menjadi standar resmi: 001JC2026119422
-	officialNo := FormatNoSuratTugasResmi(database, detail.RawSJHID, detail.StartAgenID, detail.SJHTanggal)
+	officialNo := strings.TrimSpace(detail.RawSJHID)
 
 	//start
 
