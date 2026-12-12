@@ -523,11 +523,6 @@ func SaveLSPB(c *gin.Context) {
 	keterangan := strings.ToUpper(getStr("keterangan"))
 	namaPenerima := strings.ToUpper(getStr("nama_penerima"))
 
-	if namaPenerima == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nama penerima harus terisi"})
-		return
-	}
-
 	custName := getStr("cust_name")
 	custID := getStr("customer_id")
 	if custID == "" && custName != "" {
@@ -540,6 +535,7 @@ func SaveLSPB(c *gin.Context) {
 	tglPIApprove := parseDateOrNil(getStr("tanggal_pi_disetujui"))
 	tglDiterima := parseDateOrNil(getStr("tanggal_diterima"))
 
+	// Hanya wajib isi Nama Penerima jika Tanggal Diterima sudah diisi
 	if tglDiterima != nil && namaPenerima == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nama penerima harus terisi"})
 		return
