@@ -110,6 +110,15 @@ func VendorGetSPPAD(c *gin.Context) {
 		return
 	}
 
+	vendorName := fmt.Sprintf("%v", c.MustGet("vendor_name"))
+	if !isVendorAuthorizedForSP(header.ExpedisiLain, vendorName) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"status":  "error",
+			"message": fmt.Sprintf("Akses ditolak: SP-PAD ini bukan untuk vendor %s", vendorName),
+		})
+		return
+	}
+
 	type BTTBrief struct {
 		NoBTT    string `gorm:"column:no_btt" json:"no_btt"`
 		NoSJ     string `gorm:"column:no_sj" json:"no_sj"`
@@ -173,6 +182,9 @@ func VendorGetBTTDetail(c *gin.Context) {
 		PenerimaTelp   string  `gorm:"column:penerima_telp" json:"penerima_telp"`
 	}
 
+	vendorName := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", c.MustGet("vendor_name"))))
+
+	// Di dalam VendorGetBTTDetail:
 	err := database.Raw(`
 		SELECT 
 			TRIM(e.bttt_id) AS no_btt,
@@ -198,9 +210,11 @@ func VendorGetBTTDetail(c *gin.Context) {
 			COALESCE(TRIM(e.bttt_tujuantelp), '-') AS penerima_telp
 		FROM public.mkt_t_econote e
 		INNER JOIN public.opr_t_esp_paddetil pd ON LEFT(TRIM(pd.sppd_bttid), 16) = LEFT(TRIM(e.bttt_id), 16)
+		INNER JOIN public.opr_t_esp_pad h ON TRIM(h.spp_eid) = TRIM(pd.sppd_esptid)
 		WHERE UPPER(LEFT(TRIM(e.bttt_id), 16)) = ?
+		  AND UPPER(TRIM(h.spp_expedisilain)) LIKE ?
 		LIMIT 1
-	`, noBTT).Scan(&detail).Error
+	`, noBTT, "%"+vendorName+"%").Scan(&detail).Error
 
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Query error: " + err.Error()})
@@ -230,6 +244,25 @@ func VendorGetBTTKoliBarcode(c *gin.Context) {
 	}
 
 	database := resolveVendorDB()
+	vendorName := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", c.MustGet("vendor_name"))))
+
+	// Validasi kepemilikan SP-PAD untuk BTT ini terlebih dahulu
+	var allowed int64
+	database.Raw(`
+		SELECT COUNT(*)
+		FROM public.opr_t_esp_paddetil pd
+		INNER JOIN public.opr_t_esp_pad h ON TRIM(h.spp_eid) = TRIM(pd.sppd_esptid)
+		WHERE UPPER(LEFT(TRIM(pd.sppd_bttid), 16)) = ?
+		  AND UPPER(TRIM(h.spp_expedisilain)) LIKE ?
+	`, noBTT, "%"+vendorName+"%").Scan(&allowed)
+
+	if allowed == 0 {
+		c.JSON(http.StatusForbidden, gin.H{
+			"status":  "error",
+			"message": "Akses ditolak: BTT tidak ditemukan atau bukan milik vendor Anda",
+		})
+		return
+	}
 
 	type KoliBarcode struct {
 		BarcodeKoli string  `gorm:"column:barcode_koli" json:"barcode_koli"`
@@ -237,7 +270,6 @@ func VendorGetBTTKoliBarcode(c *gin.Context) {
 		BeratKoli   float64 `gorm:"column:berat_koli" json:"berat_koli"`
 	}
 
-	// Sesuaikan nama tabel koli Anda (misal mkt_t_econote_koli atau opr_t_loadingd)
 	koliList := make([]KoliBarcode, 0)
 	database.Raw(`
 		SELECT DISTINCT
@@ -246,9 +278,11 @@ func VendorGetBTTKoliBarcode(c *gin.Context) {
 			0::numeric AS berat_koli
 		FROM public.opr_t_loadingd d
 		INNER JOIN public.opr_t_esp_paddetil pd ON LEFT(TRIM(pd.sppd_bttid), 16) = LEFT(TRIM(d.loadd_bttkoliid), 16)
+		INNER JOIN public.opr_t_esp_pad h ON TRIM(h.spp_eid) = TRIM(pd.sppd_esptid)
 		WHERE UPPER(LEFT(TRIM(d.loadd_bttkoliid), 16)) = ?
+		  AND UPPER(TRIM(h.spp_expedisilain)) LIKE ?
 		ORDER BY barcode_koli ASC
-	`, noBTT).Scan(&koliList)
+	`, noBTT, "%"+vendorName+"%").Scan(&koliList)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":     "success",
@@ -258,8 +292,6 @@ func VendorGetBTTKoliBarcode(c *gin.Context) {
 	})
 }
 
-// 4. ENDPOINT FLAG SERAH TERIMA BARANG DI VENDOR (Saat Vendor Scan QR)
-// POST /api/vendor/sp-pad/:no_sp_pad/ack
 // 4. ENDPOINT FLAG SERAH TERIMA BARANG DI VENDOR (Saat Vendor Scan QR)
 // POST /api/vendor/sp-pad/:no_sp_pad/ack
 func VendorAcknowledgeSPPAD(c *gin.Context) {
@@ -281,19 +313,27 @@ func VendorAcknowledgeSPPAD(c *gin.Context) {
 
 	database := resolveVendorDB()
 
-	var currentStatus string
+	var spInfo struct {
+		AktifYN      string `gorm:"column:aktif_yn"`
+		ExpedisiLain string `gorm:"column:expedisi_lain"`
+	}
 	err := database.Raw(`
-		SELECT COALESCE(TRIM(spp_aktifyn), 'Y')
+		SELECT COALESCE(TRIM(spp_aktifyn), 'Y') AS aktif_yn,
+		       COALESCE(TRIM(spp_expedisilain), '') AS expedisi_lain
 		FROM public.opr_t_esp_pad
 		WHERE UPPER(TRIM(spp_eid)) = ?
 		LIMIT 1
-	`, noSP).Scan(&currentStatus).Error
+	`, noSP).Scan(&spInfo).Error
 
-	if err != nil || currentStatus == "" {
+	if err != nil || spInfo.AktifYN == "" {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Nomor SP-PAD tidak ditemukan"})
 		return
 	}
-	if currentStatus == "N" {
+	if !isVendorAuthorizedForSP(spInfo.ExpedisiLain, fmt.Sprintf("%v", vendorName)) {
+		c.JSON(http.StatusForbidden, gin.H{"status": "error", "message": "Akses ditolak: SP-PAD ini bukan milik vendor Anda"})
+		return
+	}
+	if spInfo.AktifYN == "N" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "SP-PAD ini sudah berstatus Non-Aktif / Batal"})
 		return
 	}
@@ -319,4 +359,14 @@ func VendorAcknowledgeSPPAD(c *gin.Context) {
 		"status_sp":   "Diterima Vendor",
 		"diterima_by": updateBy,
 	})
+}
+
+// Helper cek kecocokan vendor pada header SP-PAD
+func isVendorAuthorizedForSP(expedisiLain string, vendorLabel string) bool {
+	exp := strings.ToUpper(strings.TrimSpace(expedisiLain))
+	vnd := strings.ToUpper(strings.TrimSpace(vendorLabel))
+	if exp == "" || vnd == "" {
+		return false
+	}
+	return strings.Contains(exp, vnd)
 }
