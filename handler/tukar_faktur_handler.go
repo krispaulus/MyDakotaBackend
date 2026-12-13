@@ -58,6 +58,7 @@ func GetListTukarFakturHandler(c *gin.Context) {
 	endDate := strings.TrimSpace(c.Query("end_date"))
 	noInvoice := strings.TrimSpace(c.Query("no_invoice"))
 	noKW := strings.TrimSpace(c.Query("no_kw"))
+	cabangID := strings.TrimSpace(c.Query("cabang_id"))
 
 	rawQuery := `
 		SELECT 
@@ -116,6 +117,25 @@ func GetListTukarFakturHandler(c *gin.Context) {
 		args = append(args, "%"+noKW+"%")
 	}
 
+	if cabangID != "" && !strings.EqualFold(cabangID, "ALL") && !strings.Contains(strings.ToUpper(cabangID), "HOLDING") {
+		var matchedKode3 []string
+		database.Raw(`
+			SELECT DISTINCT LPAD(TRIM(agen_id::varchar), 3, '0')
+			FROM public.glb_m_agen
+			WHERE TRIM(agen_id::varchar) = TRIM(?)
+			   OR LPAD(TRIM(agen_id::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')
+			   OR TRIM(COALESCE(agen_kode, '')) = TRIM(?)
+			   OR UPPER(TRIM(agen_nama)) = UPPER(TRIM(?))
+		`, cabangID, cabangID, cabangID, cabangID).Scan(&matchedKode3)
+
+		if len(matchedKode3) > 0 {
+			rawQuery += " AND LPAD(LEFT(TRIM(tf.artitf_artihid), 3), 3, '0') IN (?)"
+			args = append(args, matchedKode3)
+		} else {
+			rawQuery += " AND LPAD(LEFT(TRIM(tf.artitf_artihid), 3), 3, '0') = LPAD(TRIM(?), 3, '0')"
+			args = append(args, cabangID)
+		}
+	}
 	rawQuery += " ORDER BY tf.artitf_tanggal DESC LIMIT 500"
 
 	list := make([]TukarFakturRow, 0)
@@ -136,6 +156,12 @@ func GetAvailableInvoicesForTFHandler(c *gin.Context) {
 	}
 
 	search := strings.TrimSpace(c.Query("search"))
+	cabangID := strings.TrimSpace(c.Query("cabang_id"))
+	if cabangID == "" {
+		if ctxAgen, exists := c.Get("agen_id"); exists && ctxAgen != nil {
+			cabangID = strings.TrimSpace(fmt.Sprintf("%v", ctxAgen))
+		}
+	}
 
 	rawQuery := `
 		SELECT 
@@ -159,6 +185,27 @@ func GetAvailableInvoicesForTFHandler(c *gin.Context) {
 		  )
 	`
 	var args []interface{}
+
+	// Filter ketat sesuai cabang/agen yang sedang aktif (kecuali jika HOLDING / ALL)
+	if cabangID != "" && !strings.EqualFold(cabangID, "ALL") && !strings.Contains(strings.ToUpper(cabangID), "HOLDING") {
+		var matchedKode3 []string
+		database.Raw(`
+			SELECT DISTINCT LPAD(TRIM(agen_id::varchar), 3, '0')
+			FROM public.glb_m_agen
+			WHERE TRIM(agen_id::varchar) = TRIM(?)
+			   OR LPAD(TRIM(agen_id::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')
+			   OR TRIM(COALESCE(agen_kode, '')) = TRIM(?)
+			   OR UPPER(TRIM(agen_nama)) = UPPER(TRIM(?))
+		`, cabangID, cabangID, cabangID, cabangID).Scan(&matchedKode3)
+
+		if len(matchedKode3) > 0 {
+			rawQuery += " AND LPAD(LEFT(TRIM(ih.artih_id), 3), 3, '0') IN (?)"
+			args = append(args, matchedKode3)
+		} else {
+			rawQuery += " AND LPAD(LEFT(TRIM(ih.artih_id), 3), 3, '0') = LPAD(TRIM(?), 3, '0')"
+			args = append(args, cabangID)
+		}
+	}
 
 	if search != "" {
 		rawQuery += " AND (LOWER(ih.artih_id) LIKE LOWER(?) OR LOWER(ih.artih_custname) LIKE LOWER(?))"

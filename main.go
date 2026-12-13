@@ -945,6 +945,15 @@ func main() {
 			authorized.DELETE("/master/hari-libur/delete/:id", handler.DeleteHariLibur)
 
 			authorized.GET("/piutang/penerimaan-pembayaran-kredit/banks", handler.GetReceiptBanksHandler)
+
+			// 💰 MARKETING / SUPERADMIN: INSENTIF PIC & SUPERADMIN
+			authorized.GET("/marketing/insentif-pic", handler.GetInsentifPICList)
+			authorized.GET("/marketing/insentif-pic/options", handler.GetInsentifPICOptions)
+			authorized.GET("/marketing/insentif-pic/detail/:no", handler.GetInsentifPICDetail)
+			authorized.POST("/marketing/insentif-pic/generate", handler.GenerateInsentifPIC)
+			authorized.POST("/marketing/insentif-pic/finalisasi/:no", handler.FinalisasiInsentifPIC)
+			authorized.DELETE("/marketing/insentif-pic/:no", handler.DeleteInsentifPIC)
+			authorized.POST("/marketing/insentif-pic/migrate-legacy", handler.MigrateInsentifPICFromLegacy)
 		}
 	}
 
