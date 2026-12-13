@@ -79,6 +79,7 @@ func main() {
 	// API Khusus Vendor Ekspedisi Lain (Autentikasi menggunakan Header X-API-Key)
 	vendorGroup := api.Group("/vendor", handler.VendorAPIKeyAuth())
 	{
+		vendorGroup.POST("/sp-pad/:no_sp_pad/scan", handler.VendorScanAllInOneSPPAD) // <-- Endpoint 1x Hit All-in-One
 		vendorGroup.GET("/sp-pad/:no_sp_pad", handler.VendorGetSPPAD)
 		vendorGroup.GET("/btt/:no_btt", handler.VendorGetBTTDetail)
 		vendorGroup.GET("/btt/:no_btt/koli", handler.VendorGetBTTKoliBarcode)
