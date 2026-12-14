@@ -1134,6 +1134,14 @@ func ProsesUangMukaBPLKHandler(c *gin.Context) {
 		primaryFlag = "N"
 	}
 
+	tx.Exec(`
+		SELECT setval(
+			pg_get_serial_sequence('public.opr_t_esuratjalancashbank', 'id'),
+			COALESCE((SELECT MAX(id) FROM public.opr_t_esuratjalancashbank), 0) + 1,
+			false
+		)
+	`)
+
 	sjcRow := map[string]interface{}{
 		"sjc_sjhid":   cleanSJHID,
 		"sjc_cbid":    newCBID,

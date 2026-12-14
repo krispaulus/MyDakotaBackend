@@ -25,13 +25,15 @@ type JurnalListModel struct {
 }
 
 type JurnalDetailItem struct {
-	AccCode    string  `json:"tjurd_acccode" gorm:"column:tjurd_acccode"`
-	AccName    string  `json:"ca_name" gorm:"column:ca_name"`
-	AgenID     string  `json:"tjurd_agenid" gorm:"column:tjurd_agenid"`
-	AgenNama   string  `json:"agen_nama" gorm:"column:agen_nama"`
-	Keterangan string  `json:"tjurd_keterangan" gorm:"column:tjurd_keterangan"`
-	Debet      float64 `json:"tjurd_debet" gorm:"column:tjurd_debet"`
-	Kredit     float64 `json:"tjurd_kredit" gorm:"column:tjurd_kredit"`
+	AccCode      string  `json:"tjurd_acccode" gorm:"column:tjurd_acccode"`
+	AccName      string  `json:"sakun_nama" gorm:"column:sakun_nama"`
+	CaName       string  `json:"ca_name" gorm:"column:ca_name"`
+	AgenID       string  `json:"tjurd_agenid" gorm:"column:tjurd_agenid"`
+	AgenNama     string  `json:"agen_nama" gorm:"column:agen_nama"`
+	Keterangan   string  `json:"tjurd_keterangan" gorm:"column:tjurd_keterangan"`
+	Debet        float64 `json:"tjurd_debet" gorm:"column:tjurd_debet"`
+	Kredit       float64 `json:"tjurd_kredit" gorm:"column:tjurd_kredit"`
+	IsInvalidCOA bool    `json:"is_invalid_coa" gorm:"column:is_invalid_coa"`
 }
 
 type SaveJurnalFullReq struct {
@@ -248,28 +250,29 @@ func GetJurnalDetailHandler(c *gin.Context) {
 	// Gunakan nomor transaksi aktual yang tersimpan di header untuk query detailnya
 	actualNo := header.TjurhNo
 
-	type JurnalDetailItem struct {
-		AccCode    string  `json:"tjurd_acccode" gorm:"column:tjurd_acccode"`
-		AccName    string  `json:"sakun_nama" gorm:"column:sakun_nama"`
-		Keterangan string  `json:"tjurd_keterangan" gorm:"column:tjurd_keterangan"`
-		Debet      float64 `json:"tjurd_debet" gorm:"column:tjurd_debet"`
-		Kredit     float64 `json:"tjurd_kredit" gorm:"column:tjurd_kredit"`
-	}
-
 	var details []JurnalDetailItem
 	query := `
 		SELECT 
-			d.tjurd_acccode,
+			TRIM(d.tjurd_acccode) AS tjurd_acccode,
 			COALESCE(ca.ca_name, b.bank_name, d.tjurd_acccode) AS sakun_nama,
-			d.tjurd_keterangan,
+			COALESCE(ca.ca_name, b.bank_name, d.tjurd_acccode) AS ca_name,
+			COALESCE(TRIM(d.tjurd_agenid::varchar), '1') AS tjurd_agenid,
+			COALESCE(a.agen_nama, 'DLI PUSAT') AS agen_nama,
+			COALESCE(d.tjurd_keterangan, '') AS tjurd_keterangan,
 			COALESCE(d.tjurd_debet, 0) AS tjurd_debet,
-			COALESCE(d.tjurd_kredit, 0) AS tjurd_kredit
+			COALESCE(d.tjurd_kredit, 0) AS tjurd_kredit,
+			CASE 
+				WHEN ca.ca_id IS NULL OR COALESCE(TRIM(ca.ca_aktifyn), 'N') <> 'Y' OR COALESCE(TRIM(ca.ca_type), 'D') <> 'D' THEN true
+				ELSE false
+			END AS is_invalid_coa
 		FROM public.gl_t_jurnald d
 		LEFT JOIN public.gl_m_chartaccount ca ON TRIM(ca.ca_id) = TRIM(d.tjurd_acccode)
 		LEFT JOIN public.gl_m_bank b ON TRIM(b.bank_acccode) = TRIM(d.tjurd_acccode)
+		LEFT JOIN public.glb_m_agen a ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(d.tjurd_agenid::varchar, '1')), 3, '0')
 		WHERE TRIM(d.tjurd_tjurhno) = TRIM(?) OR TRIM(d.tjurd_tjurhno) = TRIM(?)
 		ORDER BY d.tjurd_debet DESC, d.tjurd_acccode ASC
 	`
+
 	if err := database.Raw(query, actualNo, jurnalNoAlt).Scan(&details).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal ambil detail jurnal: " + err.Error()})
 		return
