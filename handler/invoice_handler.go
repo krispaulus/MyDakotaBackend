@@ -706,20 +706,20 @@ func SaveInvoiceHandler(c *gin.Context) {
 	`, agenIDPad, mmyy, agenIDPad, agenIDPad+"%/"+mmYYYY+"/FP").Scan(&maxUrut)
 
 	urut := maxUrut + 1
-	newInvoiceID := fmt.Sprintf("%s%s%04d", agenIDPad, mmyy, urut)
+	newInvoiceID := fmt.Sprintf("%s%04d/%s/FP", agenIDPad, urut, mmYYYY)
 	noKW := fmt.Sprintf("%04d/DLI/%s/%s/%s", urut, agenIDPad, tgl.Format("01"), tgl.Format("06"))
 
 	for {
 		var existCount int64
-		newInvoiceIDFP := fmt.Sprintf("%s%04d/%s/FP", agenIDPad, urut, mmYYYY)
+		legacy11ID := fmt.Sprintf("%s%s%04d", agenIDPad, mmyy, urut)
 		tx.Table("public.art_t_invoiceh").
-			Where("TRIM(artih_id) IN (?, ?) OR TRIM(artih_nokw) = ?", newInvoiceID, newInvoiceIDFP, noKW).
+			Where("TRIM(artih_id) IN (?, ?) OR TRIM(artih_nokw) = ?", newInvoiceID, legacy11ID, noKW).
 			Count(&existCount)
 		if existCount == 0 {
 			break
 		}
 		urut++
-		newInvoiceID = fmt.Sprintf("%s%s%04d", agenIDPad, mmyy, urut)
+		newInvoiceID = fmt.Sprintf("%s%04d/%s/FP", agenIDPad, urut, mmYYYY)
 		noKW = fmt.Sprintf("%04d/DLI/%s/%s/%s", urut, agenIDPad, tgl.Format("01"), tgl.Format("06"))
 	}
 
