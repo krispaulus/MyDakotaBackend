@@ -548,3 +548,57 @@ func DeleteSPPADHandler(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "message": "Surat Pengantar PAD berhasil dinonaktifkan!"})
 }
+
+// =========================================================================
+// 7. GET DAFTAR VENDOR / EKSPEDISI LAIN TERDAFTAR DARI DATABASE
+// GET /api/operasional/sp-pad/vendors
+// =========================================================================
+func GetListVendorEkspedisi(c *gin.Context) {
+	database := resolveSPPADDB(c)
+
+	type VendorItem struct {
+		ID         string `gorm:"column:id" json:"id"`
+		VendorNama string `gorm:"column:vendor_nama" json:"vendor_nama"`
+	}
+
+	vendors := make([]VendorItem, 0)
+
+	// Gabungkan vendor yang terdaftar di Manajemen Configurasi (VENDOR_API_*)
+	// dengan nama vendor unik dari transaksi SP-PAD yang pernah dibuat
+	err := database.Raw(`
+		SELECT DISTINCT
+			vendor_nama AS id,
+			vendor_nama AS vendor_nama
+		FROM (
+			-- 1. Dari Manajemen Configurasi (glb_m_param)
+			SELECT UPPER(TRIM(REPLACE(set_varname, 'VENDOR_API_', 'EKSPEDISI '))) AS vendor_nama
+			FROM public.glb_m_param
+			WHERE UPPER(TRIM(set_varname)) LIKE 'VENDOR_API_%'
+
+			UNION
+
+			-- 2. Dari Histori Transaksi SP-PAD (ambil nama vendor sebelum tanda ' - ' atau '[DITOLAK:')
+			SELECT UPPER(TRIM(
+				SPLIT_PART(SPLIT_PART(spp_expedisilain, ' - ', 1), '[DITOLAK:', 1)
+			)) AS vendor_nama
+			FROM public.opr_t_esp_pad
+			WHERE spp_expedisilain IS NOT NULL
+			  AND TRIM(spp_expedisilain) <> ''
+		) v
+		WHERE vendor_nama <> '' AND vendor_nama <> '-'
+		ORDER BY vendor_nama ASC
+	`).Scan(&vendors).Error
+
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"status":  "error",
+			"message": "Gagal memuat daftar vendor: " + err.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status": "success",
+		"data":   vendors,
+	})
+}

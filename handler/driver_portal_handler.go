@@ -489,12 +489,20 @@ func DeliverLoperResiHandler(c *gin.Context) {
 			    loperd_updatetime = CURRENT_TIMESTAMP
 			WHERE TRIM(loperd_eloperid) = TRIM(?) AND LEFT(TRIM(loperd_bttid), 16) = TRIM(?)
 		`, statusKode, req.KoordinatGPS, realNoLoper, cleanBTT)
+		if res.Error != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update eloperdetail: " + res.Error.Error()})
+			return
+		}
 
 		if res.RowsAffected == 0 {
-			database.Exec(`
+			insDet := database.Exec(`
 				INSERT INTO public.opr_t_eloperdetail (loperd_eloperid, loperd_bttid, loperd_histid, loperd_gps, loperd_updatetime)
 				VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
 			`, realNoLoper, cleanBTT, statusKode, req.KoordinatGPS)
+			if insDet.Error != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal insert eloperdetail: " + insDet.Error.Error()})
+				return
+			}
 		}
 
 		resBBL := database.Exec(`
@@ -503,21 +511,25 @@ func DeliverLoperResiHandler(c *gin.Context) {
 			    bbl_tanggal = CURRENT_TIMESTAMP,
 			    bbl_jamditerima = TO_CHAR(CURRENT_TIMESTAMP, 'HH24'),
 			    bbl_menitditerima = TO_CHAR(CURRENT_TIMESTAMP, 'MI'),
-			    bbl_penerima = UPPER(?),
-			    bbl_keterangan = ?,
+			    bbl_penerima = UPPER(LEFT(?, 50)),
+			    bbl_keterangan = LEFT(?, 100),
 			    bbl_foto = ?,
-			    bbl_updateid = ?,
+			    bbl_updateid = LEFT(?, 20),
 			    bbl_updatetime = CURRENT_TIMESTAMP,
 			    bbl_aktifyn = 'Y'
 			WHERE TRIM(bbl_noloper) = TRIM(?) AND LEFT(TRIM(bbl_bttid), 16) = TRIM(?)
 		`, terimaYN, req.NamaPenerima, statusKode, photoURL, updateID10, realNoLoper, cleanBTT)
+		if resBBL.Error != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update ebbl: " + resBBL.Error.Error()})
+			return
+		}
 
 		if resBBL.RowsAffected == 0 {
 			newBBLEID := fmt.Sprintf("BBL%s", cleanBTT)
 			if len(newBBLEID) > 20 {
 				newBBLEID = newBBLEID[:20]
 			}
-			database.Exec(`
+			insBBL := database.Exec(`
 				INSERT INTO public.opr_t_ebbl (
 					bbl_eid, bbl_agenid, bbl_noloper, bbl_bttid, bbl_tanggal,
 					bbl_jamditerima, bbl_menitditerima, bbl_terimayn, bbl_penerima,
@@ -525,10 +537,14 @@ func DeliverLoperResiHandler(c *gin.Context) {
 				)
 				VALUES (
 					?, ?, ?, ?, CURRENT_TIMESTAMP,
-					TO_CHAR(CURRENT_TIMESTAMP, 'HH24'), TO_CHAR(CURRENT_TIMESTAMP, 'MI'), ?, UPPER(?),
-					?, ?, ?, CURRENT_TIMESTAMP, 'Y'
+					TO_CHAR(CURRENT_TIMESTAMP, 'HH24'), TO_CHAR(CURRENT_TIMESTAMP, 'MI'), ?, UPPER(LEFT(?, 50)),
+					LEFT(?, 100), ?, LEFT(?, 20), CURRENT_TIMESTAMP, 'Y'
 				)
 			`, newBBLEID, agenID, realNoLoper, cleanBTT, terimaYN, req.NamaPenerima, statusKode, photoURL, updateID10)
+			if insBBL.Error != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal insert ebbl: " + insBBL.Error.Error()})
+				return
+			}
 		}
 	}
 

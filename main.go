@@ -955,6 +955,8 @@ func main() {
 			authorized.POST("/marketing/insentif-pic/finalisasi/:no", handler.FinalisasiInsentifPIC)
 			authorized.DELETE("/marketing/insentif-pic/:no", handler.DeleteInsentifPIC)
 			authorized.POST("/marketing/insentif-pic/migrate-legacy", handler.MigrateInsentifPICFromLegacy)
+
+			authorized.GET("/operasional/sp-pad/vendors", handler.GetListVendorEkspedisi)
 		}
 	}
 
