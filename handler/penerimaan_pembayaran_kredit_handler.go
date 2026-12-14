@@ -490,6 +490,7 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 		if noFP == "" {
 			continue
 		}
+		jmlBulat := bulatkanRupiah(inv.Jumlah)
 
 		tx.Exec(`
 			DELETE FROM public.art_t_receiptdd
@@ -513,7 +514,7 @@ func CreatePenerimaanPembayaranKreditHandler(c *gin.Context) {
 				trectdd_trectdtrecthno = EXCLUDED.trectdd_trectdtrecthno,
 				trectdd_tgljt = EXCLUDED.trectdd_tgljt,
 				trectdd_jumlah = EXCLUDED.trectdd_jumlah
-		`, newReceiptNo, noFP, tglParsed.Format("2006-01-02"), inv.Jumlah).Error; err != nil {
+		`, newReceiptNo, noFP, tglParsed.Format("2006-01-02"), jmlBulat).Error; err != nil {
 			tx.Rollback()
 			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan alokasi invoice: " + err.Error()})
 			return
@@ -653,10 +654,6 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 
 	var list []UnpaidItem
 
-	// 1. Wajib berstatus POSTED (artih_postingyn = 'Y') dan tidak batal (artih_delete <> 'Y')
-	// 2. Kecualikan invoice yang sudah ditandai lunas di header (artih_terbayar = 'Y')
-	// 3. Cocokkan seluruh varian nomor invoice/kwitansi (artih_nokw, artih_id, format /FP, format 11-digit) pada art_t_receiptdd
-	// 4. Hitung juga pelunasan level BTT dari art_t_receiptdddd jika ada
 	query := `
 		WITH target_cust AS (
 			SELECT TRIM(UPPER(COALESCE(cust_name, ''))) AS cname
@@ -685,7 +682,37 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 					WHEN TRIM(COALESCE(h.artih_id, '')) ~ '^[0-9]{3}[0-9]{4}/[0-9]{2}/[0-9]{4}/FP$' THEN
 						SUBSTRING(TRIM(h.artih_id), 1, 3) || SUBSTRING(TRIM(h.artih_id), 9, 2) || SUBSTRING(TRIM(h.artih_id), 14, 2) || SUBSTRING(TRIM(h.artih_id), 4, 4)
 					ELSE TRIM(COALESCE(h.artih_id, ''))
-				END AS fmt_11digit
+				END AS fmt_11digit,
+				-- Normalisasi Total Tagihan Sebenarnya (DPP + PPN)
+				CASE
+					-- 1. Jika artih_dpp & artih_ppn valid (bukan dummy 100) namun artih_total hanya menyimpan DPP:
+					WHEN COALESCE(h.artih_dpp, 0) > 100 AND COALESCE(h.artih_ppn, 0) > 0
+						 AND ABS(COALESCE(h.artih_total, 0) - COALESCE(h.artih_dpp, 0)) <= 1
+					THEN COALESCE(h.artih_dpp, 0) + COALESCE(h.artih_ppn, 0)
+
+					-- 2. Jika artih_total ternyata sama persis dengan total DPP BTT (PPN 1.1% belum ditambahkan ke artih_total):
+					WHEN RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) NOT IN ('/OJ', 'PCK', 'ASR')
+						 AND COALESCE((
+							SELECT SUM(COALESCE(e.bttt_harga, 0) + COALESCE(e.bttt_biayapenerus, 0) + COALESCE(pck.pck_biaya, 0))
+							FROM public.art_t_invoiced invd
+							JOIN public.mkt_t_econote e ON TRIM(e.bttt_id) = TRIM(invd.artid_bttid)
+							LEFT JOIN public.pck_t_packing pck ON TRIM(pck.pck_id) = TRIM(e.bttt_packingid)
+							WHERE TRIM(invd.artid_artihid) = TRIM(h.artih_id)
+						 ), 0) > 0
+						 AND ABS(
+							COALESCE(h.artih_total, 0) - COALESCE((
+								SELECT SUM(COALESCE(e.bttt_harga, 0) + COALESCE(e.bttt_biayapenerus, 0) + COALESCE(pck.pck_biaya, 0))
+								FROM public.art_t_invoiced invd
+								JOIN public.mkt_t_econote e ON TRIM(e.bttt_id) = TRIM(invd.artid_bttid)
+								LEFT JOIN public.pck_t_packing pck ON TRIM(pck.pck_id) = TRIM(e.bttt_packingid)
+								WHERE TRIM(invd.artid_artihid) = TRIM(h.artih_id)
+							), 0)
+						 ) <= 1
+					THEN ROUND(COALESCE(h.artih_total, 0) * 1.011, 2)
+
+					-- 3. Default gunakan artih_total
+					ELSE COALESCE(h.artih_total, 0)
+				END AS true_total
 			FROM public.art_t_invoiceh h
 			WHERE (
 				TRIM(LOWER(COALESCE(h.artih_custid, ''))) IN (SELECT cid FROM valid_cust_ids)
@@ -709,15 +736,15 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 			h.fmt_fp AS no_invoice,
 			h.artih_tanggal AS tanggal,
 			CASE 
-				WHEN COALESCE(h.artih_dpp, 0) > 0 THEN h.artih_dpp
-				ELSE ROUND(COALESCE(h.artih_total, 0) / 1.011, 2)
+				WHEN COALESCE(h.artih_dpp, 0) > 100 THEN h.artih_dpp
+				ELSE ROUND(h.true_total / 1.011, 2)
 			END AS dpp,
 			CASE 
-				WHEN COALESCE(h.artih_ppn, 0) > 0 THEN h.artih_ppn
-				ELSE ROUND(COALESCE(h.artih_total, 0) - (COALESCE(h.artih_total, 0) / 1.011), 2)
+				WHEN COALESCE(h.artih_ppn, 0) > 10 THEN h.artih_ppn
+				ELSE ROUND(h.true_total - (h.true_total / 1.011), 2)
 			END AS ppn,
 			GREATEST(
-				COALESCE(h.artih_total, 0) - GREATEST(
+				h.true_total - GREATEST(
 					COALESCE((
 						SELECT SUM(dd.trectdd_jumlah)
 						FROM public.art_t_receiptdd dd
@@ -728,6 +755,10 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 							TRIM(UPPER(h.fmt_fp)),
 							TRIM(UPPER(h.fmt_11digit))
 						)
+						  AND (
+							TRIM(LOWER(COALESCE(rh.trecth_custid, ''))) = TRIM(LOWER(COALESCE(h.artih_custid, '')))
+							OR TRIM(UPPER(COALESCE(rh.trecth_custname, ''))) = TRIM(UPPER(COALESCE(h.artih_custname, '')))
+						  )
 						  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
 						  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
 					), 0),
@@ -743,7 +774,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 			) AS jumlah_tagihan
 		FROM inv_base h
 		WHERE (
-			COALESCE(h.artih_total, 0) - GREATEST(
+			h.true_total - GREATEST(
 				COALESCE((
 					SELECT SUM(dd.trectdd_jumlah)
 					FROM public.art_t_receiptdd dd
@@ -754,6 +785,10 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 						TRIM(UPPER(h.fmt_fp)),
 						TRIM(UPPER(h.fmt_11digit))
 					)
+					  AND (
+						TRIM(LOWER(COALESCE(rh.trecth_custid, ''))) = TRIM(LOWER(COALESCE(h.artih_custid, '')))
+						OR TRIM(UPPER(COALESCE(rh.trecth_custname, ''))) = TRIM(UPPER(COALESCE(h.artih_custname, '')))
+					  )
 					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
 					  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
 				), 0),
@@ -799,6 +834,9 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 
 	for i := range list {
 		list[i].TanggalStr = list[i].Tanggal.Format("2006-01-02")
+		list[i].JumlahTagihan = bulatkanRupiah(list[i].JumlahTagihan)
+		list[i].DPP = bulatkanRupiah(list[i].DPP)
+		list[i].PPN = bulatkanRupiah(list[i].PPN)
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
@@ -1447,4 +1485,19 @@ func GetReceiptBanksHandler(c *gin.Context) {
 	`).Scan(&banks)
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "data": banks})
+}
+
+// Pembulatan Rupiah: bagian desimal > 0.5 dibulatkan ke atas (+1), <= 0.5 dibulatkan ke bawah (0)
+func bulatkanRupiah(val float64) float64 {
+	sign := 1.0
+	if val < 0 {
+		sign = -1.0
+		val = -val
+	}
+	floorVal := float64(int64(val))
+	dec := val - floorVal
+	if dec >= 0.5000001 {
+		return sign * (floorVal + 1)
+	}
+	return sign * floorVal
 }
