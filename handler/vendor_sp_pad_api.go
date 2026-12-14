@@ -549,3 +549,93 @@ func VendorScanAllInOneSPPAD(c *gin.Context) {
 		"daftar_btt":  bttList,
 	})
 }
+
+// 5. ENDPOINT PENOLAKAN SP-PAD OLEH VENDOR
+// POST /api/vendor/sp-pad/:no_sp_pad/reject
+func VendorRejectSPPAD(c *gin.Context) {
+	noSP := strings.ToUpper(strings.TrimSpace(c.Param("no_sp_pad")))
+	if noSP == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor SP-PAD wajib diisi"})
+		return
+	}
+
+	vendorName := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", c.MustGet("vendor_name"))))
+
+	var req struct {
+		AlasanPenolakan string `json:"alasan_penolakan"`
+		PetugasVendor   string `json:"petugas_vendor"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	alasan := strings.TrimSpace(req.AlasanPenolakan)
+	if alasan == "" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": "Field alasan_penolakan wajib diisi saat menolak SP-PAD",
+		})
+		return
+	}
+
+	database := resolveVendorDB()
+
+	var spInfo struct {
+		AktifYN      string `gorm:"column:aktif_yn"`
+		ExpedisiLain string `gorm:"column:expedisi_lain"`
+	}
+	err := database.Raw(`
+		SELECT COALESCE(TRIM(spp_aktifyn), 'Y') AS aktif_yn,
+		       COALESCE(TRIM(spp_expedisilain), '') AS expedisi_lain
+		FROM public.opr_t_esp_pad
+		WHERE UPPER(TRIM(spp_eid)) = ?
+		LIMIT 1
+	`, noSP).Scan(&spInfo).Error
+
+	if err != nil || spInfo.AktifYN == "" {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Nomor SP-PAD tidak ditemukan"})
+		return
+	}
+	if !isVendorAuthorizedForSP(spInfo.ExpedisiLain, vendorName) {
+		c.JSON(http.StatusForbidden, gin.H{"status": "error", "message": "Akses ditolak: SP-PAD ini bukan milik vendor Anda"})
+		return
+	}
+	if spInfo.AktifYN == "N" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "SP-PAD ini sudah berstatus Non-Aktif / Batal"})
+		return
+	}
+
+	updateBy := vendorName
+	if strings.TrimSpace(req.PetugasVendor) != "" {
+		updateBy = fmt.Sprintf("%s (%s)", vendorName, strings.ToUpper(strings.TrimSpace(req.PetugasVendor)))
+	}
+	if len(updateBy) > 30 {
+		updateBy = updateBy[:30]
+	}
+
+	catatanTolak := fmt.Sprintf(" [DITOLAK: %s]", strings.ToUpper(alasan))
+	if strings.Contains(strings.ToUpper(spInfo.ExpedisiLain), "[DITOLAK:") {
+		catatanTolak = ""
+	}
+
+	res := database.Exec(`
+		UPDATE public.opr_t_esp_pad
+		SET spp_aktifyn = 'R',
+		    spp_expedisilain = LEFT(TRIM(spp_expedisilain) || ?, 150),
+		    spp_updateid = ?,
+		    spp_updatetime = CURRENT_TIMESTAMP
+		WHERE UPPER(TRIM(spp_eid)) = ?
+	`, catatanTolak, updateBy, noSP)
+
+	if res.Error != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan status penolakan: " + res.Error.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":           "success",
+		"message":          "SP-PAD berhasil ditandai Ditolak Vendor",
+		"no_sp_pad":        noSP,
+		"status_sp":        "Ditolak Vendor",
+		"alasan_penolakan": alasan,
+		"ditolak_by":       updateBy,
+	})
+}

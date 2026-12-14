@@ -84,6 +84,7 @@ func main() {
 		vendorGroup.GET("/btt/:no_btt", handler.VendorGetBTTDetail)
 		vendorGroup.GET("/btt/:no_btt/koli", handler.VendorGetBTTKoliBarcode)
 		vendorGroup.POST("/sp-pad/:no_sp_pad/ack", handler.VendorAcknowledgeSPPAD)
+		vendorGroup.POST("/sp-pad/:no_sp_pad/reject", handler.VendorRejectSPPAD)
 	}
 	{
 		api.POST("/login", handler.LoginHandler)
