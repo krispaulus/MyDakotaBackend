@@ -896,26 +896,51 @@ func GetBPLKDetailHandler(c *gin.Context) {
 	`, rh.TrayekID).Scan(&ruteCadanganList)
 
 	// 3. Query Rincian Uang Muka Debet Standar dari OPR_M_TrayekBPLK
-	var debetItems []BPLKDebetItem
-	database.Raw(`
-		SELECT 
-			COALESCE(it.item_name, 'Biaya Operasional') AS item_name,
-			tb.tri_bplksubid AS item_id,
-			COALESCE(tb.tri_nominal, 0) AS nominal
-		FROM public.opr_m_trayekbplk tb
-		JOIN public.gl_m_item it ON it.item_id = tb.tri_bplksubid
-		WHERE tb.tri_hid = ? AND COALESCE(tb.tri_bplkid, '') = ''
-		ORDER BY it.item_name ASC
-	`, rh.TrayekID).Scan(&debetItems)
+	debetItems := make([]BPLKDebetItem, 0)
+
+	if strings.TrimSpace(rh.TrayekID) != "" {
+		database.Raw(`
+			SELECT 
+				TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid)) AS item_id,
+				COALESCE(
+					NULLIF(TRIM(bu.bplku_nama), ''),
+					NULLIF(TRIM(b.bplk_nama), ''),
+					NULLIF(TRIM(i.item_name), ''),
+					'BIAYA OPERASIONAL ' || TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid))
+				) AS item_name,
+				COALESCE(tb.tri_nominal, 0) AS nominal
+			FROM public.opr_m_trayekbplk tb
+			LEFT JOIN public.opr_m_bplk_urut bu ON TRIM(bu.bplku_id) = TRIM(tb.tri_bplksubid)
+			LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(tb.tri_bplksubid)
+			LEFT JOIN public.gl_m_item i ON TRIM(i.item_id) = TRIM(tb.tri_bplksubid)
+			WHERE TRIM(tb.tri_hid) = TRIM(?)
+			  AND COALESCE(UPPER(TRIM(tb.tri_umyn)), 'Y') = 'Y'
+			  AND COALESCE(tb.tri_nominal, 0) > 0
+			ORDER BY tb.tri_bplksubid ASC
+		`, rh.TrayekID).Scan(&debetItems)
+	}
 
 	// Fallback jika belum ada di OPR_M_TrayekBPLK, buat template default
 	if len(debetItems) == 0 {
-		debetItems = []BPLKDebetItem{
-			{ItemName: "BBM LK", ItemID: "0840000000137", Nominal: 1695000},
-			{ItemName: "Biaya Operasional BPLK", ItemID: "0840000000138", Nominal: 960000},
-			{ItemName: "Biaya parkir LK", ItemID: "0840000000144", Nominal: 5000},
-			{ItemName: "Biaya Tol LK", ItemID: "0840000000140", Nominal: 840000},
-		}
+		database.Raw(`
+			SELECT 
+				TRIM(COALESCE(NULLIF(TRIM(r.sjr_bplkidum), ''), r.sjr_bplkid, '')) AS item_id,
+				COALESCE(
+					NULLIF(TRIM(bu.bplku_nama), ''),
+					NULLIF(TRIM(b.bplk_nama), ''),
+					NULLIF(TRIM(it.item_name), ''),
+					NULLIF(TRIM(r.sjr_ket), ''),
+					'BIAYA OPERASIONAL'
+				) AS item_name,
+				COALESCE(NULLIF(r.sjr_nominalum, 0), r.sjr_nominal, 0) AS nominal
+			FROM public.opr_t_esuratjalanrealisasi r
+			LEFT JOIN public.opr_m_bplk_urut bu ON TRIM(bu.bplku_id) = TRIM(COALESCE(NULLIF(TRIM(r.sjr_bplkidum), ''), r.sjr_bplkid))
+			LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(COALESCE(NULLIF(TRIM(r.sjr_bplkidum), ''), r.sjr_bplkid))
+			LEFT JOIN public.gl_m_item it ON TRIM(it.item_id) = TRIM(COALESCE(NULLIF(TRIM(r.sjr_bplkidum), ''), r.sjr_bplkid))
+			WHERE UPPER(TRIM(r.sjr_sjhid)) = UPPER(TRIM(?))
+			  AND COALESCE(NULLIF(r.sjr_nominalum, 0), r.sjr_nominal, 0) > 0
+			ORDER BY item_id ASC
+		`, rh.SJHID).Scan(&debetItems)
 	}
 
 	var totalDebet float64
