@@ -5,7 +5,6 @@ import (
 	"dakotagroup/business-insight-be/models"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -82,13 +81,16 @@ func UpdateBTT(c *gin.Context) {
 		LIMIT 1
 	`, bttID).Scan(&invoicedInfo)
 
-	if invoicedInfo.InvoiceID != "" {
-		c.JSON(http.StatusBadRequest, gin.H{
+	isInvoiced := invoicedInfo.InvoiceID != ""
+	isFinanceAllowed := isAllowedEditHargaBTT(c, database)
+
+	if isInvoiced && !isFinanceAllowed {
+		c.JSON(http.StatusForbidden, gin.H{
 			"status":     "error",
 			"invoiced":   true,
 			"invoice_id": invoicedInfo.InvoiceID,
 			"no_kw":      invoicedInfo.NoKW,
-			"message":    fmt.Sprintf("BTT INI SUDAH DIBUAT INVOICE (%s)! BTT harus dikeluarkan terlebih dahulu dari Invoice sebelum dapat direvisi.", invoicedInfo.NoKW),
+			"message":    fmt.Sprintf("BTT INI SUDAH MASUK INVOICE (%s)! Semua data terkunci kecuali untuk Tim Finance / user yang terdaftar di whitelist.", invoicedInfo.NoKW),
 		})
 		return
 	}
@@ -157,30 +159,6 @@ func UpdateBTT(c *gin.Context) {
 	hargaBaru := toFloat(payload["bttt_harga"])
 	biayaPenerus := toFloat(payload["bttt_biayapenerus"])
 	biayaPacking := toFloat(payload["bttt_biayapacking"])
-
-	// 🔒 PROTEKSI REVISI HARGA KIRIM & BIAYA PENERUS
-	hargaBerubah := math.Abs(hargaBaru-existingBtt.BtttHarga) > 0.01
-	penerusBerubah := math.Abs(biayaPenerus-existingBtt.BtttBiayaPenerus) > 0.01
-
-	if (hargaBerubah || penerusBerubah) && !isAllowedEditHargaBTT(c, database) {
-		c.JSON(http.StatusForbidden, gin.H{
-			"status":  "error",
-			"message": "Akses Ditolak! Revisi Biaya Kirim dan Biaya Penerus hanya diizinkan untuk akun yang terdaftar di Konfigurasi Sistem / Kepala Keuangan.",
-		})
-		return
-	}
-
-	// 🔒 PROTEKSI KETAT: Hanya akun Anda & Kepala Keuangan yang boleh mengubah Harga Kirim & Biaya Penerus
-	isHargaChanged := math.Abs(hargaBaru-existingBtt.BtttHarga) > 0.01
-	isPenerusChanged := math.Abs(biayaPenerus-existingBtt.BtttBiayaPenerus) > 0.01
-
-	if (isHargaChanged || isPenerusChanged) && !isAllowedEditHargaBTT(c, database) {
-		c.JSON(http.StatusForbidden, gin.H{
-			"status":  "error",
-			"message": "Akses Ditolak! Perubahan Biaya Kirim dan Biaya Penerus hanya dapat dilakukan oleh akun Anda dan Kepala Keuangan.",
-		})
-		return
-	}
 
 	updates := map[string]interface{}{
 		"bttt_harga":        hargaBaru,
@@ -360,10 +338,10 @@ func UpdateBTT(c *gin.Context) {
 						LIMIT 1
 					`, bttID).Scan(&invNo)
 
-					if invNo != "" {
+					if invNo != "" && !isFinanceAllowed {
 						c.JSON(http.StatusBadRequest, gin.H{
 							"status":  "error",
-							"message": fmt.Sprintf("Tanggal BTT tidak dapat diubah karena sudah masuk ke Invoice (%s). Keluarkan dari Invoice terlebih dahulu!", invNo),
+							"message": fmt.Sprintf("Tanggal BTT tidak dapat diubah karena sudah masuk ke Invoice (%s). Hanya Tim Finance yang dapat mengubahnya!", invNo),
 						})
 						return
 					}
@@ -2247,10 +2225,14 @@ func CheckCanEditHargaBTT(c *gin.Context) {
 		}
 	}
 
+	isFinanceAllowed := isAllowedEditHargaBTT(c, database)
+	canEdit := !isInvoiced || isFinanceAllowed
+
 	c.JSON(http.StatusOK, gin.H{
 		"status":         "success",
-		"can_edit_harga": !isInvoiced && isAllowedEditHargaBTT(c, database),
+		"can_edit_harga": canEdit,
 		"is_invoiced":    isInvoiced,
+		"is_finance":     isFinanceAllowed,
 		"invoice_id":     invoiceID,
 		"no_kw":          noKW,
 	})

@@ -239,7 +239,6 @@ func GetJurnalDetailHandler(c *gin.Context) {
 		TjurhUpdateID   string    `json:"tjurh_updateid" gorm:"column:tjurh_updateid"`
 	}
 
-	// Cari dengan format utama atau format alternatifnya
 	if err := database.Table("public.gl_t_jurnalh").
 		Where("TRIM(tjurh_no) = TRIM(?) OR TRIM(tjurh_no) = TRIM(?)", jurnalNo, jurnalNoAlt).
 		Take(&header).Error; err != nil {
@@ -247,8 +246,59 @@ func GetJurnalDetailHandler(c *gin.Context) {
 		return
 	}
 
-	// Gunakan nomor transaksi aktual yang tersimpan di header untuk query detailnya
 	actualNo := header.TjurhNo
+
+	// Ambil nama PT dinamis sesuai pt_id aktif
+	ptID := strings.TrimSpace(c.Query("pt_id"))
+	if ptID == "" {
+		if val, exists := c.Get("pt_id"); exists && val != nil {
+			ptID = strings.TrimSpace(fmt.Sprintf("%v", val))
+		}
+	}
+	if ptID == "" {
+		ptID = "C"
+	}
+	ptNama := getDynamicPTName(database, ptID)
+
+	// Ambil informasi cabang/agen dinamis dari glb_m_agen berdasarkan kode 3 digit pada tjurh_no atau detail jurnal
+	var agenInfo struct {
+		PTNama     string `json:"pt_nama" gorm:"column:pt_nama"`
+		AgenID     string `json:"agen_id" gorm:"column:agen_id"`
+		AgenNama   string `json:"agen_nama" gorm:"column:agen_nama"`
+		AgenAlamat string `json:"agen_alamat" gorm:"column:agen_alamat"`
+		AgenKota   string `json:"agen_kota" gorm:"column:agen_kota"`
+		AgenPhone  string `json:"agen_phone" gorm:"column:agen_phone"`
+	}
+
+	database.Raw(`
+		SELECT
+			? AS pt_nama,
+			COALESCE(TRIM(a.agen_id::varchar), '') AS agen_id,
+			COALESCE(NULLIF(TRIM(a.agen_nama), ''), '') AS agen_nama,
+			COALESCE(NULLIF(TRIM(a.agen_alamat), ''), '') AS agen_alamat,
+			COALESCE(NULLIF(TRIM(a.agen_kota), ''), '') AS agen_kota,
+			TRIM(BOTH ' / ' FROM CONCAT_WS(' / ',
+				NULLIF(TRIM(to_jsonb(a)->>'agen_phone1'), ''),
+				NULLIF(TRIM(to_jsonb(a)->>'agen_phone2'), ''),
+				NULLIF(TRIM(to_jsonb(a)->>'agen_telp1'), ''),
+				NULLIF(TRIM(to_jsonb(a)->>'agen_telp'), '')
+			)) AS agen_phone
+		FROM public.glb_m_agen a
+		WHERE LPAD(TRIM(a.agen_id::varchar), 3, '0') = SUBSTRING(TRIM(?) FROM 5 FOR 3)
+		   OR LPAD(TRIM(COALESCE(a.agen_kode::varchar, '')), 3, '0') = SUBSTRING(TRIM(?) FROM 5 FOR 3)
+		   OR LPAD(TRIM(a.agen_id::varchar), 3, '0') = (
+				SELECT LPAD(TRIM(COALESCE(d.tjurd_agenid::varchar, '')), 3, '0')
+				FROM public.gl_t_jurnald d
+				WHERE TRIM(d.tjurd_tjurhno) = TRIM(?)
+				  AND TRIM(COALESCE(d.tjurd_agenid::varchar, '')) <> ''
+				LIMIT 1
+		   )
+		LIMIT 1
+	`, ptNama, actualNo, actualNo, actualNo).Scan(&agenInfo)
+
+	if agenInfo.PTNama == "" {
+		agenInfo.PTNama = ptNama
+	}
 
 	var details []JurnalDetailItem
 	query := `
@@ -279,9 +329,10 @@ func GetJurnalDetailHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"status":  "success",
-		"header":  header,
-		"details": details,
+		"status":    "success",
+		"header":    header,
+		"agen_info": agenInfo,
+		"details":   details,
 	})
 }
 
