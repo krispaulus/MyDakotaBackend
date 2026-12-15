@@ -683,34 +683,10 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 						SUBSTRING(TRIM(h.artih_id), 1, 3) || SUBSTRING(TRIM(h.artih_id), 9, 2) || SUBSTRING(TRIM(h.artih_id), 14, 2) || SUBSTRING(TRIM(h.artih_id), 4, 4)
 					ELSE TRIM(COALESCE(h.artih_id, ''))
 				END AS fmt_11digit,
-				-- Normalisasi Total Tagihan Sebenarnya (DPP + PPN)
 				CASE
-					-- 1. Jika artih_dpp & artih_ppn valid (bukan dummy 100) namun artih_total hanya menyimpan DPP:
 					WHEN COALESCE(h.artih_dpp, 0) > 100 AND COALESCE(h.artih_ppn, 0) > 0
 						 AND ABS(COALESCE(h.artih_total, 0) - COALESCE(h.artih_dpp, 0)) <= 1
 					THEN COALESCE(h.artih_dpp, 0) + COALESCE(h.artih_ppn, 0)
-
-					-- 2. Jika artih_total ternyata sama persis dengan total DPP BTT (PPN 1.1% belum ditambahkan ke artih_total):
-					WHEN RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) NOT IN ('/OJ', 'PCK', 'ASR')
-						 AND COALESCE((
-							SELECT SUM(COALESCE(e.bttt_harga, 0) + COALESCE(e.bttt_biayapenerus, 0) + COALESCE(pck.pck_biaya, 0))
-							FROM public.art_t_invoiced invd
-							JOIN public.mkt_t_econote e ON TRIM(e.bttt_id) = TRIM(invd.artid_bttid)
-							LEFT JOIN public.pck_t_packing pck ON TRIM(pck.pck_id) = TRIM(e.bttt_packingid)
-							WHERE TRIM(invd.artid_artihid) = TRIM(h.artih_id)
-						 ), 0) > 0
-						 AND ABS(
-							COALESCE(h.artih_total, 0) - COALESCE((
-								SELECT SUM(COALESCE(e.bttt_harga, 0) + COALESCE(e.bttt_biayapenerus, 0) + COALESCE(pck.pck_biaya, 0))
-								FROM public.art_t_invoiced invd
-								JOIN public.mkt_t_econote e ON TRIM(e.bttt_id) = TRIM(invd.artid_bttid)
-								LEFT JOIN public.pck_t_packing pck ON TRIM(pck.pck_id) = TRIM(e.bttt_packingid)
-								WHERE TRIM(invd.artid_artihid) = TRIM(h.artih_id)
-							), 0)
-						 ) <= 1
-					THEN ROUND(COALESCE(h.artih_total, 0) * 1.011, 2)
-
-					-- 3. Default gunakan artih_total
 					ELSE COALESCE(h.artih_total, 0)
 				END AS true_total
 			FROM public.art_t_invoiceh h
@@ -745,6 +721,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 			END AS ppn,
 			GREATEST(
 				h.true_total - GREATEST(
+					-- Hitung seluruh pembayaran di art_t_receiptdd (baik masih DRAFT maupun sudah POSTED, selama tidak batal)
 					COALESCE((
 						SELECT SUM(dd.trectdd_jumlah)
 						FROM public.art_t_receiptdd dd
@@ -760,7 +737,6 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 							OR TRIM(UPPER(COALESCE(rh.trecth_custname, ''))) = TRIM(UPPER(COALESCE(h.artih_custname, '')))
 						  )
 						  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
-						  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
 					), 0),
 					COALESCE((
 						SELECT SUM(rc.trectddd_bayar)
@@ -790,7 +766,6 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 						OR TRIM(UPPER(COALESCE(rh.trecth_custname, ''))) = TRIM(UPPER(COALESCE(h.artih_custname, '')))
 					  )
 					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
-					  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
 				), 0),
 				COALESCE((
 					SELECT SUM(rc.trectddd_bayar)
@@ -806,7 +781,6 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 	var args []interface{}
 	args = append(args, custID, custID)
 
-	// Filter radio tipe dokumen
 	if tipe != "" && tipe != "ALL" && tipe != "SEMUA" {
 		if tipe == "ORDER JEMPUT" || tipe == "OJ" {
 			query += " AND RIGHT(TRIM(COALESCE(NULLIF(h.artih_nokw, ''), h.artih_id)), 3) = '/OJ'"
@@ -819,7 +793,6 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 		}
 	}
 
-	// Filter pencarian dokumen / kwitansi
 	if q != "" {
 		query += " AND (h.artih_nokw ILIKE ? OR h.artih_id ILIKE ? OR h.fmt_fp ILIKE ?)"
 		args = append(args, "%"+q+"%", "%"+q+"%", "%"+q+"%")

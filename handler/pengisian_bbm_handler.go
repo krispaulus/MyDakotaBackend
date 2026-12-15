@@ -570,6 +570,7 @@ func PostingPengisianBBM(c *gin.Context) {
 
 	var req struct {
 		BBMID      string  `json:"bbm_id" binding:"required"`
+		BBMDate    string  `json:"bbm_date"`
 		KendID     string  `json:"bbm_kendid"`
 		Kilometer  float64 `json:"bbm_km"`
 		Harga      float64 `json:"bbm_harga"`
@@ -603,6 +604,21 @@ func PostingPengisianBBM(c *gin.Context) {
 	loc, _ := time.LoadLocation("Asia/Jakarta")
 	now := time.Now().In(loc)
 
+	// Gunakan tanggal pengisian BBM untuk tanggal jurnal & kas keluar (fallback ke hari ini)
+	transDate := now
+	rawDate := strings.TrimSpace(req.BBMDate)
+	if rawDate == "" {
+		database.Table("public.opr_t_isibbm").
+			Select("TO_CHAR(bbm_date, 'YYYY-MM-DD')").
+			Where("TRIM(bbm_id) = TRIM(?)", bbmID).
+			Scan(&rawDate)
+	}
+	if len(rawDate) >= 10 {
+		if parsed, err := time.ParseInLocation("2006-01-02", rawDate[:10], loc); err == nil {
+			transDate = time.Date(parsed.Year(), parsed.Month(), parsed.Day(), now.Hour(), now.Minute(), now.Second(), 0, loc)
+		}
+	}
+
 	rawAgen := strings.TrimSpace(req.AgenID)
 	if rawAgen == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Cabang / Agen transaksi wajib diisi!"})
@@ -629,11 +645,11 @@ func PostingPengisianBBM(c *gin.Context) {
 	akunKas := getParamValue(database, "Akun_Kas_BBM", "A101010001")
 	namaKas := getParamValue(database, "Nama_Kas_BBM", "KAS OPERASIONAL DK")
 
-	// Format Keterangan Standar Lawas: 0012026100003 - B9519KXY - 185124 - BBM
+	// Format Keterangan Standar: 0062024110013 - B 9330 KXU - 309392 - BBM
 	ketStandard := fmt.Sprintf("%s - %s - %.0f - BBM", bbmID, strings.ToUpper(strings.TrimSpace(req.KendID)), req.Kilometer)
 
-	// 1. Generate Nomor Jurnal: [YY]1[AGEN_3DIGIT]K[00001] -> contoh: 261001K00002
-	prefixJur := fmt.Sprintf("%s1%sK", now.Format("06"), agen3)
+	// 1. Generate Nomor Jurnal: [YY][MM][AGEN_3DIGIT]K[00001] -> contoh: 2612006K00039
+	prefixJur := fmt.Sprintf("%s%sK", transDate.Format("0601"), agen3)
 	var maxJur int
 	database.Raw(`
 		SELECT COALESCE(MAX(
@@ -655,7 +671,7 @@ func PostingPengisianBBM(c *gin.Context) {
 	}
 
 	// 2. Generate Nomor Kas Keluar: [AGEN_3DIGIT][0000001]/[MM]/[YYYY]/BK
-	suffixCB := fmt.Sprintf("/%s/%s/BK", now.Format("01"), now.Format("2006"))
+	suffixCB := fmt.Sprintf("/%s/%s/BK", transDate.Format("01"), transDate.Format("2006"))
 	var maxCB int
 	database.Raw(`
 		SELECT COALESCE(MAX(
@@ -678,11 +694,13 @@ func PostingPengisianBBM(c *gin.Context) {
 
 	tx := database.Begin()
 
-	// A. Insert Header Jurnal (gl_t_jurnalh)
+	// A. Insert Header Jurnal (gl_t_jurnalh) lengkap dengan tjurh_type & tjurh_deleteyn
 	if err := tx.Table("public.gl_t_jurnalh").Create(map[string]interface{}{
 		"tjurh_no":         noJurnal,
-		"tjurh_tanggal":    now,
+		"tjurh_tanggal":    transDate,
+		"tjurh_type":       "K",
 		"tjurh_keterangan": ketStandard,
+		"tjurh_deleteyn":   "N",
 		"tjurh_postyn":     "Y",
 		"tjurh_updateid":   username,
 		"tjurh_updatetime": now,
@@ -692,16 +710,8 @@ func PostingPengisianBBM(c *gin.Context) {
 		return
 	}
 
-	// B. Insert Detail Jurnal Baris 1 (KREDIT: Kas Operasional DK) & Baris 2 (DEBET: Biaya BBM)
+	// B. Insert Detail Jurnal Baris 1 (DEBET: Biaya BBM) & Baris 2 (KREDIT: Kas Operasional DK)
 	jurnalDetails := []map[string]interface{}{
-		{
-			"tjurd_tjurhno":    noJurnal,
-			"tjurd_acccode":    akunKas,
-			"tjurd_agenid":     agenNoZero,
-			"tjurd_keterangan": fmt.Sprintf("%s %s", namaKas, ketStandard),
-			"tjurd_debet":      0,
-			"tjurd_kredit":     req.Harga,
-		},
 		{
 			"tjurd_tjurhno":    noJurnal,
 			"tjurd_acccode":    kodeBiaya,
@@ -709,6 +719,14 @@ func PostingPengisianBBM(c *gin.Context) {
 			"tjurd_keterangan": fmt.Sprintf("%s %s", strings.ToUpper(namaBiaya), ketStandard),
 			"tjurd_debet":      req.Harga,
 			"tjurd_kredit":     0,
+		},
+		{
+			"tjurd_tjurhno":    noJurnal,
+			"tjurd_acccode":    akunKas,
+			"tjurd_agenid":     agenNoZero,
+			"tjurd_keterangan": fmt.Sprintf("%s %s", namaKas, ketStandard),
+			"tjurd_debet":      0,
+			"tjurd_kredit":     req.Harga,
 		},
 	}
 	for _, jd := range jurnalDetails {
@@ -724,7 +742,7 @@ func PostingPengisianBBM(c *gin.Context) {
 		"cb_id":          noCB,
 		"cb_agenid":      agen3,
 		"cb_transagenid": agenNoZero,
-		"cb_tanggal":     now,
+		"cb_tanggal":     transDate,
 		"cb_ket":         ketStandard,
 		"cb_tipe":        "K",
 		"cb_total":       req.Harga,
@@ -753,7 +771,10 @@ func PostingPengisianBBM(c *gin.Context) {
 		return
 	}
 
-	tx.Commit()
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal commit transaksi posting: " + err.Error()})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":      "success",
