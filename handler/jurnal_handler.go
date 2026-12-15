@@ -119,23 +119,21 @@ func GetJurnalListHandler(c *gin.Context) {
 	}
 	offset := (page - 1) * limit
 
-	// 1. Cek status Pusat/Holding & kode 3 digit cabang dari public.glb_m_agen
-	isPusat := agenID == "" || strings.EqualFold(agenID, "ALL")
+	// 1. Cek status Holding/All & kode 3 digit cabang dari public.glb_m_agen
+	isPusat := agenID == "" || strings.EqualFold(agenID, "ALL") || strings.Contains(strings.ToUpper(agenID), "HOLDING")
 	kodeCabang3 := ""
 	if !isPusat {
 		var agenInfo struct {
-			Kode3   string `gorm:"column:kode3"`
-			IsPusat string `gorm:"column:is_pusat"`
+			Kode3     string `gorm:"column:kode3"`
+			IsHolding string `gorm:"column:is_holding"`
 		}
 		database.Raw(`
 			SELECT 
 				LPAD(TRIM(COALESCE(NULLIF(TRIM(a.agen_kode), ''), a.agen_id::varchar)), 3, '0') AS kode3,
 				CASE 
-					WHEN UPPER(TRIM(COALESCE(to_jsonb(a)->>'agen_pusatyn', ''))) = 'Y' THEN 'Y'
-					WHEN UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%PUSAT%' 
-					     OR UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%HOLDING%' THEN 'Y'
+					WHEN UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%HOLDING%' THEN 'Y'
 					ELSE 'N'
-				END AS is_pusat
+				END AS is_holding
 			FROM public.glb_m_agen a
 			WHERE TRIM(a.agen_id::varchar) = TRIM(?)
 			   OR TRIM(a.agen_kode::varchar) = TRIM(?)
@@ -143,7 +141,7 @@ func GetJurnalListHandler(c *gin.Context) {
 			LIMIT 1
 		`, agenID, agenID, agenID).Scan(&agenInfo)
 
-		if agenInfo.IsPusat == "Y" {
+		if agenInfo.IsHolding == "Y" {
 			isPusat = true
 		} else if agenInfo.Kode3 != "" {
 			kodeCabang3 = agenInfo.Kode3
