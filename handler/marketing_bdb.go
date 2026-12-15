@@ -119,7 +119,7 @@ func GetBDBListHandler(c *gin.Context) {
 			COALESCE(b.bdb_postingyn, 'N') AS bdb_postingyn,
 			COALESCE(b.bdb_aktifyn, 'Y') AS bdb_aktifyn
 		`).
-		Joins("LEFT JOIN public.glb_m_agen ag ON TRIM(ag.agen_id::varchar) = TRIM(b.bdb_tujuanagenid::varchar)").
+		Joins("LEFT JOIN public.glb_m_agen ag ON LPAD(TRIM(ag.agen_id::varchar), 3, '0') = LPAD(TRIM(b.bdb_tujuanagenid::varchar), 3, '0')").
 		Where("COALESCE(b.bdb_aktifyn, 'Y') = 'Y'")
 
 	if startDate != "" && endDate != "" {
@@ -219,8 +219,9 @@ func CreateBDBHandler(c *gin.Context) {
 	// Pastikan kolom bdb_ket tersedia
 	database.Exec(`ALTER TABLE public.mkt_t_ebdb ADD COLUMN IF NOT EXISTS bdb_ket TEXT`)
 
-	// Resolve BDB_TujuanAgenID agar selalu berupa kode agen_id yang valid (bukan teks nama panjang)
+	// Resolve BDB_TujuanAgenID: prioritaskan kecocokan eksak nama cabang di BDB_TujuanNama, lalu BDB_TujuanAgenID
 	rawTujuanAgen := strings.TrimSpace(req.BDB_TujuanAgenID)
+	rawTujuanNama := strings.TrimSpace(req.BDB_TujuanNama)
 	resolvedTujuanAgenID := rawTujuanAgen
 	var matchedAgen struct {
 		AgenID   string `gorm:"column:agen_id"`
@@ -229,13 +230,18 @@ func CreateBDBHandler(c *gin.Context) {
 	database.Raw(`
 		SELECT TRIM(agen_id::varchar) AS agen_id, TRIM(COALESCE(agen_nama, '')) AS agen_nama
 		FROM public.glb_m_agen
-		WHERE TRIM(agen_id::varchar) = TRIM(?)
+		WHERE UPPER(TRIM(agen_nama)) = UPPER(TRIM(?))
+		   OR TRIM(agen_id::varchar) = TRIM(?)
 		   OR TRIM(COALESCE(agen_kode::varchar, '')) = TRIM(?)
 		   OR UPPER(TRIM(agen_nama)) = UPPER(TRIM(?))
-		   OR UPPER(TRIM(agen_nama)) LIKE UPPER(?)
-		ORDER BY CASE WHEN UPPER(TRIM(agen_nama)) = UPPER(TRIM(?)) THEN 0 ELSE 1 END
+		ORDER BY 
+			CASE 
+				WHEN UPPER(TRIM(agen_nama)) = UPPER(TRIM(?)) THEN 0
+				WHEN TRIM(agen_id::varchar) = TRIM(?) THEN 1
+				ELSE 2 
+			END
 		LIMIT 1
-	`, rawTujuanAgen, rawTujuanAgen, rawTujuanAgen, "%"+rawTujuanAgen+"%", rawTujuanAgen).Scan(&matchedAgen)
+	`, rawTujuanNama, rawTujuanAgen, rawTujuanAgen, rawTujuanAgen, rawTujuanNama, rawTujuanAgen).Scan(&matchedAgen)
 
 	if matchedAgen.AgenID != "" {
 		resolvedTujuanAgenID = matchedAgen.AgenID
@@ -301,6 +307,7 @@ func UpdateBDBHandler(c *gin.Context) {
 	}
 
 	rawTujuanAgen := strings.TrimSpace(req.BDB_TujuanAgenID)
+	rawTujuanNama := strings.TrimSpace(req.BDB_TujuanNama)
 	resolvedTujuanAgenID := rawTujuanAgen
 	var matchedAgen struct {
 		AgenID   string `gorm:"column:agen_id"`
@@ -309,13 +316,18 @@ func UpdateBDBHandler(c *gin.Context) {
 	database.Raw(`
 		SELECT TRIM(agen_id::varchar) AS agen_id, TRIM(COALESCE(agen_nama, '')) AS agen_nama
 		FROM public.glb_m_agen
-		WHERE TRIM(agen_id::varchar) = TRIM(?)
+		WHERE UPPER(TRIM(agen_nama)) = UPPER(TRIM(?))
+		   OR TRIM(agen_id::varchar) = TRIM(?)
 		   OR TRIM(COALESCE(agen_kode::varchar, '')) = TRIM(?)
 		   OR UPPER(TRIM(agen_nama)) = UPPER(TRIM(?))
-		   OR UPPER(TRIM(agen_nama)) LIKE UPPER(?)
-		ORDER BY CASE WHEN UPPER(TRIM(agen_nama)) = UPPER(TRIM(?)) THEN 0 ELSE 1 END
+		ORDER BY 
+			CASE 
+				WHEN UPPER(TRIM(agen_nama)) = UPPER(TRIM(?)) THEN 0
+				WHEN TRIM(agen_id::varchar) = TRIM(?) THEN 1
+				ELSE 2 
+			END
 		LIMIT 1
-	`, rawTujuanAgen, rawTujuanAgen, rawTujuanAgen, "%"+rawTujuanAgen+"%", rawTujuanAgen).Scan(&matchedAgen)
+	`, rawTujuanNama, rawTujuanAgen, rawTujuanAgen, rawTujuanAgen, rawTujuanNama, rawTujuanAgen).Scan(&matchedAgen)
 
 	if matchedAgen.AgenID != "" {
 		resolvedTujuanAgenID = matchedAgen.AgenID
