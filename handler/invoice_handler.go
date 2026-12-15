@@ -387,13 +387,7 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 			COALESCE(e.bttt_jenisharga::varchar, '2') AS bttt_jenisharga,
 			TRIM(COALESCE(NULLIF(e.bttt_pembayaran::varchar, ''), e.bttt_jenisharga::varchar, '0')) AS bttt_pembayaran,
 			COALESCE(
-				NULLIF(
-					CASE 
-						WHEN TRIM(COALESCE(e.bttt_nosuratjalan::varchar, '')) ~ '^\d{3}(JC|SP|LSPB)' THEN ''
-						ELSE TRIM(COALESCE(e.bttt_nosuratjalan::varchar, ''))
-					END,
-					''
-				),
+				NULLIF(NULLIF(TRIM(COALESCE(e.bttt_nosuratjalan::varchar, '')), ''), '-'),
 				(
 					SELECT STRING_AGG(DISTINCT TRIM(l.dn_od_sj), ', ' ORDER BY TRIM(l.dn_od_sj))
 					FROM public.opr_t_transportlspb l
@@ -500,13 +494,7 @@ func GetUnbilledBTTHandler(c *gin.Context) {
 			COALESCE(e.bttt_tujuannama::varchar, '') AS bttt_tujuannama,
 			COALESCE(e.bttt_tujuankota::varchar, '') AS bttt_tujuankota,
 			COALESCE(
-				NULLIF(
-					CASE 
-						WHEN TRIM(COALESCE(e.bttt_nosuratjalan::varchar, '')) ~ '^\d{3}(JC|SP|LSPB)' THEN ''
-						ELSE TRIM(COALESCE(e.bttt_nosuratjalan::varchar, ''))
-					END,
-					''
-				),
+				NULLIF(NULLIF(TRIM(COALESCE(e.bttt_nosuratjalan::varchar, '')), ''), '-'),
 				(
 					SELECT STRING_AGG(DISTINCT TRIM(l.dn_od_sj), ', ' ORDER BY TRIM(l.dn_od_sj))
 					FROM public.opr_t_transportlspb l
