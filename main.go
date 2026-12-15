@@ -292,6 +292,7 @@ func main() {
 			authorized.DELETE("/operasional/laporan-lspb/delete/:nodo", handler.DeleteLSPB)
 
 			authorized.GET("/operasional/laporan-lspb-v2/list", handler.GetLSPBV2ReportList)
+			authorized.POST("/operasional/laporan-lspb-v2/detail-save", handler.SaveLSPBV2CargoDetail)
 			authorized.GET("/operasional/laporan-barang-turun/detail", handler.GetLaporanBarangTurunDetail)
 			authorized.GET("/operasional/laporan-barang-turun/rekap", handler.GetLaporanBarangTurunRekap)
 			authorized.GET("/operasional/laporan-btt-belum-kembali/detail", handler.GetBTTBelumKembaliDetail)

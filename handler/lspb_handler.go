@@ -28,12 +28,13 @@ func GetLSPBCustomers(c *gin.Context) {
 
 	var customers []map[string]interface{}
 	err := database.Raw(`
-		SELECT DISTINCT TRIM(cust_id) AS cust_id, TRIM(cust_name) AS cust_name
+		SELECT TRIM(cust_id) AS cust_id, TRIM(cust_name) AS cust_name
 		FROM public.mkt_m_customer
-		WHERE UPPER(COALESCE(cust_aktifyn, 'Y')) = 'Y'
-		  AND TRIM(cust_id) LIKE '001%'
-		  AND TRIM(COALESCE(cust_name, '')) <> ''
-		ORDER BY TRIM(cust_name) ASC
+		WHERE cust_aktifyn = 'Y'
+		  AND cust_id LIKE '001%'
+		  AND cust_name IS NOT NULL
+		  AND cust_name <> ''
+		ORDER BY cust_name ASC
 	`).Scan(&customers).Error
 
 	if err != nil {
