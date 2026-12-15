@@ -160,6 +160,8 @@ func GetAvailableSJ(c *gin.Context) {
 		Joins("LEFT JOIN public.mkt_m_customer cu ON TRIM(cu.cust_id::text) = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))").
 		Where("(t.spb_id IS NULL OR TRIM(t.spb_id) = '' OR UPPER(TRIM(t.spb_id)) = 'NULL')").
 		Where("t.dn_od_sj IS NOT NULL AND TRIM(t.dn_od_sj) <> ''").
+		Where("t.tanggal_diterima IS NOT NULL AND TRIM(t.tanggal_diterima::text) NOT IN ('', '-', 'NULL', 'null')").
+		Where("t.nama_penerima IS NOT NULL AND TRIM(t.nama_penerima) NOT IN ('', '-', 'NULL', 'null')").
 		Where(`NOT EXISTS (
 			SELECT 1 
 			FROM public.mkt_t_kembalisj_d d
@@ -390,6 +392,30 @@ func CreateKembaliSJ(c *gin.Context) {
 		}
 
 		// Bersihkan jika ada sisa record lama yang sudah tidak aktif/yatim agar tidak kena pkey duplicate
+		// Validasi kelengkapan Tanggal Diterima & Nama Penerima di LSPB
+		var cekPOD struct {
+			TglDiterima  string `gorm:"column:tgl_diterima"`
+			NamaPenerima string `gorm:"column:nama_penerima"`
+		}
+		tx.Raw(`
+			SELECT 
+				COALESCE(NULLIF(TRIM(tanggal_diterima::text), ''), '') AS tgl_diterima,
+				COALESCE(NULLIF(TRIM(nama_penerima), ''), '') AS nama_penerima
+			FROM public.opr_t_transportlspb
+			WHERE TRIM(dn_od_sj) = ?
+			LIMIT 1
+		`, noSJ).Scan(&cekPOD)
+
+		if cekPOD.TglDiterima == "" || cekPOD.TglDiterima == "-" || cekPOD.NamaPenerima == "" || cekPOD.NamaPenerima == "-" {
+			tx.Rollback()
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": fmt.Sprintf("No. Surat Jalan %s belum bisa dikembalikan karena Tanggal Diterima dan Nama Penerima belum lengkap!", noSJ),
+			})
+			return
+		}
+
+		// Bersihkan jika ada sisa record lama yang sudah tidak aktif/yatim agar tidak kena pkey duplicate
 		tx.Exec(`DELETE FROM public.mkt_t_kembalisj_d WHERE TRIM(mkt_t_kembalisj_nosj) = ?`, noSJ)
 
 		insertD := `
@@ -398,6 +424,7 @@ func CreateKembaliSJ(c *gin.Context) {
 			VALUES 
 				(?, ?, ?)
 		`
+
 		if err := tx.Exec(insertD, keID, noSJ, noBTT).Error; err != nil {
 			tx.Rollback()
 			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal simpan detail SJ: " + err.Error()})
