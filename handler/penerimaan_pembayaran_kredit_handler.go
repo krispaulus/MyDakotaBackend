@@ -782,6 +782,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 							OR TRIM(UPPER(COALESCE(rh.trecth_custname, ''))) = TRIM(UPPER(COALESCE(h.artih_custname, '')))
 						  )
 						  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
+						  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
 					), 0),
 					COALESCE((
 						SELECT SUM(rc.trectddd_bayar)
