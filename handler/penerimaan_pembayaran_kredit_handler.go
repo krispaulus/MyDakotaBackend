@@ -51,6 +51,10 @@ type PenerimaanPembayaranHubItem struct {
 type PenerimaanPembayaranInvoiceItem struct {
 	NoFPUM     string  `json:"trectdd_nofpum" gorm:"column:trectdd_nofpum"`
 	TglJT      string  `json:"trectdd_tgljt" gorm:"column:trectdd_tgljt"`
+	DPP        float64 `json:"artih_dpp" gorm:"column:artih_dpp"`
+	PPN        float64 `json:"artih_ppn" gorm:"column:artih_ppn"`
+	HargaJual  float64 `json:"harga_jual" gorm:"column:harga_jual"`
+	Total      float64 `json:"artih_total" gorm:"column:artih_total"`
 	Jumlah     float64 `json:"trectdd_jumlah" gorm:"column:trectdd_jumlah"`
 	Keterangan string  `json:"trectdd_keterangan" gorm:"column:trectdd_keterangan"`
 }
@@ -205,15 +209,51 @@ func GetPenerimaanPembayaranKreditDetailHandler(c *gin.Context) {
 	`, noReceipt).Scan(&payments)
 
 	// 2. Query Detail Invoice dari tabel art_t_receiptdd
+	// 2. Query Detail Invoice dari tabel art_t_receiptdd + JOIN art_t_invoiceh untuk Harga Jual (DPP), PPN, dan Piutang Usaha
 	invoices := make([]PenerimaanPembayaranInvoiceItem, 0)
 	database.Raw(`
 		SELECT 
-			TRIM(trectdd_nofpum) AS trectdd_nofpum,
-			COALESCE(TO_CHAR(trectdd_tgljt, 'YYYY-MM-DD'), '') AS trectdd_tgljt,
-			COALESCE(trectdd_jumlah, 0) AS trectdd_jumlah,
+			TRIM(dd.trectdd_nofpum) AS trectdd_nofpum,
+			COALESCE(TO_CHAR(COALESCE(inv.artih_tanggal, dd.trectdd_tgljt), 'YYYY-MM-DD'), '') AS trectdd_tgljt,
+			COALESCE(inv.harga_jual, ROUND(COALESCE(dd.trectdd_jumlah, 0) / 1.011, 2)) AS artih_dpp,
+			COALESCE(inv.ppn_val, ROUND(COALESCE(dd.trectdd_jumlah, 0) - (COALESCE(dd.trectdd_jumlah, 0) / 1.011), 2)) AS artih_ppn,
+			COALESCE(inv.harga_jual, ROUND(COALESCE(dd.trectdd_jumlah, 0) / 1.011, 2)) AS harga_jual,
+			COALESCE(inv.piutang_usaha, dd.trectdd_jumlah, 0) AS artih_total,
+			COALESCE(dd.trectdd_jumlah, 0) AS trectdd_jumlah,
 			'' AS trectdd_keterangan
-		FROM public.art_t_receiptdd
-		WHERE TRIM(trectdd_trectdtrecthno) = TRIM(?)
+		FROM public.art_t_receiptdd dd
+		LEFT JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
+		LEFT JOIN LATERAL (
+			SELECT
+				h.artih_tanggal,
+				CASE
+					WHEN COALESCE(h.artih_dpp, 0) > 0 THEN COALESCE(h.artih_dpp, 0)
+					ELSE ROUND(COALESCE(h.artih_total, 0) / 1.011, 2)
+				END AS harga_jual,
+				CASE
+					WHEN COALESCE(h.artih_ppn, 0) > 0 THEN COALESCE(h.artih_ppn, 0)
+					ELSE ROUND(COALESCE(h.artih_total, 0) - (COALESCE(h.artih_total, 0) / 1.011), 2)
+				END AS ppn_val,
+				CASE
+					WHEN COALESCE(h.artih_dpp, 0) > 100 AND COALESCE(h.artih_ppn, 0) > 0
+						 AND ABS(COALESCE(h.artih_total, 0) - COALESCE(h.artih_dpp, 0)) <= 1
+					THEN COALESCE(h.artih_dpp, 0) + COALESCE(h.artih_ppn, 0)
+					ELSE COALESCE(h.artih_total, 0)
+				END AS piutang_usaha
+			FROM public.art_t_invoiceh h
+			WHERE COALESCE(TRIM(h.artih_delete), 'N') <> 'Y'
+			  AND (
+				TRIM(UPPER(COALESCE(h.artih_nokw, ''))) = TRIM(UPPER(dd.trectdd_nofpum))
+				OR TRIM(UPPER(COALESCE(h.artih_id, ''))) = TRIM(UPPER(dd.trectdd_nofpum))
+			  )
+			  AND (
+				TRIM(LOWER(COALESCE(h.artih_custid, ''))) = TRIM(LOWER(COALESCE(rh.trecth_custid, '')))
+				OR TRIM(UPPER(COALESCE(h.artih_custname, ''))) = TRIM(UPPER(COALESCE(rh.trecth_custname, '')))
+			  )
+			ORDER BY h.artih_tanggal DESC
+			LIMIT 1
+		) inv ON TRUE
+		WHERE TRIM(dd.trectdd_trectdtrecthno) = TRIM(?)
 	`, noReceipt).Scan(&invoices)
 
 	// 3. Query Kurang / Lebih Bayar dari tabel art_t_hubrectd
@@ -647,6 +687,7 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 		NoInvoice     string    `json:"no_invoice"`
 		Tanggal       time.Time `json:"tanggal"`
 		TanggalStr    string    `json:"tanggal_str"`
+		HargaJual     float64   `json:"harga_jual"`
 		JumlahTagihan float64   `json:"jumlah_tagihan"`
 		DPP           float64   `json:"dpp"`
 		PPN           float64   `json:"ppn"`
@@ -712,13 +753,17 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 			h.fmt_fp AS no_invoice,
 			h.artih_tanggal AS tanggal,
 			CASE 
-				WHEN COALESCE(h.artih_dpp, 0) > 100 THEN h.artih_dpp
+				WHEN COALESCE(h.artih_dpp, 0) > 0 THEN h.artih_dpp
 				ELSE ROUND(h.true_total / 1.011, 2)
 			END AS dpp,
 			CASE 
-				WHEN COALESCE(h.artih_ppn, 0) > 10 THEN h.artih_ppn
+				WHEN COALESCE(h.artih_ppn, 0) > 0 THEN h.artih_ppn
 				ELSE ROUND(h.true_total - (h.true_total / 1.011), 2)
 			END AS ppn,
+			CASE 
+				WHEN COALESCE(h.artih_dpp, 0) > 0 THEN h.artih_dpp
+				ELSE ROUND(h.true_total / 1.011, 2)
+			END AS harga_jual,
 			GREATEST(
 				h.true_total - GREATEST(
 					-- Hitung seluruh pembayaran di art_t_receiptdd (baik masih DRAFT maupun sudah POSTED, selama tidak batal)
@@ -810,6 +855,12 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 		list[i].JumlahTagihan = bulatkanRupiah(list[i].JumlahTagihan)
 		list[i].DPP = bulatkanRupiah(list[i].DPP)
 		list[i].PPN = bulatkanRupiah(list[i].PPN)
+		// Jika pembayaran sebelumnya parsial, hitung proporsi sisa Harga Jual; jika belum dibayar sama sekali, pakai DPP penuh
+		if list[i].JumlahTagihan < bulatkanRupiah(list[i].DPP+list[i].PPN) {
+			list[i].HargaJual = bulatkanRupiah(list[i].JumlahTagihan / 1.011)
+		} else {
+			list[i].HargaJual = list[i].DPP
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
