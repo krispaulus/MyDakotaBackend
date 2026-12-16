@@ -1337,7 +1337,7 @@ func UnpostingInvoiceHandler(c *gin.Context) {
 			artih_updatetime = NOW() 
 		WHERE TRIM(LOWER(artih_id)) = TRIM(LOWER(?))
 	`
-	if err := tx.Exec(updateSQL, fmt.Sprintf("%v", userID), invoiceID).Error; err != nil {
+	if err := tx.Exec(updateSQL, fmt.Sprintf("%v", userID), inv.ARTIHID).Error; err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update status invoice: " + err.Error()})
 		return
@@ -1389,12 +1389,15 @@ func PostingInvoiceHandler(c *gin.Context) {
 		CabangCode    string    `gorm:"column:cabang_code"`
 	}
 
-	cleanSearchID := invoiceID
-	if strings.Contains(cleanSearchID, "/FP") {
-		digits := regexp.MustCompile(`\D`).ReplaceAllString(cleanSearchID, "")
-		if len(digits) >= 7 {
-			cleanSearchID = digits[:7]
-		}
+	// Konversi dua arah antara format /FP (0060015/12/2026/FP) dan 11-digit (00612260015)
+	altSearchID := invoiceID
+	digitsOnly := regexp.MustCompile(`\D`).ReplaceAllString(invoiceID, "")
+	if strings.Contains(strings.ToUpper(invoiceID), "/FP") && len(digitsOnly) >= 13 {
+		// 0060015/12/2026/FP -> 00612260015
+		altSearchID = fmt.Sprintf("%s%s%s%s", digitsOnly[:3], digitsOnly[7:9], digitsOnly[11:13], digitsOnly[3:7])
+	} else if len(digitsOnly) == 11 {
+		// 00612260015 -> 0060015/12/2026/FP
+		altSearchID = fmt.Sprintf("%s%s/%s/20%s/FP", digitsOnly[:3], digitsOnly[7:11], digitsOnly[3:5], digitsOnly[5:7])
 	}
 
 	err := database.Table("public.art_t_invoiceh").
@@ -1408,8 +1411,12 @@ func PostingInvoiceHandler(c *gin.Context) {
 			COALESCE(artih_nokw, '') AS artih_nokw,
 			LPAD(LEFT(artih_id, 3), 3, '0') AS cabang_code
 		`).
-		Where("TRIM(LOWER(artih_id)) = TRIM(LOWER(?)) OR TRIM(LOWER(artih_nokw)) = TRIM(LOWER(?)) OR artih_id ILIKE ?",
-			invoiceID, invoiceID, "%"+cleanSearchID+"%").
+		Where(`COALESCE(artih_delete, 'N') <> 'Y' AND (
+			TRIM(LOWER(artih_id)) = TRIM(LOWER(?))
+			OR TRIM(LOWER(artih_id)) = TRIM(LOWER(?))
+			OR TRIM(LOWER(artih_nokw)) = TRIM(LOWER(?))
+		)`, invoiceID, altSearchID, invoiceID).
+		Order(gorm.Expr("CASE WHEN TRIM(LOWER(artih_id)) = TRIM(LOWER(?)) THEN 1 ELSE 2 END, artih_tanggal DESC", invoiceID)).
 		Take(&invHeader).Error
 
 	if err != nil {
@@ -1594,11 +1601,14 @@ func PostingInvoiceHandler(c *gin.Context) {
 		}
 	}
 
-	fktPajakFinal := generateNextFakturPajakNo(tx, invHeader.ArtihFktPajak)
+	fktPajakFinal := strings.TrimSpace(invHeader.ArtihFktPajak)
+	if fktPajakFinal == "" || fktPajakFinal == "010." || fktPajakFinal == "010" || fktPajakFinal == "-" {
+		fktPajakFinal = generateNextFakturPajakNo(tx, invHeader.ArtihFktPajak)
+	}
 
 	// 7. Update Status Invoice di art_t_invoiceh
-	if err := tx.Table("public.art_t_invoiceh").
-		Where("TRIM(LOWER(artih_id)) = TRIM(LOWER(?))", realInvoiceID).
+	updRes := tx.Table("public.art_t_invoiceh").
+		Where("COALESCE(artih_delete, 'N') <> 'Y' AND (TRIM(LOWER(artih_id)) = TRIM(LOWER(?)) OR TRIM(LOWER(artih_id)) = TRIM(LOWER(?)))", realInvoiceID, altSearchID).
 		Updates(map[string]interface{}{
 			"artih_postingyn":  "Y",
 			"artih_journalid":  noJurnalResmi,
@@ -1608,9 +1618,15 @@ func PostingInvoiceHandler(c *gin.Context) {
 			"artih_total":      totalDebetPiutang,
 			"artih_updateid":   username,
 			"artih_updatetime": time.Now(),
-		}).Error; err != nil {
+		})
+	if updRes.Error != nil {
 		tx.Rollback()
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update status invoice: " + err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update status invoice: " + updRes.Error.Error()})
+		return
+	}
+	if updRes.RowsAffected == 0 {
+		tx.Rollback()
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Header invoice tidak terupdate di database (" + realInvoiceID + ")"})
 		return
 	}
 
