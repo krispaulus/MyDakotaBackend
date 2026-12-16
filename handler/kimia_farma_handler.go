@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
 	"dakotagroup/business-insight-be/db"
 	"fmt"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 )
@@ -47,13 +49,42 @@ func UploadKimiaFarmaCSVHandler(c *gin.Context) {
 	}
 	defer file.Close()
 
-	// Baca baris per baris agar aman terhadap petik ganda (") tunggal di kolom alamat
+	// Helper konversi karakter Windows-1252 / ANSI (seperti en-dash 0x96) ke UTF-8 valid
+	sanitizeUTF8Line := func(raw []byte) string {
+		if utf8.Valid(raw) {
+			return strings.TrimSpace(string(raw))
+		}
+		var buf bytes.Buffer
+		for _, b := range raw {
+			switch b {
+			case 0x91, 0x92:
+				buf.WriteRune('\'')
+			case 0x93, 0x94:
+				buf.WriteRune('"')
+			case 0x96, 0x97:
+				buf.WriteRune('-')
+			case 0x85:
+				buf.WriteString("...")
+			case 0xA0:
+				buf.WriteRune(' ')
+			default:
+				if b < 0x80 {
+					buf.WriteByte(b)
+				} else {
+					buf.WriteRune(rune(b))
+				}
+			}
+		}
+		return strings.TrimSpace(buf.String())
+	}
+
+	// Baca baris per baris agar aman terhadap petik ganda (") tunggal dan karakter non-UTF8
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 
 	var lines []string
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		line := sanitizeUTF8Line(scanner.Bytes())
 		if line != "" {
 			lines = append(lines, line)
 		}
