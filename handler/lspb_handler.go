@@ -60,6 +60,7 @@ func GetLSPBReportList(c *gin.Context) {
 
 	tglAwal := strings.TrimSpace(c.Query("tgla"))
 	tglAkhir := strings.TrimSpace(c.Query("tgle"))
+	bypassTanggal := strings.EqualFold(strings.TrimSpace(c.Query("bypass_tanggal")), "Y") || strings.EqualFold(strings.TrimSpace(c.Query("bypass_tanggal")), "true")
 	customer := strings.TrimSpace(c.Query("customer"))
 	nobtt := strings.TrimSpace(c.Query("nobtt"))
 	spb := strings.TrimSpace(c.Query("spb"))
@@ -73,8 +74,8 @@ func GetLSPBReportList(c *gin.Context) {
 	var baseConditions []string
 	var args []interface{}
 
-	// Filter tanggal ramah index: cek rentang e.bttt_tanggal atau t.tanggal_handover
-	if tglAwal != "" && tglAkhir != "" {
+	// Filter tanggal hanya dijalankan jika Bypass Filter Tanggal tidak dicentang
+	if !bypassTanggal && tglAwal != "" && tglAkhir != "" {
 		baseConditions = append(baseConditions, `
 			(
 				(e.bttt_tanggal >= ?::timestamp AND e.bttt_tanggal < (?::date + INTERVAL '1 day'))
@@ -141,7 +142,21 @@ func GetLSPBReportList(c *gin.Context) {
 						ELSE NULL
 					END
 				) AS dt_handover,
-				COALESCE(NULLIF(TRIM(t.pickupfrom), ''), '') AS pickup_from,
+				COALESCE(
+					NULLIF(TRIM(t.pickupfrom), ''),
+					(
+						SELECT NULLIF(TRIM(t_hist.pickupfrom), '')
+						FROM public.opr_t_transportlspb t_hist
+						WHERE TRIM(COALESCE(t_hist.customerid, '')) = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))
+							AND NULLIF(TRIM(t_hist.pickupfrom), '') IS NOT NULL
+						  AND UPPER(TRIM(t_hist.pickupfrom)) NOT LIKE 'CGK%%'
+						ORDER BY t_hist.tanggal_handover DESC NULLS LAST
+						LIMIT 1
+					),
+					NULLIF(TRIM(k_asal.kota_nama), ''),
+					NULLIF(TRIM(a.agen_kota), ''),
+					''
+				) AS pickup_from,
 				COALESCE(NULLIF(TRIM(e.bttt_tujuannama), ''), '-') AS bttt_tujuannama,
 				COALESCE(NULLIF(TRIM(e.bttt_tujuankota), ''), '-') AS bttt_tujuan_kota,
 				COALESCE(NULLIF(TRIM(e.bttt_asalkota), ''), 'BEKASI') AS bttt_asal_kota,
@@ -189,6 +204,8 @@ func GetLSPBReportList(c *gin.Context) {
 			LEFT JOIN public.mkt_t_econote e ON e.bttt_id = t.nomorbtt
 			LEFT JOIN public.mkt_m_service s ON s.serv_id::text = COALESCE(e.bttt_servid::text, '')
 			LEFT JOIN public.mkt_m_customer m ON m.cust_id = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))
+			LEFT JOIN public.glb_m_kota k_asal ON TRIM(k_asal.kota_id::text) = COALESCE(NULLIF(TRIM(e.bttt_asalkota), ''), TRIM(m.cust_kotaid))
+			LEFT JOIN public.glb_m_agen a ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(e.bttt_asalagenid, '')), 3, '0')
 			LEFT JOIN public.opr_t_transportlspbwithcarinoutanddatetime c ON c.nodo = t.dn_od_sj
 			WHERE t.dn_od_sj IS NOT NULL AND t.dn_od_sj <> ''
 			%s
@@ -416,6 +433,9 @@ func GetLSPBReportList(c *gin.Context) {
 	}
 
 	queryStr += ` ORDER BY dt_handover DESC NULLS LAST, dn_od_sj ASC `
+	if bypassTanggal {
+		queryStr += ` LIMIT 500 `
+	}
 
 	var results []map[string]interface{}
 	if err := database.Raw(queryStr, args...).Scan(&results).Error; err != nil {

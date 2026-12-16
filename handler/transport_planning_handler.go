@@ -50,6 +50,9 @@ type TransportPlanningGroupedRow struct {
 
 	StorageCode  string `json:"storage_code"`
 	KetDOKembali string `json:"ket_do_kembali"`
+	PickupFrom   string `json:"pickup_from"`
+
+	// Field Tambahan Khusus PREVIEW 2
 
 	// Field Tambahan Khusus PREVIEW 2
 	SumberHarga  string  `json:"sumber_harga"` // "TARIF MASTER", "HARGA CSV", "TIDAK ADA"
@@ -296,6 +299,7 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 		"is_multidrop":    24,
 		"kode_packing":    25,
 		"kodegroupcarter": 26,
+		"pickup_from":     27,
 	}
 
 	getCol := func(rec []string, key string) string {
@@ -364,6 +368,8 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 					colIdx["kode_packing"] = idx
 				case "kodegroupcarter":
 					colIdx["kodegroupcarter"] = idx
+				case "pickup from", "pickupfrom", "pickup_from":
+					colIdx["pickup_from"] = idx
 				}
 			}
 			continue
@@ -420,6 +426,7 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 		}
 		kodePacking := getCol(record, "kode_packing")
 		kodeGroupCarter := getCol(record, "kodegroupcarter")
+		pickupFrom := strings.ToUpper(getCol(record, "pickup_from"))
 		//end
 
 		if len(record) < 14 {
@@ -635,6 +642,7 @@ func ParseTransportPlanningCSV(c *gin.Context) {
 				Keterangan:      keterangan,
 				StorageCode:     storageCode,
 				KetDOKembali:    ketDOKembaliAtas,
+				PickupFrom:      pickupFrom,
 				KodeGroupCarter: kodeGroupCarter,
 				DNList:          dn,
 				IsiKiriman:      isiKiriman,
@@ -1331,8 +1339,35 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 		}
 	}()
 
+	// Ambil info agen asal sekali sebelum loop untuk cetak resi & fallback pickupfrom
+	var agenInfo struct {
+		AgenNama   string `gorm:"column:agen_nama"`
+		AgenAlamat string `gorm:"column:agen_alamat"`
+		AgenKota   string `gorm:"column:agen_kota"`
+		AgenTelp   string `gorm:"column:agen_telp"`
+	}
+	database.Raw(`
+		SELECT
+			COALESCE(NULLIF(TRIM(agen_nama), ''), 'DLI PUSAT') AS agen_nama,
+			COALESCE(NULLIF(TRIM(agen_alamat), ''), '') AS agen_alamat,
+			COALESCE(NULLIF(TRIM(agen_kota), ''), '') AS agen_kota,
+			COALESCE(NULLIF(TRIM(CONCAT_WS(' / ',
+				NULLIF(TRIM(COALESCE(to_jsonb(a)->>'agen_phone1', to_jsonb(a)->>'agen_telp1', to_jsonb(a)->>'agen_telp', '')), ''),
+				NULLIF(TRIM(COALESCE(to_jsonb(a)->>'agen_phone2', to_jsonb(a)->>'agen_telp2', '')), '')
+			)), ''), '') AS agen_telp
+		FROM public.glb_m_agen a
+		WHERE LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')
+		LIMIT 1
+	`, agenID).Scan(&agenInfo)
+
+	defaultPickupFrom := strings.ToUpper(strings.TrimSpace(agenInfo.AgenKota))
+	if defaultPickupFrom == "" {
+		defaultPickupFrom = strings.ToUpper(strings.TrimSpace(agenInfo.AgenNama))
+	}
+
 	savedCount := 0
 	seqPerPrefix := make(map[string]int) // Menyimpan counter urutan BTT per bulan/tahun (misal "001112026C")
+
 	var createdBTTs []map[string]interface{}
 
 	for _, r := range req.Rows {
@@ -1511,10 +1546,15 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 					return
 				}
 
+				rowPickupFrom := strings.ToUpper(strings.TrimSpace(r.PickupFrom))
+				if rowPickupFrom == "" {
+					rowPickupFrom = defaultPickupFrom
+				}
+
 				if errIns1 := tx.Exec(`
-					INSERT INTO public.opr_t_transportlspb (dn_od_sj, customerid, tanggal_handover, nomorbtt)
-					VALUES (?, ?, ?, ?)
-				`, cleanDN, cleanCustID, tglTrans, newBTTNo).Error; errIns1 != nil {
+					INSERT INTO public.opr_t_transportlspb (dn_od_sj, customerid, tanggal_handover, nomorbtt, pickupfrom)
+					VALUES (?, ?, ?, ?, ?)
+				`, cleanDN, cleanCustID, tglTrans, newBTTNo, rowPickupFrom).Error; errIns1 != nil {
 					tx.Rollback()
 					c.JSON(http.StatusInternalServerError, gin.H{
 						"status":  "error",
@@ -1536,27 +1576,6 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 				}
 			}
 		}
-
-		// Ambil info agen asal untuk keperluan cetak langsung
-		var agenInfo struct {
-			AgenNama   string `gorm:"column:agen_nama"`
-			AgenAlamat string `gorm:"column:agen_alamat"`
-			AgenKota   string `gorm:"column:agen_kota"`
-			AgenTelp   string `gorm:"column:agen_telp"`
-		}
-		database.Raw(`
-			SELECT
-				COALESCE(NULLIF(TRIM(agen_nama), ''), 'DLI PUSAT') AS agen_nama,
-				COALESCE(NULLIF(TRIM(agen_alamat), ''), '') AS agen_alamat,
-				COALESCE(NULLIF(TRIM(agen_kota), ''), '') AS agen_kota,
-				COALESCE(NULLIF(TRIM(CONCAT_WS(' / ',
-					NULLIF(TRIM(COALESCE(to_jsonb(a)->>'agen_phone1', to_jsonb(a)->>'agen_telp1', to_jsonb(a)->>'agen_telp', '')), ''),
-					NULLIF(TRIM(COALESCE(to_jsonb(a)->>'agen_phone2', to_jsonb(a)->>'agen_telp2', '')), '')
-				)), ''), '') AS agen_telp
-			FROM public.glb_m_agen a
-			WHERE LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')
-			LIMIT 1
-		`, agenID).Scan(&agenInfo)
 
 		createdBTTs = append(createdBTTs, map[string]interface{}{
 			"id":                  newBTTNo,
