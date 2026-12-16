@@ -612,11 +612,15 @@ func main() {
 			authorized.GET("/gl/cashbank/bplk/detail", handler.GetBPLKDetailHandler)
 			authorized.POST("/gl/cashbank/bplk/proses-uang-muka", handler.ProsesUangMukaBPLKHandler)
 			authorized.GET("/gl/cashbank/bplk/realisasi", handler.GetBPLKRealisasiHandler)
+
 			authorized.POST("/gl/cashbank/bplk/simpan-komisi", handler.SimpanKomisiBPLKHandler)
+			authorized.POST("/gl/cashbank/bplk/hapus-komisi", handler.HapusKomisiBPLKHandler)
+			authorized.POST("/gl/cashbank/bplk/realisasi/save-item", handler.SaveRincianRealisasiBPLKHandler)
 			authorized.POST("/gl/cashbank/bplk/posting-komisi", handler.PostingKomisiBPLKHandler)
 			authorized.POST("/gl/cashbank/bplk/unposting-komisi", handler.UnpostingKomisiBPLKHandler)
 			authorized.POST("/gl/cashbank/bplk/posting-realisasi", handler.PostingRealisasiBPLKHandler)
 			authorized.POST("/gl/cashbank/bplk/unposting-realisasi", handler.UnpostingRealisasiBPLKHandler)
+			authorized.GET("/gl/cashbank/bplk/komisi-suggestions", handler.GetKomisiSuggestionsHandler)
 
 			authorized.GET("/gl/pembayaran-vendor", handler.GetPembayaranVendorListHandler)
 			authorized.POST("/gl/pembayaran-vendor/create", handler.CreatePembayaranVendorHandler)

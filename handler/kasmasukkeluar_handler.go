@@ -103,6 +103,915 @@ type ItemBiayaModel struct {
 	ItemCAID string `json:"item_caid" gorm:"column:item_caid"`
 }
 
+//start ================================
+
+// =========================================================================
+// STRUCT TAMBAHAN UNTUK REALISASI BPLK LENGKAP
+// =========================================================================
+type BBMVoucherItem struct {
+	BBMID     string  `gorm:"column:bbm_id" json:"bbm_id"`
+	Tanggal   string  `gorm:"column:tanggal" json:"tanggal"`
+	VoucherID string  `gorm:"column:voucher_id" json:"voucher_id"`
+	Lokasi    string  `gorm:"column:lokasi" json:"lokasi"`
+	Kendaraan string  `gorm:"column:kendaraan" json:"kendaraan"`
+	Sopir1    string  `gorm:"column:sopir1" json:"sopir1"`
+	Sopir2    string  `gorm:"column:sopir2" json:"sopir2"`
+	JenisBBM  string  `gorm:"column:jenis_bbm" json:"jenis_bbm"`
+	Km        float64 `gorm:"column:km" json:"km"`
+	Isi       float64 `gorm:"column:isi" json:"isi"`
+	Harga     float64 `gorm:"column:harga" json:"harga"`
+}
+
+type KomisiBPLKItem struct {
+	No         string  `gorm:"column:no" json:"no"`
+	NoBTT      string  `gorm:"column:no_btt" json:"noBTT"`
+	Layanan    string  `gorm:"column:layanan" json:"layanan"`
+	BiayaKirim float64 `gorm:"column:biaya_kirim" json:"biayaKirim"`
+	Tarif      float64 `gorm:"column:tarif" json:"tarif"`
+	AsalKota   string  `gorm:"column:asalkota" json:"asalKota"`
+	TujuanKota string  `gorm:"column:tujuankota" json:"tujuanKota"`
+	BeratBTT   float64 `gorm:"column:beratkg" json:"beratBTT"`
+	Komisi     float64 `gorm:"column:komisi" json:"komisi"`
+	Source     string  `gorm:"column:source" json:"source"` // "AUTO" (SP/Loper) atau "MANUAL" (eKomisiTemp)
+}
+
+type RealisasiRincianItem struct {
+	ItemID    string  `gorm:"column:item_id" json:"item_id"`
+	ItemName  string  `gorm:"column:item_name" json:"item_name"`
+	Ket       string  `gorm:"column:ket" json:"ket"`
+	Nominal   float64 `gorm:"column:nominal" json:"nominal"`
+	NominalUM float64 `gorm:"column:nominal_um" json:"nominal_um"`
+	AccCode   string  `gorm:"column:acc_code" json:"acc_code"`
+}
+
+// Helper format jenis BBM sesuai ASP
+func mapJenisBBM(kode string) string {
+	switch strings.ToUpper(strings.TrimSpace(kode)) {
+	case "P":
+		return "Premium"
+	case "U":
+		return "Pertalite"
+	case "L":
+		return "Pertamax"
+	case "T":
+		return "Pertamax Turbo"
+	case "D":
+		return "Solar"
+	case "X":
+		return "Dexlite"
+	case "S":
+		return "Pertamina Dex"
+	default:
+		return "-"
+	}
+}
+
+// Helper cek provinsi Sumatera untuk Jasa Handling (sesuai IsSumatera_komisi di ASP)
+func isSumateraPropinsi(prop string) bool {
+	p := strings.ToUpper(strings.TrimSpace(prop))
+	return strings.Contains(p, "SUMATERA") ||
+		strings.Contains(p, "ACEH") ||
+		p == "RIAU" || p == "KEPULAUAN RIAU" ||
+		p == "JAMBI" || p == "BENGKULU" ||
+		p == "LAMPUNG" || strings.Contains(p, "BANGKA")
+}
+
+// Helper generate nomor jurnal format YYMM + 001 + TIPE + 5 digit urut
+func generateNoJurnalBPLK(tx *gorm.DB, tgl time.Time, tipe string) string {
+	prefix := fmt.Sprintf("%s001%s", tgl.Format("0601"), strings.ToUpper(tipe))
+	var lastNo string
+	tx.Table("public.gl_t_jurnalh").
+		Select("tjurh_no").
+		Where("tjurh_no LIKE ?", prefix+"%").
+		Order("tjurh_no DESC").
+		Limit(1).
+		Scan(&lastNo)
+
+	nextUrut := 1
+	if lastNo != "" && len(lastNo) >= len(prefix)+5 {
+		if num, err := strconv.Atoi(lastNo[len(prefix):]); err == nil {
+			nextUrut = num + 1
+		}
+	}
+	return fmt.Sprintf("%s%05d", prefix, nextUrut)
+}
+
+// =========================================================================
+// GET /api/gl/cashbank/bplk/realisasi?st=...
+// Menggabungkan: Uang Muka, Pengisian BBM, Komisi (SP + Loper + Manual),
+// Rincian Realisasi (Auto-reset ke UM jika total 0), dan Status Jurnal
+// =========================================================================
+func GetBPLKRealisasiHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+	stNumber := strings.TrimSpace(c.Query("st"))
+	if stNumber == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor Surat Tugas wajib diisi"})
+		return
+	}
+
+	// 1. Ambil info Surat Jalan (Kendaraan, Trayek, Tanggal Berangkat & Kembali)
+	var sjInfo struct {
+		SJHID        string `gorm:"column:sjh_id"`
+		KendID       string `gorm:"column:sjh_kendid"`
+		TrayekID     string `gorm:"column:sjh_trayekid"`
+		TglBerangkat string `gorm:"column:tgl_berangkat"`
+		TglKembali   string `gorm:"column:tgl_kembali"`
+		ApproveYN    string `gorm:"column:sjh_approve"`
+	}
+	errSJ := database.Raw(`
+		SELECT 
+			TRIM(sjh_id) AS sjh_id,
+			TRIM(COALESCE(sjh_kendid, '')) AS sjh_kendid,
+			TRIM(COALESCE(sjh_trayekid, '')) AS sjh_trayekid,
+			TO_CHAR(sjh_tanggal, 'YYYY-MM-DD') AS tgl_berangkat,
+			TO_CHAR(COALESCE(sjh_tanggalkembali, CURRENT_DATE), 'YYYY-MM-DD') AS tgl_kembali,
+			COALESCE(sjh_approve, 'N') AS sjh_approve
+		FROM public.opr_t_esuratjalan
+		WHERE UPPER(TRIM(sjh_id)) = UPPER(TRIM(?))
+		LIMIT 1
+	`, stNumber).Scan(&sjInfo).Error
+
+	if errSJ != nil || sjInfo.SJHID == "" {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data Surat Tugas tidak ditemukan!"})
+		return
+	}
+
+	// 2. Ambil Uang Muka dari Master Trayek BPLK (atau fallback ke CashBank yang sudah cair)
+	type UMItem struct {
+		ItemID   string  `gorm:"column:item_id" json:"item_id"`
+		ItemName string  `gorm:"column:item_name" json:"item_name"`
+		Nominal  float64 `gorm:"column:nominal" json:"nominal"`
+	}
+	var uangMukaList []UMItem
+	database.Raw(`
+		SELECT 
+			TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid)) AS item_id,
+			COALESCE(NULLIF(TRIM(b.bplk_nama), ''), NULLIF(TRIM(it.item_name), ''), 'Biaya Operasional') AS item_name,
+			COALESCE(tb.tri_nominal, 0) AS nominal
+		FROM public.opr_m_trayekbplk tb
+		LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(tb.tri_bplkid)
+		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id) = TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid))
+		WHERE TRIM(tb.tri_hid) = TRIM(?)
+		  AND UPPER(TRIM(COALESCE(tb.tri_umyn, 'Y'))) = 'Y'
+		ORDER BY tb.tri_umyn DESC, item_name ASC
+	`, sjInfo.TrayekID).Scan(&uangMukaList)
+
+	if len(uangMukaList) == 0 {
+		database.Raw(`
+			SELECT 
+				TRIM(cbd.cbd_itemid) AS item_id,
+				COALESCE(it.item_name, cbd.cbd_ket, 'Biaya Operasional') AS item_name,
+				SUM(COALESCE(cbd.cbd_quantity, 1) * COALESCE(cbd.cbd_hargasatuan, 0)) AS nominal
+			FROM public.opr_t_esuratjalancashbank sjc
+			JOIN public.gl_t_cashbank cb ON TRIM(cb.cb_id) = TRIM(sjc.sjc_cbid)
+			JOIN public.gl_t_cashbankdetil cbd ON TRIM(cbd.cbd_cbid) = TRIM(cb.cb_id)
+			LEFT JOIN public.gl_m_item it ON TRIM(it.item_id) = TRIM(cbd.cbd_itemid)
+			WHERE UPPER(TRIM(sjc.sjc_sjhid)) = UPPER(TRIM(?))
+			  AND COALESCE(cb.cb_aktifyn, 'Y') = 'Y'
+			GROUP BY cbd.cbd_itemid, it.item_name, cbd.cbd_ket
+			ORDER BY item_name ASC
+		`, stNumber).Scan(&uangMukaList)
+	}
+
+	if len(uangMukaList) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": "Template uang muka belum dibuat untuk Surat Tugas ini!",
+		})
+		return
+	}
+
+	// 3. Logika ASP: Jika total nominal realisasi = 0 dan ada template UM, reset & isi otomatis dari UM
+	var totalNomRealisasi float64
+	database.Table("public.opr_t_esuratjalanrealisasi").
+		Select("COALESCE(SUM(sjr_nominal), 0)").
+		Where("UPPER(TRIM(sjr_sjhid)) = UPPER(TRIM(?))", stNumber).
+		Scan(&totalNomRealisasi)
+
+	if totalNomRealisasi == 0 && len(uangMukaList) > 0 {
+		database.Exec(`DELETE FROM public.opr_t_esuratjalanrealisasi WHERE UPPER(TRIM(sjr_sjhid)) = UPPER(TRIM(?))`, stNumber)
+		for _, um := range uangMukaList {
+			database.Table("public.opr_t_esuratjalanrealisasi").Create(map[string]interface{}{
+				"sjr_sjhid":     sjInfo.SJHID,
+				"sjr_ket":       um.ItemName,
+				"sjr_bplkid":    um.ItemID,
+				"sjr_nominal":   um.Nominal, // Default disamakan dengan UM saat init awal
+				"sjr_bplkidum":  um.ItemID,
+				"sjr_nominalum": um.Nominal,
+			})
+		}
+	}
+
+	// Ambil Rincian Realisasi terbaru
+	// Bersihkan baris ringkasan UANG MUKA OPERASIONAL (A104010200) jika tercatat di tabel realisasi
+	database.Exec(`
+		DELETE FROM public.opr_t_esuratjalanrealisasi r
+		USING public.gl_m_item it
+		WHERE TRIM(it.item_id::varchar) = TRIM(r.sjr_bplkid::varchar)
+		  AND UPPER(TRIM(r.sjr_sjhid)) = UPPER(TRIM(?))
+		  AND (
+			UPPER(TRIM(COALESCE(it.item_name, ''))) LIKE '%UANG MUKA%'
+			OR TRIM(COALESCE(to_jsonb(it)->>'item_owncaid', to_jsonb(it)->>'item_caid', '')) = 'A104010200'
+		  )
+	`, stNumber)
+
+	// Ambil Rincian Realisasi terbaru (hanya komponen biaya, bukan akun Uang Muka)
+	var rincianRealisasi []RealisasiRincianItem
+	database.Raw(`
+		SELECT 
+			TRIM(r.sjr_bplkid) AS item_id,
+			COALESCE(it.item_name, r.sjr_ket, 'Biaya Operasional') AS item_name,
+			COALESCE(r.sjr_ket, it.item_name, '') AS ket,
+			COALESCE(r.sjr_nominal, 0) AS nominal,
+			COALESCE(r.sjr_nominalum, 0) AS nominal_um,
+			TRIM(COALESCE(
+				NULLIF(TRIM(to_jsonb(it)->>'item_owncaid'), ''),
+				NULLIF(TRIM(to_jsonb(it)->>'item_caid'), ''),
+				'E101040030'
+			)) AS acc_code
+		FROM public.opr_t_esuratjalanrealisasi r
+		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id::varchar) = TRIM(r.sjr_bplkid::varchar)
+		WHERE UPPER(TRIM(r.sjr_sjhid)) = UPPER(TRIM(?))
+		  AND UPPER(TRIM(COALESCE(it.item_name, r.sjr_ket, ''))) NOT LIKE '%UANG MUKA%'
+		  AND TRIM(COALESCE(to_jsonb(it)->>'item_owncaid', to_jsonb(it)->>'item_caid', '')) <> 'A104010200'
+		ORDER BY item_name ASC
+	`, stNumber).Scan(&rincianRealisasi)
+
+	// 4. Ambil Daftar Pengisian BBM (OPR_T_IsiBBM) yang terhubung ke Surat Tugas atau Kendaraan dalam rentang ST
+	var rawBBM []struct {
+		BBMID     string  `gorm:"column:bbm_id"`
+		Tanggal   string  `gorm:"column:tanggal"`
+		VoucherID string  `gorm:"column:bbm_voucherid"`
+		Lokasi    string  `gorm:"column:bbm_lokasipengisian"`
+		KendID    string  `gorm:"column:bbm_kendid"`
+		Nip1      string  `gorm:"column:bbm_nipsopir1"`
+		Nama1     string  `gorm:"column:namasopir1"`
+		Nip2      string  `gorm:"column:bbm_nipsopir2"`
+		Nama2     string  `gorm:"column:namasopir2"`
+		Jenis     string  `gorm:"column:bbm_jenis"`
+		Km        float64 `gorm:"column:bbm_km"`
+		Isi       float64 `gorm:"column:bbm_isi"`
+		Harga     float64 `gorm:"column:bbm_harga"`
+	}
+
+	database.Raw(`
+		SELECT 
+			TRIM(b.bbm_id) AS bbm_id,
+			TO_CHAR(b.bbm_date, 'DD/MM/YYYY') AS tanggal,
+			COALESCE(NULLIF(TRIM(b.bbm_voucherid), ''), '-') AS bbm_voucherid,
+			COALESCE(NULLIF(TRIM(b.bbm_lokasipengisian), ''), '-') AS bbm_lokasipengisian,
+			UPPER(TRIM(COALESCE(b.bbm_kendid, '-'))) AS bbm_kendid,
+			COALESCE(TRIM(b.bbm_nipsopir1), '') AS bbm_nipsopir1,
+			COALESCE(TRIM(k1.kry_nama), '') AS namasopir1,
+			COALESCE(TRIM(b.bbm_nipsopir2), '') AS bbm_nipsopir2,
+			COALESCE(TRIM(k2.kry_nama), '') AS namasopir2,
+			COALESCE(TRIM(b.bbm_jenis), 'D') AS bbm_jenis,
+			COALESCE(b.bbm_km, 0) AS bbm_km,
+			COALESCE(b.bbm_isi, 0) AS bbm_isi,
+			COALESCE(b.bbm_harga, 0) AS bbm_harga
+		FROM public.opr_t_isibbm b
+		LEFT JOIN public.hrd_m_karyawan k1 
+			ON TRIM(b.bbm_nipsopir1) <> '' AND TRIM(b.bbm_nipsopir1) = TRIM(k1.kry_nip)
+		LEFT JOIN public.hrd_m_karyawan k2 
+			ON TRIM(b.bbm_nipsopir2) <> '' AND TRIM(b.bbm_nipsopir2) = TRIM(k2.kry_nip)
+		WHERE COALESCE(TRIM(b.bbm_aktifyn), 'Y') = 'Y'
+		  AND (
+			-- Cocok langsung via kolom No. Surat Tugas di opr_t_isibbm
+			UPPER(TRIM(COALESCE(
+				NULLIF(to_jsonb(b)->>'bbm_nosurattugas', ''),
+				NULLIF(to_jsonb(b)->>'bbm_stsid', ''),
+				''
+			))) = UPPER(TRIM(?))
+			OR (
+				-- Fallback cocok via Nomor Kendaraan dalam rentang tanggal Surat Jalan
+				UPPER(REPLACE(TRIM(COALESCE(b.bbm_kendid, '')), ' ', '')) = UPPER(REPLACE(TRIM(?), ' ', ''))
+				AND b.bbm_date::date BETWEEN ?::date AND ?::date
+			)
+		  )
+		ORDER BY b.bbm_date ASC, b.bbm_time ASC, b.bbm_id ASC
+	`, sjInfo.SJHID, sjInfo.KendID, sjInfo.TglBerangkat, sjInfo.TglKembali).Scan(&rawBBM)
+
+	bbmList := make([]BBMVoucherItem, 0, len(rawBBM))
+	for _, b := range rawBBM {
+		s1 := "-"
+		if b.Nip1 != "" && b.Nama1 != "" {
+			s1 = fmt.Sprintf("(%s) %s", b.Nip1, b.Nama1)
+		}
+		s2 := "-"
+		if b.Nip2 != "" && b.Nama2 != "" {
+			s2 = fmt.Sprintf("(%s) %s", b.Nip2, b.Nama2)
+		}
+		bbmList = append(bbmList, BBMVoucherItem{
+			BBMID:     b.BBMID,
+			Tanggal:   b.Tanggal,
+			VoucherID: b.VoucherID,
+			Lokasi:    b.Lokasi,
+			Kendaraan: b.KendID,
+			Sopir1:    s1,
+			Sopir2:    s2,
+			JenisBBM:  mapJenisBBM(b.Jenis),
+			Km:        b.Km,
+			Isi:       b.Isi,
+			Harga:     b.Harga,
+		})
+	}
+
+	// 5. Ambil Daftar Komisi Otomatis (SP Terima + eLoper) + Komisi Manual (opr_t_ekomisitemp)
+	komisiList := make([]KomisiBPLKItem, 0)
+
+	// Preload dictionary Kota->Propinsi dan Tarif Handling untuk BTT Series A/B
+	type kpRow struct {
+		Kota     string `gorm:"column:kotakabupaten"`
+		Propinsi string `gorm:"column:propinsi"`
+	}
+	var kpRows []kpRow
+	database.Raw(`SELECT DISTINCT UPPER(TRIM(kotakabupaten)) AS kotakabupaten, UPPER(TRIM(propinsi)) AS propinsi FROM public.glb_m_ekodepos WHERE kotakabupaten IS NOT NULL AND propinsi IS NOT NULL`).Scan(&kpRows)
+	kotaPropMap := make(map[string]string)
+	for _, r := range kpRows {
+		if r.Kota != "" {
+			kotaPropMap[r.Kota] = r.Propinsi
+		}
+	}
+
+	type thRow struct {
+		Propinsi      string  `gorm:"column:propinsi"`
+		ProsentaseYN  string  `gorm:"column:prosentaseyn"`
+		ProsentaseVal float64 `gorm:"column:prosentaseval"`
+		TarifYN       string  `gorm:"column:tarifyn"`
+		TarifVal      float64 `gorm:"column:tarifval"`
+	}
+	var thRows []thRow
+	database.Raw(`SELECT UPPER(TRIM(propinsi)) AS propinsi, COALESCE(prosentaseyn,'N') AS prosentaseyn, COALESCE(prosentaseval,0) AS prosentaseval, COALESCE(tarifyn,'N') AS tarifyn, COALESCE(tarifval,0) AS tarifval FROM public.opr_m_tarifhandlingbypropinsi`).Scan(&thRows)
+	tarifHandlingMap := make(map[string]thRow)
+	for _, t := range thRows {
+		tarifHandlingMap[t.Propinsi] = t
+	}
+
+	hitungJasaHandling := func(asalKota, tujuanKota string, biayaKirim, beratKg float64) float64 {
+		asal := strings.ToUpper(strings.TrimSpace(asalKota))
+		tujuan := strings.ToUpper(strings.TrimSpace(tujuanKota))
+		propAsal := kotaPropMap[asal]
+		propTujuan := kotaPropMap[tujuan]
+
+		if asal != "" && asal == tujuan {
+			return 0.05 * biayaKirim
+		}
+		if propAsal != "" && isSumateraPropinsi(propAsal) {
+			return 0.30 * biayaKirim
+		}
+		if tr, ok := tarifHandlingMap[propTujuan]; ok {
+			var jh float64
+			if tr.ProsentaseYN == "Y" {
+				jh += (tr.ProsentaseVal / 100.0) * biayaKirim
+			}
+			if tr.TarifYN == "Y" {
+				jh += tr.TarifVal * beratKg
+			}
+			return jh
+		}
+		return 0
+	}
+
+	// 5A. Komisi dari SP Terima (OPR_T_eSP_Terima)
+	type spBTT struct {
+		SPTID       string  `gorm:"column:spt_eid"`
+		SPTService  int     `gorm:"column:spt_service"`
+		AsalKota    string  `gorm:"column:asal_kota"`
+		TujuanKota  string  `gorm:"column:tujuan_kota"`
+		BTTID       string  `gorm:"column:bttt_id"`
+		Berat       float64 `gorm:"column:bttt_berat"`
+		Harga       float64 `gorm:"column:bttt_harga"`
+		BTTAsalKota string  `gorm:"column:btt_asal_kota"`
+		BTTTujKota  string  `gorm:"column:bttt_tujuankota"`
+	}
+
+	var spList []spBTT
+	database.Raw(`
+		SELECT 
+			TRIM(sp.spt_eid::varchar) AS spt_eid,
+			CASE 
+				WHEN TRIM(COALESCE(sp.spt_service::varchar, '')) ~ '^[0-9]+$' 
+				THEN TRIM(sp.spt_service::varchar)::int 
+				ELSE 0 
+			END AS spt_service,
+			UPPER(TRIM(COALESCE(ag1.agen_kota, ''))) AS asal_kota,
+			UPPER(TRIM(COALESCE(ag2.agen_kota, ''))) AS tujuan_kota,
+			TRIM(c.bttt_id::varchar) AS bttt_id,
+			COALESCE(c.bttt_berat, 0) AS bttt_berat,
+			COALESCE(c.bttt_harga, 0) AS bttt_harga,
+			UPPER(TRIM(COALESCE(agbtt.agen_kota, c.bttt_asalkota, ''))) AS btt_asal_kota,
+			UPPER(TRIM(COALESCE(c.bttt_tujuankota, ''))) AS bttt_tujuankota
+		FROM public.opr_t_esp_terima sp
+		JOIN public.opr_t_esp_terimadetil spd ON TRIM(spd.sptd_esptid::varchar) = TRIM(sp.spt_eid::varchar)
+		JOIN public.mkt_t_econote c ON TRIM(c.bttt_id::varchar) = TRIM(spd.sptd_bttid::varchar)
+		LEFT JOIN public.glb_m_agen ag1 ON LTRIM(TRIM(ag1.agen_id::varchar), '0') = LTRIM(TRIM(sp.spt_asalagenid::varchar), '0')
+		LEFT JOIN public.glb_m_agen ag2 ON LTRIM(TRIM(ag2.agen_id::varchar), '0') = LTRIM(TRIM(sp.spt_tujuanagenid::varchar), '0')
+		LEFT JOIN public.glb_m_agen agbtt ON LTRIM(TRIM(agbtt.agen_id::varchar), '0') = LTRIM(TRIM(c.bttt_asalagenid::varchar), '0')
+		WHERE UPPER(REPLACE(TRIM(COALESCE(sp.spt_nomobil::varchar, '')), ' ', '')) = UPPER(REPLACE(TRIM(?), ' ', ''))
+		  AND UPPER(TRIM(COALESCE(sp.spt_surattugas::varchar, ''))) = UPPER(TRIM(?))
+	`, sjInfo.KendID, stNumber).Scan(&spList)
+
+	for _, item := range spList {
+		upBTT := strings.ToUpper(strings.TrimSpace(item.BTTID))
+		if strings.Contains(upBTT, "A") || strings.Contains(upBTT, "B") {
+			jh := hitungJasaHandling(item.BTTAsalKota, item.BTTTujKota, item.Harga, item.Berat)
+			komisiList = append(komisiList, KomisiBPLKItem{
+				No:         item.SPTID,
+				NoBTT:      item.BTTID,
+				Layanan:    "JASA HANDLING",
+				BiayaKirim: item.Harga,
+				Tarif:      0,
+				AsalKota:   item.BTTAsalKota,
+				TujuanKota: item.BTTTujKota,
+				BeratBTT:   item.Berat,
+				Komisi:     jh,
+				Source:     "AUTO",
+			})
+		} else {
+			var tarifTransit float64
+			database.Raw(`
+				SELECT COALESCE(tr_nominal, 0)
+				FROM public.opr_m_tariftransit
+				WHERE UPPER(TRIM(tr_kotaasal)) = ? AND UPPER(TRIM(tr_kotatujuan)) = ?
+				  AND tr_kategori = 0 AND tr_servicetype = ?
+				LIMIT 1
+			`, item.AsalKota, item.TujuanKota, item.SPTService).Scan(&tarifTransit)
+
+			if tarifTransit > 0 {
+				komisiList = append(komisiList, KomisiBPLKItem{
+					No:         item.SPTID,
+					NoBTT:      item.BTTID,
+					Layanan:    "PAKET",
+					BiayaKirim: 0,
+					Tarif:      tarifTransit,
+					AsalKota:   item.AsalKota,
+					TujuanKota: item.TujuanKota,
+					BeratBTT:   item.Berat,
+					Komisi:     item.Berat * tarifTransit,
+					Source:     "AUTO",
+				})
+			}
+		}
+	}
+
+	// 5B. Komisi Manual dari opr_t_ekomisitemp
+	// 5B. Komisi Manual dari opr_t_ekomisitemp
+	database.Exec(`
+		CREATE TABLE IF NOT EXISTS public.opr_t_ekomisitemp (
+			id SERIAL PRIMARY KEY,
+			sj_id VARCHAR(50),
+			no VARCHAR(100),
+			no_btt VARCHAR(100),
+			layanan VARCHAR(50),
+			biaya_kirim NUMERIC(18,2) DEFAULT 0,
+			tarif NUMERIC(18,4) DEFAULT 0,
+			asalkota VARCHAR(100),
+			tujuankota VARCHAR(100),
+			beratkg NUMERIC(18,2) DEFAULT 0,
+			komisi NUMERIC(18,2) DEFAULT 0
+		)
+	`)
+
+	var manualKomisi []KomisiBPLKItem
+	database.Raw(`
+		SELECT 
+			COALESCE(no::text, '') AS no,
+			COALESCE(no_btt, '') AS no_btt,
+			COALESCE(layanan, 'Regular') AS layanan,
+			COALESCE(biaya_kirim, 0) AS biaya_kirim,
+			COALESCE(tarif, 0) AS tarif,
+			COALESCE(asalkota, '-') AS asalkota,
+			COALESCE(tujuankota, '-') AS tujuankota,
+			COALESCE(beratkg, 0) AS beratkg,
+			COALESCE(komisi, 0) AS komisi,
+			'MANUAL' AS source
+		FROM public.opr_t_ekomisitemp
+		WHERE UPPER(TRIM(sj_id)) = UPPER(TRIM(?))
+	`, stNumber).Scan(&manualKomisi)
+
+	komisiList = append(komisiList, manualKomisi...)
+
+	// 6. Cek Status Posting & Nomor Jurnal di GL_T_JurnalD (sesuai logika ASP)
+	var noJurnalKomisi string
+	database.Raw(`
+		SELECT jd.tjurd_tjurhno
+		FROM public.gl_t_jurnald jd
+		JOIN public.gl_t_jurnalh jh ON jh.tjurh_no = jd.tjurd_tjurhno
+		WHERE jd.tjurd_keterangan LIKE ?
+		  AND (jd.tjurd_debet > 0 OR jd.tjurd_kredit > 0)
+		  AND COALESCE(jh.tjurh_deleteyn, 'N') = 'N'
+		LIMIT 1
+	`, "%PENUNJANG BPLK "+sjInfo.SJHID+"%").Scan(&noJurnalKomisi)
+
+	postingKomisi := "N"
+	if strings.TrimSpace(noJurnalKomisi) != "" {
+		postingKomisi = "Y"
+	} else {
+		noJurnalKomisi = "-"
+	}
+
+	var noJurnalRealisasi string
+	database.Raw(`
+		SELECT jd.tjurd_tjurhno
+		FROM public.gl_t_jurnald jd
+		JOIN public.gl_t_jurnalh jh ON jh.tjurh_no = jd.tjurd_tjurhno
+		WHERE jd.tjurd_keterangan LIKE ?
+		  AND (jd.tjurd_debet > 0 OR jd.tjurd_kredit > 0)
+		  AND COALESCE(jh.tjurh_deleteyn, 'N') = 'N'
+		LIMIT 1
+	`, "%BPLK REALISASI "+sjInfo.SJHID+"%").Scan(&noJurnalRealisasi)
+
+	postingRealisasi := "N"
+	if strings.TrimSpace(noJurnalRealisasi) != "" {
+		postingRealisasi = "Y"
+	} else {
+		noJurnalRealisasi = "-"
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status": "success",
+		"data": gin.H{
+			"sjh_id":              sjInfo.SJHID,
+			"trayek_id":           sjInfo.TrayekID,
+			"kend_id":             sjInfo.KendID,
+			"approve_yn":          sjInfo.ApproveYN,
+			"uang_muka":           uangMukaList,
+			"bbm_list":            bbmList,
+			"komisi_list":         komisiList,
+			"rincian_realisasi":   rincianRealisasi,
+			"posting_komisi":      postingKomisi,
+			"no_jurnal_komisi":    noJurnalKomisi,
+			"posting_realisasi":   postingRealisasi,
+			"no_jurnal_realisasi": noJurnalRealisasi,
+		},
+	})
+}
+
+// =========================================================================
+// POST /api/gl/cashbank/bplk/hapus-komisi (HAPUS KOMISI MANUAL DARI DB)
+// =========================================================================
+func HapusKomisiBPLKHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+	var req struct {
+		SJID    string `json:"sjId" binding:"required"`
+		No      string `json:"no"`
+		NoBTT   string `json:"noBTT"`
+		Layanan string `json:"layanan"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	err := database.Exec(`
+		DELETE FROM public.opr_t_ekomisitemp
+		WHERE UPPER(TRIM(sj_id)) = UPPER(TRIM(?))
+		  AND TRIM(no::text) = TRIM(?)
+		  AND TRIM(no_btt) = TRIM(?)
+		  AND TRIM(layanan) = TRIM(?)
+	`, req.SJID, req.No, req.NoBTT, req.Layanan).Error
+
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menghapus data komisi: " + err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "success", "message": "Data komisi berhasil dihapus!"})
+}
+
+// =========================================================================
+// POST /api/gl/cashbank/bplk/realisasi/save-item (TAMBAH / EDIT / HAPUS RINCIAN REALISASI)
+// =========================================================================
+func SaveRincianRealisasiBPLKHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+	var req struct {
+		SJID    string  `json:"sjId" binding:"required"`
+		Action  string  `json:"action" binding:"required"` // "ADD", "EDIT", "DELETE"
+		ItemID  string  `json:"item_id" binding:"required"`
+		Ket     string  `json:"ket"`
+		Nominal float64 `json:"nominal"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	cleanSJ := strings.TrimSpace(req.SJID)
+	cleanItem := strings.TrimSpace(req.ItemID)
+
+	// Cek apakah sudah di-ACC
+	var approveYN string
+	database.Table("public.opr_t_esuratjalan").
+		Select("COALESCE(sjh_approve, 'N')").
+		Where("UPPER(TRIM(sjh_id)) = UPPER(?)", cleanSJ).
+		Scan(&approveYN)
+
+	if strings.ToUpper(strings.TrimSpace(approveYN)) == "Y" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Realisasi ini sudah di-ACC, tidak dapat diubah!"})
+		return
+	}
+
+	switch strings.ToUpper(req.Action) {
+	case "ADD":
+		ket := strings.TrimSpace(req.Ket)
+		if ket == "" {
+			database.Table("public.gl_m_item").Select("item_name").Where("TRIM(item_id) = ?", cleanItem).Scan(&ket)
+		}
+		err := database.Table("public.opr_t_esuratjalanrealisasi").Create(map[string]interface{}{
+			"sjr_sjhid":     cleanSJ,
+			"sjr_bplkid":    cleanItem,
+			"sjr_ket":       ket,
+			"sjr_nominal":   req.Nominal,
+			"sjr_bplkidum":  "",
+			"sjr_nominalum": 0,
+		}).Error
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+			return
+		}
+	case "EDIT":
+		err := database.Exec(`
+			UPDATE public.opr_t_esuratjalanrealisasi
+			SET sjr_nominal = ?
+			WHERE UPPER(TRIM(sjr_sjhid)) = UPPER(?) AND TRIM(sjr_bplkid) = ?
+		`, req.Nominal, cleanSJ, cleanItem).Error
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+			return
+		}
+	case "DELETE":
+		err := database.Exec(`
+			DELETE FROM public.opr_t_esuratjalanrealisasi
+			WHERE UPPER(TRIM(sjr_sjhid)) = UPPER(?) AND TRIM(sjr_bplkid) = ? AND COALESCE(sjr_nominalum, 0) = 0
+		`, cleanSJ, cleanItem).Error
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+			return
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"status": "success", "message": "Rincian realisasi berhasil diperbarui!"})
+}
+
+// =========================================================================
+// 9. POST /api/gl/cashbank/bplk/posting-komisi (SESUAI IMAGE 2: VOUCHER PENGELUARAN KAS)
+// Debet : E101040030 (BIAYA OPERASIONAL LK)
+// Kredit: A101010003 (KAS OPERASIONAL LK)
+// =========================================================================
+func PostingKomisiBPLKHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+	username, _ := c.Get("username")
+	userStr := fmt.Sprintf("%v", username)
+	if userStr == "" || userStr == "<nil>" {
+		userStr = "SYSTEM"
+	}
+
+	var req struct {
+		SJID           string  `json:"sjId" binding:"required"`
+		TotalKomisi    float64 `json:"totalKomisi"`
+		TanggalPosting string  `json:"tanggalPosting"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	cleanSJID := strings.TrimSpace(req.SJID)
+	tglPost := time.Now()
+	if req.TanggalPosting != "" {
+		if t, err := time.Parse("2006-01-02", req.TanggalPosting); err == nil {
+			tglPost = t
+		}
+	}
+
+	// Ambil detail kendaraan, trayek, dan tanggal berangkat surat jalan
+	var sj struct {
+		KendID   string `gorm:"column:sjh_kendid"`
+		TrayekID string `gorm:"column:sjh_trayekid"`
+		TglSJ    string `gorm:"column:tgl_sj"`
+	}
+	database.Raw(`
+		SELECT 
+			TRIM(COALESCE(sjh_kendid, '')) AS sjh_kendid,
+			TRIM(COALESCE(sjh_trayekid, '')) AS sjh_trayekid,
+			TO_CHAR(sjh_tanggal, 'MM/DD/YYYY HH12:MI:SS AM') AS tgl_sj
+		FROM public.opr_t_esuratjalan
+		WHERE UPPER(TRIM(sjh_id)) = UPPER(?)
+		LIMIT 1
+	`, cleanSJID).Scan(&sj)
+
+	tx := database.Begin()
+	noJurnal := generateNoJurnalBPLK(tx, tglPost, "K")
+
+	ketHeader := strings.TrimSpace(fmt.Sprintf("PENUNJANG BPLK %s %s %s", cleanSJID, sj.KendID, sj.TrayekID))
+	ketDetail := strings.TrimSpace(fmt.Sprintf("%s %s", ketHeader, sj.TglSJ))
+
+	tx.Table("public.gl_t_jurnalh").Create(map[string]interface{}{
+		"tjurh_no":         noJurnal,
+		"tjurh_tanggal":    tglPost,
+		"tjurh_type":       "K",
+		"tjurh_keterangan": ketHeader,
+		"tjurh_postyn":     "Y",
+		"tjurh_deleteyn":   "N",
+		"tjurh_updateid":   userStr,
+		"tjurh_updatetime": time.Now(),
+	})
+
+	// Kredit: A101010003 (KAS OPERASIONAL LK)
+	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+		"tjurd_tjurhno":    noJurnal,
+		"tjurd_acccode":    "A101010003",
+		"tjurd_agenid":     "1",
+		"tjurd_keterangan": ketDetail,
+		"tjurd_debet":      0,
+		"tjurd_kredit":     req.TotalKomisi,
+	})
+
+	// Debet: E101040030 (BIAYA OPERASIONAL LK)
+	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+		"tjurd_tjurhno":    noJurnal,
+		"tjurd_acccode":    "E101040030",
+		"tjurd_agenid":     "1",
+		"tjurd_keterangan": ketDetail,
+		"tjurd_debet":      req.TotalKomisi,
+		"tjurd_kredit":     0,
+	})
+
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal posting komisi: " + err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":    "success",
+		"message":   fmt.Sprintf("Komisi BPLK berhasil diposting! No Jurnal: %s", noJurnal),
+		"no_jurnal": noJurnal,
+	})
+}
+
+// =========================================================================
+// 11. POST /api/gl/cashbank/bplk/posting-realisasi (SESUAI IMAGE 3)
+// Debet : Akun masing-masing biaya (BBM, Tol, Bongkar Muat, dll)
+// Kredit: A104010200 (UANG MUKA PERJALANAN DINAS = Total UM)
+// Selisih: A101010003 (KAS OPERASIONAL LK = Selisih Realisasi vs UM)
+// =========================================================================
+func PostingRealisasiBPLKHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+	username, _ := c.Get("username")
+	userStr := fmt.Sprintf("%v", username)
+	if userStr == "" || userStr == "<nil>" {
+		userStr = "SYSTEM"
+	}
+
+	var req struct {
+		SJID           string `json:"sjId" binding:"required"`
+		TanggalPosting string `json:"tanggalPosting"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	cleanSJID := strings.TrimSpace(req.SJID)
+	tglPost := time.Now()
+	if req.TanggalPosting != "" {
+		if t, err := time.Parse("2006-01-02", req.TanggalPosting); err == nil {
+			tglPost = t
+		}
+	}
+
+	var sj struct {
+		KendID   string `gorm:"column:sjh_kendid"`
+		TrayekID string `gorm:"column:sjh_trayekid"`
+		TglSJ    string `gorm:"column:tgl_sj"`
+	}
+	database.Raw(`
+		SELECT 
+			TRIM(COALESCE(sjh_kendid, '')) AS sjh_kendid,
+			TRIM(COALESCE(sjh_trayekid, '')) AS sjh_trayekid,
+			TO_CHAR(sjh_tanggal, 'MM/DD/YYYY HH12:MI:SS AM') AS tgl_sj
+		FROM public.opr_t_esuratjalan
+		WHERE UPPER(TRIM(sjh_id)) = UPPER(?)
+		LIMIT 1
+	`, cleanSJID).Scan(&sj)
+
+	type rowRealisasi struct {
+		AccCode   string  `gorm:"column:acc_code"`
+		Nominal   float64 `gorm:"column:nominal"`
+		NominalUM float64 `gorm:"column:nominal_um"`
+	}
+
+	var rows []rowRealisasi
+	database.Raw(`
+		SELECT 
+			TRIM(COALESCE(
+				NULLIF(TRIM(to_jsonb(it)->>'item_owncaid'), ''),
+				NULLIF(TRIM(to_jsonb(it)->>'item_caid'), ''),
+				'E101040030'
+			)) AS acc_code,
+			COALESCE(r.sjr_nominal, 0) AS nominal,
+			COALESCE(r.sjr_nominalum, 0) AS nominal_um
+		FROM public.opr_t_esuratjalanrealisasi r
+		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id::varchar) = TRIM(r.sjr_bplkid::varchar)
+		WHERE UPPER(TRIM(r.sjr_sjhid)) = UPPER(?)
+		  AND UPPER(TRIM(COALESCE(it.item_name, r.sjr_ket, ''))) NOT LIKE '%UANG MUKA%'
+		  AND TRIM(COALESCE(to_jsonb(it)->>'item_owncaid', to_jsonb(it)->>'item_caid', '')) <> 'A104010200'
+	`, cleanSJID).Scan(&rows)
+
+	var totalRealisasi, totalUM float64
+	for _, r := range rows {
+		totalRealisasi += r.Nominal
+		totalUM += r.NominalUM
+	}
+
+	if totalRealisasi <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nominal realisasi kosong atau 0!"})
+		return
+	}
+
+	tx := database.Begin()
+	noJurnal := generateNoJurnalBPLK(tx, tglPost, "K")
+
+	ketHeader := strings.TrimSpace(fmt.Sprintf("BPLK REALISASI %s %s %s", cleanSJID, sj.KendID, sj.TrayekID))
+	ketDetail := strings.TrimSpace(fmt.Sprintf("%s %s", ketHeader, sj.TglSJ))
+
+	tx.Table("public.gl_t_jurnalh").Create(map[string]interface{}{
+		"tjurh_no":         noJurnal,
+		"tjurh_tanggal":    tglPost,
+		"tjurh_type":       "K",
+		"tjurh_keterangan": ketHeader,
+		"tjurh_postyn":     "Y",
+		"tjurh_deleteyn":   "N",
+		"tjurh_updateid":   userStr,
+		"tjurh_updatetime": time.Now(),
+	})
+
+	// 1. Selisih Realisasi vs Uang Muka -> A101010003 (KAS OPERASIONAL LK)
+	selisih := totalRealisasi - totalUM
+	if selisih > 0 {
+		// Realisasi > UM (Kurang Bayar -> Kas Keluar / Kredit)
+		tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+			"tjurd_tjurhno":    noJurnal,
+			"tjurd_acccode":    "A101010003",
+			"tjurd_agenid":     "1",
+			"tjurd_keterangan": ketDetail,
+			"tjurd_debet":      0,
+			"tjurd_kredit":     selisih,
+		})
+	} else if selisih < 0 {
+		// Realisasi < UM (Lebih Bayar -> Kas Masuk / Debet)
+		tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+			"tjurd_tjurhno":    noJurnal,
+			"tjurd_acccode":    "A101010003",
+			"tjurd_agenid":     "1",
+			"tjurd_keterangan": ketDetail,
+			"tjurd_debet":      -selisih,
+			"tjurd_kredit":     0,
+		})
+	}
+
+	// 2. Kredit: A104010200 (UANG MUKA PERJALANAN DINAS) sebesar Total UM
+	if totalUM > 0 {
+		tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+			"tjurd_tjurhno":    noJurnal,
+			"tjurd_acccode":    "A104010200",
+			"tjurd_agenid":     "1",
+			"tjurd_keterangan": ketDetail,
+			"tjurd_debet":      0,
+			"tjurd_kredit":     totalUM,
+		})
+	}
+
+	// 3. Debet: Masing-masing beban biaya realisasi
+	for _, r := range rows {
+		if r.Nominal > 0 {
+			tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+				"tjurd_tjurhno":    noJurnal,
+				"tjurd_acccode":    r.AccCode,
+				"tjurd_agenid":     "1",
+				"tjurd_keterangan": ketDetail,
+				"tjurd_debet":      r.Nominal,
+				"tjurd_kredit":     0,
+			})
+		}
+	}
+
+	// Update status SJH_Posting = 'Y' di OPR_T_eSuratJalan
+	tx.Exec(`UPDATE public.opr_t_esuratjalan SET sjh_posting = 'Y' WHERE UPPER(TRIM(sjh_id)) = UPPER(?)`, cleanSJID)
+
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal posting realisasi: " + err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":    "success",
+		"message":   fmt.Sprintf("Realisasi BPLK berhasil diposting! No Jurnal: %s", noJurnal),
+		"no_jurnal": noJurnal,
+	})
+}
+
+// end ================================
+
 func getCashBankDB(c *gin.Context) *gorm.DB {
 	ptID := strings.TrimSpace(c.Query("pt_id"))
 	if ptID == "" {
@@ -1311,108 +2220,6 @@ func ProsesUangMukaBPLKHandler(c *gin.Context) {
 // ORDER BY sj.sjh_id DESC
 // LIMIT 5;
 
-// GET /api/gl/cashbank/bplk/realisasi?st=...
-func GetBPLKRealisasiHandler(c *gin.Context) {
-	database := getCashBankDB(c)
-	stNumber := strings.TrimSpace(c.Query("st"))
-	if stNumber == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nomor Surat Tugas wajib diisi"})
-		return
-	}
-
-	type UMItem struct {
-		ItemID   string  `gorm:"column:item_id" json:"item_id"`
-		ItemName string  `gorm:"column:item_name" json:"item_name"`
-		Nominal  float64 `gorm:"column:nominal" json:"nominal"`
-	}
-	var uangMukaList []UMItem
-	database.Raw(`
-		SELECT 
-			cbd.cbd_itemid AS item_id,
-			COALESCE(it.item_name, cbd.cbd_ket, 'Biaya Operasional') AS item_name,
-			SUM(COALESCE(cbd.cbd_quantity, 1) * COALESCE(cbd.cbd_hargasatuan, 0)) AS nominal
-		FROM public.opr_t_esuratjalancashbank sjc
-		JOIN public.gl_t_cashbank cb ON TRIM(cb.cb_id) = TRIM(sjc.sjc_cbid)
-		JOIN public.gl_t_cashbankdetil cbd ON TRIM(cbd.cbd_cbid) = TRIM(cb.cb_id)
-		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id) = TRIM(cbd.cbd_itemid)
-		WHERE UPPER(TRIM(sjc.sjc_sjhid)) = UPPER(TRIM(?))
-		  AND COALESCE(cb.cb_aktifyn, 'Y') = 'Y'
-		GROUP BY cbd.cbd_itemid, it.item_name, cbd.cbd_ket
-		ORDER BY item_name ASC
-	`, stNumber).Scan(&uangMukaList)
-
-	if len(uangMukaList) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"status":  "error",
-			"message": "Template uang muka belum dibuat! Silakan cairkan Uang Muka terlebih dahulu.",
-		})
-		return
-	}
-
-	// Pastikan baris realisasi tersedia di opr_t_esuratjalanrealisasi
-	var rincianRealisasi []UMItem
-	database.Raw(`
-		SELECT 
-			r.sjr_bplkid AS item_id,
-			COALESCE(it.item_name, 'Biaya Operasional') AS item_name,
-			COALESCE(r.sjr_nominal, r.sjr_nominalum, 0) AS nominal
-		FROM public.opr_t_esuratjalanrealisasi r
-		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id) = TRIM(r.sjr_bplkid)
-		WHERE UPPER(TRIM(r.sjr_sjhid)) = UPPER(TRIM(?))
-		ORDER BY item_name ASC
-	`, stNumber).Scan(&rincianRealisasi)
-
-	if len(rincianRealisasi) == 0 {
-		rincianRealisasi = uangMukaList
-	}
-
-	// Ambil data komisi tambahan dari opr_t_ekomisitemp
-	type KomisiRow struct {
-		No         string  `gorm:"column:no" json:"no"`
-		NoBTT      string  `gorm:"column:no_btt" json:"noBTT"`
-		Layanan    string  `gorm:"column:layanan" json:"layanan"`
-		BiayaKirim float64 `gorm:"column:biaya_kirim" json:"biayaKirim"`
-		Tarif      float64 `gorm:"column:tarif" json:"tarif"`
-		AsalKota   string  `gorm:"column:asalkota" json:"asalKota"`
-		TujuanKota string  `gorm:"column:tujuankota" json:"tujuanKota"`
-		BeratBTT   float64 `gorm:"column:beratkg" json:"beratBTT"`
-		Komisi     float64 `gorm:"column:komisi" json:"komisi"`
-	}
-	var komisiList []KomisiRow
-	database.Raw(`
-		SELECT 
-			COALESCE(no::text, '') AS no,
-			COALESCE(no_btt, '') AS no_btt,
-			COALESCE(layanan, 'Regular') AS layanan,
-			COALESCE(biaya_kirim, 0) AS biaya_kirim,
-			COALESCE(tarif, 0) AS tarif,
-			COALESCE(asalkota, '-') AS asalkota,
-			COALESCE(tujuankota, '-') AS tujuankota,
-			COALESCE(beratkg, 0) AS beratkg,
-			COALESCE(komisi, 0) AS komisi
-		FROM public.opr_t_ekomisitemp
-		WHERE UPPER(TRIM(sj_id)) = UPPER(TRIM(?))
-	`, stNumber).Scan(&komisiList)
-
-	if komisiList == nil {
-		komisiList = []KomisiRow{}
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"status": "success",
-		"data": gin.H{
-			"sjh_id":              stNumber,
-			"uang_muka":           uangMukaList,
-			"rincian_realisasi":   rincianRealisasi,
-			"komisi_list":         komisiList,
-			"posting_komisi":      "N",
-			"no_jurnal_komisi":    "-",
-			"posting_realisasi":   "N",
-			"no_jurnal_realisasi": "-",
-		},
-	})
-}
-
 // =========================================================================
 // 8. POST /api/gl/cashbank/bplk/simpan-komisi
 // =========================================================================
@@ -1472,96 +2279,6 @@ func SimpanKomisiBPLKHandler(c *gin.Context) {
 }
 
 // =========================================================================
-// 9. POST /api/gl/cashbank/bplk/posting-komisi
-// =========================================================================
-func PostingKomisiBPLKHandler(c *gin.Context) {
-	database := getCashBankDB(c)
-	username, _ := c.Get("username")
-	userStr := fmt.Sprintf("%v", username)
-	if userStr == "" || userStr == "<nil>" {
-		userStr = "SYSTEM"
-	}
-
-	var req struct {
-		SJID           string  `json:"sjId" binding:"required"`
-		TotalKomisi    float64 `json:"totalKomisi"`
-		TanggalPosting string  `json:"tanggalPosting"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
-		return
-	}
-
-	tglPost := time.Now()
-	if req.TanggalPosting != "" {
-		if t, err := time.Parse("2006-01-02", req.TanggalPosting); err == nil {
-			tglPost = t
-		}
-	}
-
-	tx := database.Begin()
-
-	// Generate No Jurnal Komisi: YYMM + 001 + M + [URUT_5DIGIT]
-	prefixJurnal := fmt.Sprintf("%s001M", tglPost.Format("0601"))
-	var lastJurnal string
-	tx.Table("public.gl_t_jurnalh").
-		Select("tjurh_no").
-		Where("tjurh_no LIKE ?", prefixJurnal+"%").
-		Order("tjurh_no DESC").
-		Limit(1).
-		Scan(&lastJurnal)
-
-	nextUrut := 1
-	if lastJurnal != "" && len(lastJurnal) >= len(prefixJurnal)+5 {
-		if num, err := strconv.Atoi(lastJurnal[len(prefixJurnal):]); err == nil {
-			nextUrut = num + 1
-		}
-	}
-	noJurnal := fmt.Sprintf("%s%05d", prefixJurnal, nextUrut)
-	ketJurnal := fmt.Sprintf("KOMISI SUPIR BPLK %s", strings.TrimSpace(req.SJID))
-
-	tx.Table("public.gl_t_jurnalh").Create(map[string]interface{}{
-		"tjurh_no":         noJurnal,
-		"tjurh_tanggal":    tglPost,
-		"tjurh_type":       "M",
-		"tjurh_keterangan": ketJurnal,
-		"tjurh_postyn":     "Y",
-		"tjurh_deleteyn":   "N",
-		"tjurh_updateid":   userStr,
-		"tjurh_updatetime": time.Now(),
-	})
-
-	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
-		"tjurd_tjurhno":    noJurnal,
-		"tjurd_acccode":    "B501010004", // Beban Komisi Driver
-		"tjurd_agenid":     "1",
-		"tjurd_keterangan": ketJurnal,
-		"tjurd_debet":      req.TotalKomisi,
-		"tjurd_kredit":     0,
-	})
-
-	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
-		"tjurd_tjurhno":    noJurnal,
-		"tjurd_acccode":    "A104010200", // Uang Muka Perjalanan Dinas
-		"tjurd_agenid":     "1",
-		"tjurd_keterangan": ketJurnal,
-		"tjurd_debet":      0,
-		"tjurd_kredit":     req.TotalKomisi,
-	})
-
-	if err := tx.Commit().Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal posting komisi: " + err.Error()})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"status":    "success",
-		"message":   fmt.Sprintf("Komisi BPLK berhasil diposting! No Jurnal: %s", noJurnal),
-		"no_jurnal": noJurnal,
-	})
-}
-
-// =========================================================================
 // 10. POST /api/gl/cashbank/bplk/unposting-komisi
 // =========================================================================
 func UnpostingKomisiBPLKHandler(c *gin.Context) {
@@ -1575,117 +2292,17 @@ func UnpostingKomisiBPLKHandler(c *gin.Context) {
 		return
 	}
 
-	ketPattern := fmt.Sprintf("KOMISI SUPIR BPLK %s%%", strings.TrimSpace(req.SJID))
+	cleanSJ := strings.TrimSpace(req.SJID)
 	database.Exec(`
 		UPDATE public.gl_t_jurnalh
 		SET tjurh_postyn = 'N', tjurh_deleteyn = 'Y'
-		WHERE tjurh_keterangan LIKE ?
-	`, ketPattern)
+		WHERE (tjurh_keterangan LIKE ? OR tjurh_keterangan LIKE ?)
+		  AND COALESCE(tjurh_deleteyn, 'N') = 'N'
+	`, "%PENUNJANG BPLK "+cleanSJ+"%", "%KOMISI SUPIR BPLK "+cleanSJ+"%")
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
 		"message": "Unposting komisi BPLK berhasil!",
-	})
-}
-
-// =========================================================================
-// 11. POST /api/gl/cashbank/bplk/posting-realisasi
-// =========================================================================
-func PostingRealisasiBPLKHandler(c *gin.Context) {
-	database := getCashBankDB(c)
-	username, _ := c.Get("username")
-	userStr := fmt.Sprintf("%v", username)
-	if userStr == "" || userStr == "<nil>" {
-		userStr = "SYSTEM"
-	}
-
-	var req struct {
-		SJID           string `json:"sjId" binding:"required"`
-		TanggalPosting string `json:"tanggalPosting"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": err.Error()})
-		return
-	}
-
-	cleanSJID := strings.TrimSpace(req.SJID)
-	tglPost := time.Now()
-	if req.TanggalPosting != "" {
-		if t, err := time.Parse("2006-01-02", req.TanggalPosting); err == nil {
-			tglPost = t
-		}
-	}
-
-	// Hitung total realisasi dari opr_t_esuratjalanrealisasi
-	var totalRealisasi float64
-	database.Table("public.opr_t_esuratjalanrealisasi").
-		Select("COALESCE(SUM(COALESCE(sjr_nominal, sjr_nominalum, 0)), 0)").
-		Where("UPPER(TRIM(sjr_sjhid)) = UPPER(?)", cleanSJID).
-		Scan(&totalRealisasi)
-
-	if totalRealisasi <= 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Nominal realisasi kosong atau 0!"})
-		return
-	}
-
-	tx := database.Begin()
-
-	prefixJurnal := fmt.Sprintf("%s001M", tglPost.Format("0601"))
-	var lastJurnal string
-	tx.Table("public.gl_t_jurnalh").
-		Select("tjurh_no").
-		Where("tjurh_no LIKE ?", prefixJurnal+"%").
-		Order("tjurh_no DESC").
-		Limit(1).
-		Scan(&lastJurnal)
-
-	nextUrut := 1
-	if lastJurnal != "" && len(lastJurnal) >= len(prefixJurnal)+5 {
-		if num, err := strconv.Atoi(lastJurnal[len(prefixJurnal):]); err == nil {
-			nextUrut = num + 1
-		}
-	}
-	noJurnal := fmt.Sprintf("%s%05d", prefixJurnal, nextUrut)
-	ketJurnal := fmt.Sprintf("REALISASI BPLK %s", cleanSJID)
-
-	tx.Table("public.gl_t_jurnalh").Create(map[string]interface{}{
-		"tjurh_no":         noJurnal,
-		"tjurh_tanggal":    tglPost,
-		"tjurh_type":       "M",
-		"tjurh_keterangan": ketJurnal,
-		"tjurh_postyn":     "Y",
-		"tjurh_deleteyn":   "N",
-		"tjurh_updateid":   userStr,
-		"tjurh_updatetime": time.Now(),
-	})
-
-	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
-		"tjurd_tjurhno":    noJurnal,
-		"tjurd_acccode":    "B501010001", // Beban Operasional Perjalanan
-		"tjurd_agenid":     "1",
-		"tjurd_keterangan": ketJurnal,
-		"tjurd_debet":      totalRealisasi,
-		"tjurd_kredit":     0,
-	})
-
-	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
-		"tjurd_tjurhno":    noJurnal,
-		"tjurd_acccode":    "A104010200", // Uang Muka Perjalanan Dinas
-		"tjurd_agenid":     "1",
-		"tjurd_keterangan": ketJurnal,
-		"tjurd_debet":      0,
-		"tjurd_kredit":     totalRealisasi,
-	})
-
-	if err := tx.Commit().Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal posting realisasi: " + err.Error()})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"status":    "success",
-		"message":   fmt.Sprintf("Realisasi BPLK berhasil diposting! No Jurnal: %s", noJurnal),
-		"no_jurnal": noJurnal,
 	})
 }
 
@@ -1703,15 +2320,158 @@ func UnpostingRealisasiBPLKHandler(c *gin.Context) {
 		return
 	}
 
-	ketPattern := fmt.Sprintf("REALISASI BPLK %s%%", strings.TrimSpace(req.SJID))
-	database.Exec(`
+	cleanSJ := strings.TrimSpace(req.SJID)
+	tx := database.Begin()
+	tx.Exec(`
 		UPDATE public.gl_t_jurnalh
 		SET tjurh_postyn = 'N', tjurh_deleteyn = 'Y'
-		WHERE tjurh_keterangan LIKE ?
-	`, ketPattern)
+		WHERE (tjurh_keterangan LIKE ? OR tjurh_keterangan LIKE ?)
+		  AND COALESCE(tjurh_deleteyn, 'N') = 'N'
+	`, "%BPLK REALISASI "+cleanSJ+"%", "%REALISASI BPLK "+cleanSJ+"%")
+
+	tx.Exec(`UPDATE public.opr_t_esuratjalan SET sjh_posting = 'N' WHERE UPPER(TRIM(sjh_id)) = UPPER(?)`, cleanSJ)
+	tx.Commit()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
 		"message": "Unposting realisasi BPLK berhasil!",
+	})
+}
+
+func ensureKomisiTempTable(database *gorm.DB) {
+	database.Exec(`
+		CREATE TABLE IF NOT EXISTS public.opr_t_ekomisitemp (
+			id SERIAL PRIMARY KEY,
+			sj_id VARCHAR(50),
+			no VARCHAR(100),
+			no_btt VARCHAR(100),
+			layanan VARCHAR(50),
+			biaya_kirim NUMERIC(18,2) DEFAULT 0,
+			tarif NUMERIC(18,4) DEFAULT 0,
+			asalkota VARCHAR(100),
+			tujuankota VARCHAR(100),
+			beratkg NUMERIC(18,2) DEFAULT 0,
+			komisi NUMERIC(18,2) DEFAULT 0
+		)
+	`)
+}
+
+// =========================================================================
+// GET /api/gl/cashbank/bplk/komisi-suggestions?st=...&kend_id=...&q=...
+// Mengambil suggestion No SP/Loper, No BTT (beserta berat/harga/kota/tarif), dan Daftar Kota
+// =========================================================================
+func GetKomisiSuggestionsHandler(c *gin.Context) {
+	database := getCashBankDB(c)
+	stNumber := strings.TrimSpace(c.Query("st"))
+	kendID := strings.TrimSpace(c.Query("kend_id"))
+	q := strings.ToUpper(strings.TrimSpace(c.Query("q")))
+
+	// 1. Suggestion No Loper / SP / SPPAD (dari SP Terima berdasarkan ST / Kendaraan)
+	type DocSuggestion struct {
+		Nomor string `gorm:"column:nomor" json:"nomor"`
+		Tipe  string `gorm:"column:tipe" json:"tipe"`
+		Rute  string `gorm:"column:rute" json:"rute"`
+	}
+	docList := make([]DocSuggestion, 0)
+	database.Raw(`
+		SELECT DISTINCT
+			TRIM(sp.spt_eid::varchar) AS nomor,
+			'SP TERIMA' AS tipe,
+			TRIM(COALESCE(ag1.agen_kota, '') || ' -> ' || COALESCE(ag2.agen_kota, '')) AS rute
+		FROM public.opr_t_esp_terima sp
+		LEFT JOIN public.glb_m_agen ag1 ON LTRIM(TRIM(ag1.agen_id::varchar), '0') = LTRIM(TRIM(sp.spt_asalagenid::varchar), '0')
+		LEFT JOIN public.glb_m_agen ag2 ON LTRIM(TRIM(ag2.agen_id::varchar), '0') = LTRIM(TRIM(sp.spt_tujuanagenid::varchar), '0')
+		WHERE (
+			UPPER(TRIM(COALESCE(sp.spt_surattugas::varchar, ''))) = UPPER(TRIM(?))
+			OR UPPER(REPLACE(TRIM(COALESCE(sp.spt_nomobil::varchar, '')), ' ', '')) = UPPER(REPLACE(TRIM(?), ' ', ''))
+		)
+		ORDER BY nomor DESC
+		LIMIT 50
+	`, stNumber, kendID).Scan(&docList)
+
+	// 2. Suggestion No BTT (jika user mengetik q, cari di mkt_t_econote; jika kosong, ambil BTT dari SP terkait)
+	type BTTSuggestion struct {
+		NoBTT      string  `gorm:"column:no_btt" json:"no_btt"`
+		NoDoc      string  `gorm:"column:no_doc" json:"no_doc"`
+		Layanan    string  `gorm:"column:layanan" json:"layanan"`
+		Berat      float64 `gorm:"column:berat" json:"berat"`
+		BiayaKirim float64 `gorm:"column:biaya_kirim" json:"biaya_kirim"`
+		AsalKota   string  `gorm:"column:asal_kota" json:"asal_kota"`
+		TujuanKota string  `gorm:"column:tujuan_kota" json:"tujuan_kota"`
+		Tarif      float64 `gorm:"column:tarif" json:"tarif"`
+	}
+	bttList := make([]BTTSuggestion, 0)
+
+	if len(q) >= 3 {
+		database.Raw(`
+			SELECT 
+				TRIM(c.bttt_id::varchar) AS no_btt,
+				COALESCE(TRIM(spd.sptd_esptid::varchar), '') AS no_doc,
+				CASE WHEN UPPER(TRIM(COALESCE(c.bttt_paketyn, 'Y'))) = 'N' THEN 'Carter' ELSE 'Regular' END AS layanan,
+				COALESCE(c.bttt_berat, 0) AS berat,
+				COALESCE(c.bttt_harga, 0) AS biaya_kirim,
+				UPPER(TRIM(COALESCE(ag.agen_kota, c.bttt_asalkota, ''))) AS asal_kota,
+				UPPER(TRIM(COALESCE(c.bttt_tujuankota, ''))) AS tujuan_kota,
+				COALESCE((
+					SELECT tr.tr_nominal 
+					FROM public.opr_m_tariftransit tr
+					WHERE UPPER(TRIM(tr.tr_kotaasal)) = UPPER(TRIM(COALESCE(ag.agen_kota, c.bttt_asalkota, '')))
+					  AND UPPER(TRIM(tr.tr_kotatujuan)) = UPPER(TRIM(COALESCE(c.bttt_tujuankota, '')))
+					LIMIT 1
+				), 0) AS tarif
+			FROM public.mkt_t_econote c
+			LEFT JOIN public.glb_m_agen ag ON LTRIM(TRIM(ag.agen_id::varchar), '0') = LTRIM(TRIM(c.bttt_asalagenid::varchar), '0')
+			LEFT JOIN public.opr_t_esp_terimadetil spd ON TRIM(spd.sptd_bttid::varchar) = TRIM(c.bttt_id::varchar)
+			WHERE UPPER(TRIM(c.bttt_id::varchar)) LIKE ?
+			ORDER BY c.bttt_id DESC
+			LIMIT 20
+		`, "%"+q+"%").Scan(&bttList)
+	} else {
+		database.Raw(`
+			SELECT 
+				TRIM(c.bttt_id::varchar) AS no_btt,
+				TRIM(sp.spt_eid::varchar) AS no_doc,
+				CASE WHEN UPPER(TRIM(COALESCE(c.bttt_paketyn, 'Y'))) = 'N' THEN 'Carter' ELSE 'Regular' END AS layanan,
+				COALESCE(c.bttt_berat, 0) AS berat,
+				COALESCE(c.bttt_harga, 0) AS biaya_kirim,
+				UPPER(TRIM(COALESCE(ag1.agen_kota, c.bttt_asalkota, ''))) AS asal_kota,
+				UPPER(TRIM(COALESCE(ag2.agen_kota, c.bttt_tujuankota, ''))) AS tujuan_kota,
+				COALESCE((
+					SELECT tr.tr_nominal 
+					FROM public.opr_m_tariftransit tr
+					WHERE UPPER(TRIM(tr.tr_kotaasal)) = UPPER(TRIM(COALESCE(ag1.agen_kota, c.bttt_asalkota, '')))
+					  AND UPPER(TRIM(tr.tr_kotatujuan)) = UPPER(TRIM(COALESCE(ag2.agen_kota, c.bttt_tujuankota, '')))
+					LIMIT 1
+				), 0) AS tarif
+			FROM public.opr_t_esp_terima sp
+			JOIN public.opr_t_esp_terimadetil spd ON TRIM(spd.sptd_esptid::varchar) = TRIM(sp.spt_eid::varchar)
+			JOIN public.mkt_t_econote c ON TRIM(c.bttt_id::varchar) = TRIM(spd.sptd_bttid::varchar)
+			LEFT JOIN public.glb_m_agen ag1 ON LTRIM(TRIM(ag1.agen_id::varchar), '0') = LTRIM(TRIM(sp.spt_asalagenid::varchar), '0')
+			LEFT JOIN public.glb_m_agen ag2 ON LTRIM(TRIM(ag2.agen_id::varchar), '0') = LTRIM(TRIM(sp.spt_tujuanagenid::varchar), '0')
+			WHERE (
+				UPPER(TRIM(COALESCE(sp.spt_surattugas::varchar, ''))) = UPPER(TRIM(?))
+				OR UPPER(REPLACE(TRIM(COALESCE(sp.spt_nomobil::varchar, '')), ' ', '')) = UPPER(REPLACE(TRIM(?), ' ', ''))
+			)
+			LIMIT 50
+		`, stNumber, kendID).Scan(&bttList)
+	}
+
+	// 3. Suggestion Daftar Kota (dari Master Agen & Kode Pos)
+	var kotaList []string
+	database.Raw(`
+		SELECT DISTINCT kota FROM (
+			SELECT UPPER(TRIM(agen_kota)) AS kota FROM public.glb_m_agen WHERE TRIM(COALESCE(agen_kota, '')) <> ''
+			UNION
+			SELECT UPPER(TRIM(kotakabupaten)) AS kota FROM public.glb_m_ekodepos WHERE TRIM(COALESCE(kotakabupaten, '')) <> ''
+		) k
+		WHERE kota <> ''
+		ORDER BY kota ASC
+	`).Scan(&kotaList)
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":    "success",
+		"doc_list":  docList,
+		"btt_list":  bttList,
+		"kota_list": kotaList,
 	})
 }
