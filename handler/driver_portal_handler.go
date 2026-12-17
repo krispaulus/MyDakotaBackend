@@ -37,33 +37,33 @@ func resolveDriverIdentity(c *gin.Context, database *gorm.DB) DriverProfileDTO {
 		KodeCbg      string `gorm:"column:kode_cabang"`
 	}
 
-	// 1. Cari user login di database utama (db.GetDB()) terlebih dahulu, lalu fallback ke database tenant
-	authDB := db.GetDB()
-	if authDB != nil {
-		authDB.Raw(`
-			SELECT 
-				TRIM(COALESCE(username, '')) AS username,
-				TRIM(COALESCE(realname, '')) AS realname,
-				TRIM(COALESCE(mobilenumber, '')) AS mobilenumber,
-				TRIM(COALESCE(usertype, '')) AS usertype,
-				TRIM(COALESCE(kode_cabang, '')) AS kode_cabang
-			FROM public.weblogin
-			WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))
-			LIMIT 1
-		`, username).Scan(&webUser)
-	}
+	// 1. Cari user login di database tenant aktif terlebih dahulu, lalu fallback ke database utama
+	database.Raw(`
+		SELECT 
+			TRIM(COALESCE(username, '')) AS username,
+			TRIM(COALESCE(realname, '')) AS realname,
+			TRIM(COALESCE(mobilenumber, '')) AS mobilenumber,
+			TRIM(COALESCE(usertype, '')) AS usertype,
+			TRIM(COALESCE(kode_cabang, '')) AS kode_cabang
+		FROM public.weblogin
+		WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))
+		LIMIT 1
+	`, username).Scan(&webUser)
+
 	if webUser.Username == "" {
-		database.Raw(`
-			SELECT 
-				TRIM(COALESCE(username, '')) AS username,
-				TRIM(COALESCE(realname, '')) AS realname,
-				TRIM(COALESCE(mobilenumber, '')) AS mobilenumber,
-				TRIM(COALESCE(usertype, '')) AS usertype,
-				TRIM(COALESCE(kode_cabang, '')) AS kode_cabang
-			FROM public.weblogin
-			WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))
-			LIMIT 1
-		`, username).Scan(&webUser)
+		if authDB := db.GetDB(); authDB != nil {
+			authDB.Raw(`
+				SELECT 
+					TRIM(COALESCE(username, '')) AS username,
+					TRIM(COALESCE(realname, '')) AS realname,
+					TRIM(COALESCE(mobilenumber, '')) AS mobilenumber,
+					TRIM(COALESCE(usertype, '')) AS usertype,
+					TRIM(COALESCE(kode_cabang, '')) AS kode_cabang
+				FROM public.weblogin
+				WHERE LOWER(TRIM(username)) = LOWER(TRIM(?))
+				LIMIT 1
+			`, username).Scan(&webUser)
+		}
 	}
 
 	isAdmin := strings.EqualFold(username, "superdli") ||

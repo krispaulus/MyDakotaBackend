@@ -31,21 +31,27 @@ type PembayaranVendorListModel struct {
 
 // CreatePembayaranVendorReq DTO Request Input Pembayaran Vendor
 type CreatePembayaranVendorReq struct {
-	TPayHNo         string   `json:"tpayh_no"`
-	TPayHCBID       string   `json:"tpayh_cbid"`
-	TPayHTanggal    string   `json:"tpayh_tanggal" binding:"required"`
-	TPayHVendName   string   `json:"tpayh_vendname" binding:"required"`
-	TPayHKeterangan string   `json:"tpayh_keterangan"`
-	TotalDPP        float64  `json:"total_dpp"`
-	NilaiPPN        float64  `json:"nilai_ppn"`
-	NilaiPPH        float64  `json:"nilai_pph"`
-	InvoiceIDs      []string `json:"invoice_ids"`
+	TPayHNo         string                       `json:"tpayh_no"`
+	TPayHCBID       string                       `json:"tpayh_cbid"`
+	TPayHTanggal    string                       `json:"tpayh_tanggal" binding:"required"`
+	TPayHVendID     string                       `json:"tpayh_vendid"`
+	TPayHVendName   string                       `json:"tpayh_vendname" binding:"required"`
+	TPayHKeterangan string                       `json:"tpayh_keterangan"`
+	TotalDPP        float64                      `json:"total_dpp"`
+	NilaiPPN        float64                      `json:"nilai_ppn"`
+	NilaiPPH        float64                      `json:"nilai_pph"`
+	Details         []PembayaranVendorDetailItem `json:"details"`
 }
 
 // VendorOptionModel Struct Dropdown Vendor
 type VendorOptionModel struct {
 	VendID   string `json:"vend_id" gorm:"column:vend_id"`
 	VendName string `json:"vend_name" gorm:"column:vend_name"`
+}
+
+type PembayaranVendorDetailItem struct {
+	InvoiceID string  `json:"invoice_id" binding:"required"`
+	Nilai     float64 `json:"nilai" binding:"required"`
 }
 
 func getPembayaranVendorDB(c *gin.Context) *gorm.DB {
@@ -101,6 +107,11 @@ func GetPembayaranVendorListHandler(c *gin.Context) {
 		Joins("LEFT JOIN public.gl_t_pembayaranvendord d ON TRIM(BOTH FROM CAST(h.tpayh_no AS VARCHAR)) = TRIM(BOTH FROM CAST(d.trectd_tpayhno AS VARCHAR))").
 		Joins("LEFT JOIN public.apt_t_invoicevendorh iv ON TRIM(BOTH FROM CAST(d.trectd_aptivhid AS VARCHAR)) = TRIM(BOTH FROM CAST(iv.aptivh_id AS VARCHAR))").
 		Where("COALESCE(h.tpayh_no, '') <> ''")
+
+	cbID := c.Query("cbid")
+	if cbID != "" {
+		query = query.Where("CAST(h.tpayh_cbid AS VARCHAR) = ?", cbID)
+	}
 
 	// 🌟 Sembunyikan transaksi BATAL / VOID secara default jika show_deleted != 'Y'
 	if showDeleted != "Y" {
@@ -168,10 +179,22 @@ func CreatePembayaranVendorHandler(c *gin.Context) {
 		cbIDVal = "1"
 	}
 
+	// Cek Closing Akhir Bulan (adopsi p-gl_t_pembayaranvendor_a.asp)
+	tglParsed, _ := time.Parse("2006-01-02", req.TPayHTanggal)
+	var closingCount int64
+	database.Table("public.glb_m_closing").
+		Where("bulan = ? AND tahun = ? AND CAST(agenid AS VARCHAR) = ?", int(tglParsed.Month()), tglParsed.Year(), cbIDVal).
+		Count(&closingCount)
+	if closingCount > 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Transaksi Untuk Periode Ini Sudah DiClosing"})
+		return
+	}
+
 	insertHeader := map[string]interface{}{
 		"tpayh_no":         strings.TrimSpace(req.TPayHNo),
 		"tpayh_cbid":       cbIDVal,
 		"tpayh_tanggal":    req.TPayHTanggal + " " + time.Now().Format("15:04:05"),
+		"tpayh_vendid":     strings.TrimSpace(req.TPayHVendID), // <-- dipindah ke dalam map
 		"tpayh_vendname":   strings.TrimSpace(req.TPayHVendName),
 		"tpayh_total":      req.TotalDPP,
 		"tpayh_ppn":        req.NilaiPPN,
@@ -189,15 +212,14 @@ func CreatePembayaranVendorHandler(c *gin.Context) {
 		return
 	}
 
-	// Insert Detail Invoice jika ada
-	for _, invID := range req.InvoiceIDs {
-		if strings.TrimSpace(invID) != "" {
-			insertDetail := map[string]interface{}{
+	// Insert detail per invoice SETELAH header berhasil disimpan
+	for _, item := range req.Details {
+		if strings.TrimSpace(item.InvoiceID) != "" {
+			database.Table("public.gl_t_pembayaranvendord").Create(map[string]interface{}{
 				"trectd_tpayhno":  strings.TrimSpace(req.TPayHNo),
-				"trectd_aptivhid": strings.TrimSpace(invID),
-				"trectd_nilai":    req.TotalDPP,
-			}
-			database.Table("public.gl_t_pembayaranvendord").Create(insertDetail)
+				"trectd_aptivhid": strings.TrimSpace(item.InvoiceID),
+				"trectd_nilai":    item.Nilai,
+			})
 		}
 	}
 
@@ -291,10 +313,25 @@ func UpdatePembayaranVendorHandler(c *gin.Context) {
 		cbIDVal = "1"
 	}
 
+	var existing struct {
+		PostingYN string `gorm:"column:tpayh_postingyn"`
+		DeleteYN  string `gorm:"column:tpayh_deleteyn"`
+	}
+	database.Table("public.gl_t_pembayaranvendorh").
+		Select("COALESCE(tpayh_postingyn,'N') AS tpayh_postingyn, COALESCE(tpayh_deleteyn,'N') AS tpayh_deleteyn").
+		Where("tpayh_no = ?", strings.TrimSpace(req.TPayHNo)).
+		Scan(&existing)
+
+	if existing.PostingYN == "Y" || existing.DeleteYN == "Y" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Transaksi sudah di-posting atau dibatalkan, tidak dapat diubah!"})
+		return
+	}
+
 	// 1. Update Header
 	updateHeader := map[string]interface{}{
 		"tpayh_cbid":       cbIDVal,
 		"tpayh_tanggal":    req.TPayHTanggal + " " + time.Now().Format("15:04:05"),
+		"tpayh_vendid":     strings.TrimSpace(req.TPayHVendID),
 		"tpayh_vendname":   strings.TrimSpace(req.TPayHVendName),
 		"tpayh_total":      req.TotalDPP,
 		"tpayh_ppn":        req.NilaiPPN,
@@ -318,19 +355,511 @@ func UpdatePembayaranVendorHandler(c *gin.Context) {
 		Where("trectd_tpayhno = ?", strings.TrimSpace(req.TPayHNo)).
 		Delete(nil)
 
-	for _, invID := range req.InvoiceIDs {
-		if strings.TrimSpace(invID) != "" {
-			insertDetail := map[string]interface{}{
+	for _, item := range req.Details {
+		if strings.TrimSpace(item.InvoiceID) != "" {
+			database.Table("public.gl_t_pembayaranvendord").Create(map[string]interface{}{
 				"trectd_tpayhno":  strings.TrimSpace(req.TPayHNo),
-				"trectd_aptivhid": strings.TrimSpace(invID),
-				"trectd_nilai":    req.TotalDPP,
-			}
-			database.Table("public.gl_t_pembayaranvendord").Create(insertDetail)
+				"trectd_aptivhid": strings.TrimSpace(item.InvoiceID),
+				"trectd_nilai":    item.Nilai,
+			})
 		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
 		"message": "Pembayaran Vendor Berhasil Diperbarui!",
+	})
+}
+
+// 6. GET /api/gl/pembayaran-vendor/invoices (Invoice Picker)
+func GetVendorInvoicesHandler(c *gin.Context) {
+	database := getPembayaranVendorDB(c)
+	vendID := c.Query("vend_id")
+	startDate := c.Query("start_date")
+	endDate := c.Query("end_date")
+	bypassDate := c.Query("bypass_date")
+
+	query := database.Table("public.apt_t_invoicevendorh").
+		Select(`
+            aptivh_id,
+            TO_CHAR(aptivh_tanggal, 'YYYY-MM-DD') AS tanggal,
+            COALESCE(aptivh_nokw, '-') AS no_kwitansi,
+            COALESCE(aptivh_keterangan, '-') AS keterangan,
+            COALESCE(aptivh_total, 0) AS total,
+            COALESCE(aptivh_terbayar, 0) AS terbayar,
+            (COALESCE(aptivh_total, 0) - COALESCE(aptivh_terbayar, 0)) AS sisa,
+            COALESCE(aptivh_ppn, 0) AS ppn,
+            COALESCE(aptivh_pph, 0) AS pph,
+            COALESCE(aptivh_taxlain, 0) AS tax_lain
+        `).
+		Where("COALESCE(aptivh_delete, 'N') = 'N' AND (COALESCE(aptivh_total, 0) - COALESCE(aptivh_terbayar, 0)) > 0")
+
+	if vendID != "" {
+		query = query.Where("TRIM(aptivh_vendid) = ?", strings.TrimSpace(vendID))
+	}
+	if bypassDate != "true" && startDate != "" && endDate != "" {
+		query = query.Where("aptivh_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")
+	}
+
+	var results []map[string]interface{}
+	if err := query.Order("aptivh_tanggal DESC").Scan(&results).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "success", "data": results})
+}
+
+// 7. GET /api/gl/pembayaran-vendor/:id/print (Update PrintYN='Y' & Ambil Detail + Jurnal)
+func PrintPembayaranVendorHandler(c *gin.Context) {
+	database := getPembayaranVendorDB(c)
+	userID, _ := c.Get("username")
+	payNo := c.Param("id")
+
+	// Update status print
+	database.Table("public.gl_t_pembayaranvendorh").
+		Where("tpayh_no = ?", payNo).
+		Updates(map[string]interface{}{
+			"tpayh_printyn":    "Y",
+			"tpayh_updateid":   fmt.Sprintf("%v", userID),
+			"tpayh_updatetime": time.Now(),
+		})
+
+	var header map[string]interface{}
+	database.Table("public.gl_t_pembayaranvendorh").
+		Where("tpayh_no = ?", payNo).
+		Take(&header)
+
+	var details []map[string]interface{}
+	database.Table("public.gl_t_pembayaranvendord d").
+		Select("d.trectd_aptivhid, d.trectd_nilai, TO_CHAR(iv.aptivh_tanggal, 'YYYY-MM-DD') AS aptivh_tanggal, iv.aptivh_keterangan, iv.aptivh_total, COALESCE(iv.aptivh_ppn,0) AS aptivh_ppn, COALESCE(iv.aptivh_pph,0) AS aptivh_pph").
+		Joins("INNER JOIN public.apt_t_invoicevendorh iv ON iv.aptivh_id = d.trectd_aptivhid").
+		Where("d.trectd_tpayhno = ?", payNo).
+		Order("iv.aptivh_tanggal ASC").
+		Scan(&details)
+
+	var jurnal []map[string]interface{}
+	if fmt.Sprintf("%v", header["tpayh_postingyn"]) == "Y" && strings.TrimSpace(fmt.Sprintf("%v", header["tpayh_tjurhno"])) != "" {
+		database.Table("public.gl_t_jurnald").
+			Where("tjurd_tjurhno = ?", header["tpayh_tjurhno"]).
+			Order("tjurd_acccode ASC").
+			Scan(&jurnal)
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"header":  header,
+		"details": details,
+		"jurnal":  jurnal,
+	})
+}
+
+// 8. POST /api/gl/pembayaran-vendor/:id/posting
+func PostingPembayaranVendorHandler(c *gin.Context) {
+	database := getPembayaranVendorDB(c)
+	userID, _ := c.Get("username")
+	payNo := strings.TrimSpace(c.Param("id"))
+
+	tx := database.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	// 1. Ambil header + totalBayar
+	var header struct {
+		TPayHNo      string    `gorm:"column:tpayh_no"`
+		TPayHTanggal time.Time `gorm:"column:tpayh_tanggal"`
+		TPayHCBID    string    `gorm:"column:tpayh_cbid"`
+		VendID       string    `gorm:"column:tpayh_vendid"`
+		VendName     string    `gorm:"column:tpayh_vendname"`
+		Keterangan   string    `gorm:"column:tpayh_keterangan"`
+		PostingYN    string    `gorm:"column:tpayh_postingyn"`
+		DeleteYN     string    `gorm:"column:tpayh_deleteyn"`
+		TotalBayar   float64   `gorm:"column:total_bayar"`
+	}
+	if err := tx.Table("public.gl_t_pembayaranvendorh h").
+		Select(`
+			h.tpayh_no, h.tpayh_tanggal,
+			COALESCE(CAST(h.tpayh_cbid AS VARCHAR), '1') AS tpayh_cbid,
+			COALESCE(h.tpayh_vendid, '') AS tpayh_vendid,
+			COALESCE(h.tpayh_vendname, '') AS tpayh_vendname,
+			COALESCE(h.tpayh_keterangan, '') AS tpayh_keterangan,
+			COALESCE(h.tpayh_postingyn, 'N') AS tpayh_postingyn,
+			COALESCE(h.tpayh_deleteyn, 'N') AS tpayh_deleteyn,
+			COALESCE(SUM(d.trectd_nilai), 0) AS total_bayar
+		`).
+		Joins("LEFT JOIN public.gl_t_pembayaranvendord d ON h.tpayh_no = d.trectd_tpayhno").
+		Where("h.tpayh_no = ?", payNo).
+		Group("h.tpayh_no, h.tpayh_tanggal, h.tpayh_cbid, h.tpayh_vendid, h.tpayh_vendname, h.tpayh_keterangan, h.tpayh_postingyn, h.tpayh_deleteyn").
+		Take(&header).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data pembayaran vendor tidak ditemukan"})
+		return
+	}
+
+	if header.DeleteYN == "Y" {
+		tx.Rollback()
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Transaksi sudah dibatalkan, tidak bisa di-posting"})
+		return
+	}
+	if header.PostingYN == "Y" {
+		tx.Rollback()
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Transaksi sudah diposting"})
+		return
+	}
+
+	// 2. Cek Closing Akhir Bulan
+	var closingCount int64
+	tx.Table("public.glb_m_closing").
+		Where("bulan = ? AND tahun = ? AND CAST(agenid AS VARCHAR) = ?",
+			int(header.TPayHTanggal.Month()), header.TPayHTanggal.Year(), header.TPayHCBID).
+		Count(&closingCount)
+	if closingCount > 0 {
+		tx.Rollback()
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Transaksi Untuk Periode Ini Sudah DiClosing"})
+		return
+	}
+
+	// 3. Hitung PPh 23 (hanya untuk invoice yang belum pernah dibayar di pembayaran lain yang sudah posting)
+	var pphCredit float64
+	tx.Raw(`
+		SELECT COALESCE(SUM((h.aptivh_pph / 100.0) * h.aptivh_total), 0)
+		FROM public.gl_t_pembayaranvendord d
+		INNER JOIN public.apt_t_invoicevendorh h ON h.aptivh_id = d.trectd_aptivhid
+		WHERE d.trectd_tpayhno = ?
+		AND NOT EXISTS (
+			SELECT 1 FROM public.gl_t_pembayaranvendord d2
+			INNER JOIN public.gl_t_pembayaranvendorh h2 ON h2.tpayh_no = d2.trectd_tpayhno
+			WHERE d2.trectd_aptivhid = d.trectd_aptivhid
+			AND h2.tpayh_postingyn = 'Y'
+			AND h2.tpayh_no <> ?
+		)
+	`, payNo, payNo).Scan(&pphCredit)
+
+	// 4. Generate nomor jurnal: YYMM + kdcbg (3 digit nol di depan) + "K" + 5 digit urut
+	cbNum, _ := strconv.Atoi(strings.TrimSpace(header.TPayHCBID))
+	kdcbg := fmt.Sprintf("%03d", cbNum)
+	tipeJur := "K"
+	bl := fmt.Sprintf("%02d", int(header.TPayHTanggal.Month()))
+	th := fmt.Sprintf("%02d", header.TPayHTanggal.Year()%100)
+
+	var lastJurNo string
+	tx.Table("public.gl_t_jurnalh").
+		Select("tjurh_no").
+		Where("SUBSTRING(tjurh_no, 5, 3) = ? AND SUBSTRING(tjurh_no, 3, 2) = ? AND LEFT(tjurh_no, 2) = ? AND SUBSTRING(tjurh_no, 8, 1) = ?",
+			kdcbg, bl, th, tipeJur).
+		Order("tjurh_no DESC").
+		Limit(1).
+		Scan(&lastJurNo)
+
+	seq := 1
+	if len(lastJurNo) >= 13 {
+		if n, err := strconv.Atoi(lastJurNo[len(lastJurNo)-5:]); err == nil {
+			seq = n + 1
+		}
+	}
+	jurno := fmt.Sprintf("%s%s%s%s%05d", th, bl, kdcbg, tipeJur, seq)
+
+	// 5. Insert GL_T_JurnalH
+	ketHeader := fmt.Sprintf("Pembayaran Vendor %s %s", header.VendID, header.VendName)
+	if len(ketHeader) > 100 {
+		ketHeader = ketHeader[:100]
+	}
+	if err := tx.Table("public.gl_t_jurnalh").Create(map[string]interface{}{
+		"tjurh_no":         jurno,
+		"tjurh_tanggal":    header.TPayHTanggal.Format("2006-01-02"),
+		"tjurh_keterangan": ketHeader,
+		"tjurh_type":       tipeJur,
+		"tjurh_deleteyn":   "N",
+		"tjurh_postyn":     "N",
+		"tjurh_susutyn":    "N",
+		"tjurh_postingyn":  "N",
+		"tjurh_updateid":   fmt.Sprintf("%v", userID),
+		"tjurh_updatetime": time.Now(),
+	}).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal insert Jurnal Header: " + err.Error()})
+		return
+	}
+
+	// 6. Insert GL_T_JurnalD
+	ketDetail := header.Keterangan
+	if len(ketDetail) > 100 {
+		ketDetail = ketDetail[:100]
+	}
+	cashCredit := header.TotalBayar
+	apDebit := header.TotalBayar + pphCredit
+
+	// Debit Utang Usaha (B101010100)
+	if err := tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+		"tjurd_tjurhno":    jurno,
+		"tjurd_acccode":    "B101010100",
+		"tjurd_agenid":     kdcbg,
+		"tjurd_keterangan": ketDetail,
+		"tjurd_debet":      apDebit,
+		"tjurd_kredit":     0,
+	}).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal insert Debit Utang Usaha: " + err.Error()})
+		return
+	}
+
+	// Kredit Giro BCA (A101020001)
+	if err := tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+		"tjurd_tjurhno":    jurno,
+		"tjurd_acccode":    "A101020001",
+		"tjurd_agenid":     kdcbg,
+		"tjurd_keterangan": ketDetail,
+		"tjurd_debet":      0,
+		"tjurd_kredit":     cashCredit,
+	}).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal insert Kredit Giro BCA: " + err.Error()})
+		return
+	}
+
+	// Kredit Utang PPh 23 (B102010300) jika > 0
+	if pphCredit > 0 {
+		if err := tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
+			"tjurd_tjurhno":    jurno,
+			"tjurd_acccode":    "B102010300",
+			"tjurd_agenid":     kdcbg,
+			"tjurd_keterangan": ketDetail,
+			"tjurd_debet":      0,
+			"tjurd_kredit":     pphCredit,
+		}).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal insert Kredit Utang PPh 23: " + err.Error()})
+			return
+		}
+	}
+
+	// 6b. Update nilai terbayar pada invoice vendor (sinkron dengan Unposting & Invoice Picker)
+	var details []struct {
+		InvID string  `gorm:"column:trectd_aptivhid"`
+		Nilai float64 `gorm:"column:trectd_nilai"`
+	}
+	tx.Table("public.gl_t_pembayaranvendord").
+		Select("trectd_aptivhid, COALESCE(trectd_nilai,0) AS trectd_nilai").
+		Where("trectd_tpayhno = ?", payNo).
+		Scan(&details)
+
+	for _, d := range details {
+		if err := tx.Exec(`
+			UPDATE public.apt_t_invoicevendorh
+			SET aptivh_terbayar = COALESCE(aptivh_terbayar, 0) + ?
+			WHERE aptivh_id = ?`, d.Nilai, d.InvID).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update nilai terbayar invoice: " + err.Error()})
+			return
+		}
+	}
+
+	// 7. Update flag posting header
+	if err := tx.Table("public.gl_t_pembayaranvendorh").
+		Where("tpayh_no = ?", payNo).
+		Updates(map[string]interface{}{
+			"tpayh_postingyn":  "Y",
+			"tpayh_tjurhno":    jurno,
+			"tpayh_updateid":   fmt.Sprintf("%v", userID),
+			"tpayh_updatetime": time.Now(),
+		}).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update status posting: " + err.Error()})
+		return
+	}
+
+	tx.Commit()
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"message": "Posting berhasil. No Jurnal: " + jurno,
+		"jurno":   jurno,
+	})
+}
+
+// 9. POST /api/gl/pembayaran-vendor/:id/unposting
+func UnpostingPembayaranVendorHandler(c *gin.Context) {
+	database := getPembayaranVendorDB(c)
+	userID, _ := c.Get("username")
+	payNo := strings.TrimSpace(c.Param("id"))
+
+	tx := database.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	var header struct {
+		TPayHNo      string    `gorm:"column:tpayh_no"`
+		TPayHTanggal time.Time `gorm:"column:tpayh_tanggal"`
+		TPayHCBID    string    `gorm:"column:tpayh_cbid"`
+		PostingYN    string    `gorm:"column:tpayh_postingyn"`
+		TJurHNo      string    `gorm:"column:tpayh_tjurhno"`
+	}
+	if err := tx.Table("public.gl_t_pembayaranvendorh").
+		Select("tpayh_no, tpayh_tanggal, CAST(tpayh_cbid AS VARCHAR) AS tpayh_cbid, COALESCE(tpayh_postingyn,'N') AS tpayh_postingyn, COALESCE(tpayh_tjurhno,'') AS tpayh_tjurhno").
+		Where("tpayh_no = ?", payNo).
+		Take(&header).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data pembayaran vendor tidak ditemukan"})
+		return
+	}
+
+	if header.PostingYN != "Y" {
+		tx.Rollback()
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Transaksi belum di-posting"})
+		return
+	}
+
+	// Cek Closing Akhir Bulan
+	var closingCount int64
+	tx.Table("public.glb_m_closing").
+		Where("bulan = ? AND tahun = ? AND CAST(agenid AS VARCHAR) = ?",
+			int(header.TPayHTanggal.Month()), header.TPayHTanggal.Year(), header.TPayHCBID).
+		Count(&closingCount)
+	if closingCount > 0 {
+		tx.Rollback()
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Periode sudah di-closing, tidak dapat unposting"})
+		return
+	}
+
+	// Kurangi kembali aptivh_terbayar
+	var details []struct {
+		InvID string  `gorm:"column:trectd_aptivhid"`
+		Nilai float64 `gorm:"column:trectd_nilai"`
+	}
+	tx.Table("public.gl_t_pembayaranvendord").
+		Select("trectd_aptivhid, COALESCE(trectd_nilai,0) AS trectd_nilai").
+		Where("trectd_tpayhno = ?", payNo).
+		Scan(&details)
+
+	for _, d := range details {
+		if err := tx.Exec(`
+			UPDATE public.apt_t_invoicevendorh
+			SET aptivh_terbayar = GREATEST(COALESCE(aptivh_terbayar, 0) - ?, 0)
+			WHERE aptivh_id = ?`, d.Nilai, d.InvID).Error; err != nil {
+			tx.Rollback()
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal rollback nilai terbayar invoice: " + err.Error()})
+			return
+		}
+	}
+
+	// Hapus detail jurnal jika ada
+	if strings.TrimSpace(header.TJurHNo) == "" {
+		tx.Rollback()
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Tidak ada nomor jurnal untuk di-unposting"})
+		return
+	}
+
+	// Hapus detail jurnal
+	if err := tx.Table("public.gl_t_jurnald").Where("tjurd_tjurhno = ?", header.TJurHNo).Delete(nil).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal hapus detail jurnal: " + err.Error()})
+		return
+	}
+
+	// Tandai keterangan JurnalH dengan " - BATAL" (tidak dihapus)
+	if err := tx.Exec(`
+		UPDATE public.gl_t_jurnalh
+		SET tjurh_keterangan = CASE
+			WHEN RIGHT(RTRIM(tjurh_keterangan), 8) = ' - BATAL' THEN tjurh_keterangan
+			ELSE RTRIM(tjurh_keterangan) || ' - BATAL'
+		END,
+		tjurh_updateid = ?,
+		tjurh_updatetime = NOW()
+		WHERE tjurh_no = ?
+	`, fmt.Sprintf("%v", userID), header.TJurHNo).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update keterangan jurnal batal: " + err.Error()})
+		return
+	}
+
+	if err := tx.Table("public.gl_t_pembayaranvendorh").
+		Where("tpayh_no = ?", payNo).
+		Updates(map[string]interface{}{
+			"tpayh_postingyn":  "N",
+			"tpayh_tjurhno":    "",
+			"tpayh_updateid":   fmt.Sprintf("%v", userID),
+			"tpayh_updatetime": time.Now(),
+		}).Error; err != nil {
+		tx.Rollback()
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update status unposting: " + err.Error()})
+		return
+	}
+
+	tx.Commit()
+	c.JSON(http.StatusOK, gin.H{"status": "success", "message": "Pembayaran Vendor berhasil di-unposting!"})
+}
+
+// 10. GET /api/gl/pembayaran-vendor/:id (LOAD HEADER + DETAIL INVOICE UNTUK EDIT)
+func GetPembayaranVendorDetailHandler(c *gin.Context) {
+	database := getPembayaranVendorDB(c)
+	payNo := strings.TrimSpace(c.Param("id"))
+
+	var header struct {
+		TPayHNo         string  `json:"tpayh_no" gorm:"column:tpayh_no"`
+		TPayHCBID       string  `json:"tpayh_cbid" gorm:"column:tpayh_cbid"`
+		TPayHTanggal    string  `json:"tpayh_tanggal" gorm:"column:tpayh_tanggal"`
+		TPayHVendID     string  `json:"tpayh_vendid" gorm:"column:tpayh_vendid"`
+		TPayHVendName   string  `json:"tpayh_vendname" gorm:"column:tpayh_vendname"`
+		TPayHKeterangan string  `json:"tpayh_keterangan" gorm:"column:tpayh_keterangan"`
+		TotalDPP        float64 `json:"total_dpp" gorm:"column:total_dpp"`
+		NilaiPPN        float64 `json:"nilai_ppn" gorm:"column:nilai_ppn"`
+		NilaiPPH        float64 `json:"nilai_pph" gorm:"column:nilai_pph"`
+		TPayHPostingYN  string  `json:"tpayh_postingyn" gorm:"column:tpayh_postingyn"`
+		TPayHDeleteYN   string  `json:"tpayh_deleteyn" gorm:"column:tpayh_deleteyn"`
+		TPayHTJurHNo    string  `json:"tpayh_tjurhno" gorm:"column:tpayh_tjurhno"`
+	}
+
+	if err := database.Table("public.gl_t_pembayaranvendorh").
+		Select(`
+			tpayh_no,
+			COALESCE(CAST(tpayh_cbid AS VARCHAR), '1') AS tpayh_cbid,
+			TO_CHAR(tpayh_tanggal, 'YYYY-MM-DD') AS tpayh_tanggal,
+			COALESCE(tpayh_vendid, '') AS tpayh_vendid,
+			COALESCE(tpayh_vendname, '') AS tpayh_vendname,
+			COALESCE(tpayh_keterangan, '') AS tpayh_keterangan,
+			COALESCE(tpayh_total, 0) AS total_dpp,
+			COALESCE(tpayh_ppn, 0) AS nilai_ppn,
+			COALESCE(tpayh_pph, 0) AS nilai_pph,
+			COALESCE(tpayh_postingyn, 'N') AS tpayh_postingyn,
+			COALESCE(tpayh_deleteyn, 'N') AS tpayh_deleteyn,
+			COALESCE(tpayh_tjurhno, '') AS tpayh_tjurhno
+		`).
+		Where("tpayh_no = ?", payNo).
+		Take(&header).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data pembayaran vendor tidak ditemukan"})
+		return
+	}
+
+	var details []map[string]interface{}
+	if err := database.Table("public.gl_t_pembayaranvendord d").
+		Select(`
+			iv.aptivh_id,
+			TO_CHAR(iv.aptivh_tanggal, 'YYYY-MM-DD') AS tanggal,
+			COALESCE(iv.aptivh_nokw, '-') AS no_kwitansi,
+			COALESCE(iv.aptivh_keterangan, '-') AS keterangan,
+			COALESCE(iv.aptivh_total, 0) AS total,
+			COALESCE(iv.aptivh_terbayar, 0) AS terbayar,
+			(COALESCE(iv.aptivh_total, 0) - COALESCE(iv.aptivh_terbayar, 0)) AS sisa,
+			COALESCE(iv.aptivh_ppn, 0) AS ppn,
+			COALESCE(iv.aptivh_pph, 0) AS pph,
+			COALESCE(iv.aptivh_taxlain, 0) AS tax_lain,
+			COALESCE(d.trectd_nilai, 0) AS nilai_bayar
+		`).
+		Joins("INNER JOIN public.apt_t_invoicevendorh iv ON TRIM(BOTH FROM CAST(iv.aptivh_id AS VARCHAR)) = TRIM(BOTH FROM CAST(d.trectd_aptivhid AS VARCHAR))").
+		Where("TRIM(BOTH FROM CAST(d.trectd_tpayhno AS VARCHAR)) = ?", payNo).
+		Order("iv.aptivh_tanggal DESC").
+		Scan(&details).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"header":  header,
+		"details": details,
 	})
 }

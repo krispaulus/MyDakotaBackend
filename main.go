@@ -623,10 +623,15 @@ func main() {
 			authorized.GET("/gl/cashbank/bplk/komisi-suggestions", handler.GetKomisiSuggestionsHandler)
 
 			authorized.GET("/gl/pembayaran-vendor", handler.GetPembayaranVendorListHandler)
-			authorized.POST("/gl/pembayaran-vendor/create", handler.CreatePembayaranVendorHandler)
-			authorized.DELETE("/gl/pembayaran-vendor/:id", handler.DeletePembayaranVendorHandler)
 			authorized.GET("/gl/pembayaran-vendor/vendor-options", handler.GetVendorOptionsHandler)
+			authorized.GET("/gl/pembayaran-vendor/invoices", handler.GetVendorInvoicesHandler)
+			authorized.POST("/gl/pembayaran-vendor/create", handler.CreatePembayaranVendorHandler)
 			authorized.PUT("/gl/pembayaran-vendor/update", handler.UpdatePembayaranVendorHandler)
+			authorized.GET("/gl/pembayaran-vendor/:id", handler.GetPembayaranVendorDetailHandler)
+			authorized.GET("/gl/pembayaran-vendor/:id/print", handler.PrintPembayaranVendorHandler)
+			authorized.POST("/gl/pembayaran-vendor/:id/posting", handler.PostingPembayaranVendorHandler)
+			authorized.POST("/gl/pembayaran-vendor/:id/unposting", handler.UnpostingPembayaranVendorHandler)
+			authorized.DELETE("/gl/pembayaran-vendor/:id", handler.DeletePembayaranVendorHandler)
 
 			authorized.GET("/gl/posting-jurnal/status", handler.GetPostingJurnalStatusHandler)
 			authorized.POST("/gl/posting-jurnal/process", handler.ProcessPostingJurnalHandler)
