@@ -758,8 +758,11 @@ func main() {
 			authorized.GET("/hutang/aging-vendor/list", handler.GetAgingHutangVendorHandler)
 			// INVOICE VENDOR (HUTANG)
 			authorized.GET("/hutang/invoice-vendor/list", handler.GetListInvoiceVendorHandler)
+			authorized.GET("/hutang/invoice-vendor/detail", handler.GetInvoiceVendorDetailHandler)
 			authorized.POST("/hutang/invoice-vendor/save", handler.SaveInvoiceVendorHandler)
 			authorized.DELETE("/hutang/invoice-vendor/delete", handler.DeleteInvoiceVendorHandler)
+			authorized.POST("/hutang/invoice-vendor/posting", handler.PostingInvoiceVendorHandler)
+			authorized.POST("/hutang/invoice-vendor/unposting", handler.UnpostingInvoiceVendorHandler)
 
 			// 👥 MASTER KARYAWAN (HRD)
 			authorized.GET("/hrd/karyawan", handler.GetKaryawanListHandler)
