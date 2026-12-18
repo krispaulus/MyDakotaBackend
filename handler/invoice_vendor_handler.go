@@ -603,27 +603,15 @@ func PostingInvoiceVendorHandler(c *gin.Context) {
 		ketDetail = ketDetail[:100]
 	}
 
-	// Debit Biaya (CBID)
+	// Debit Biaya (CBID) langsung digabung dengan PPN (DPP + PPN)
 	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
 		"tjurd_tjurhno":    jurno,
 		"tjurd_acccode":    h.CBID,
 		"tjurd_agenid":     kdcbg,
 		"tjurd_keterangan": ketDetail,
-		"tjurd_debet":      h.Total,
+		"tjurd_debet":      apCredit,
 		"tjurd_kredit":     0,
 	})
-
-	// Debit PPN Masukan (jika ada)
-	if ppnAmt > 0 {
-		tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
-			"tjurd_tjurhno":    jurno,
-			"tjurd_acccode":    "A106010100",
-			"tjurd_agenid":     kdcbg,
-			"tjurd_keterangan": ketDetail,
-			"tjurd_debet":      ppnAmt,
-			"tjurd_kredit":     0,
-		})
-	}
 
 	// Kredit Utang Usaha (B101010100)
 	tx.Table("public.gl_t_jurnald").Create(map[string]interface{}{
