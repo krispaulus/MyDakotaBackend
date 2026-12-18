@@ -206,7 +206,13 @@ func GetLSPBReportList(c *gin.Context) {
 			LEFT JOIN public.mkt_m_customer m ON m.cust_id = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))
 			LEFT JOIN public.glb_m_kota k_asal ON TRIM(k_asal.kota_id::text) = COALESCE(NULLIF(TRIM(e.bttt_asalkota), ''), TRIM(m.cust_kotaid))
 			LEFT JOIN public.glb_m_agen a ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(e.bttt_asalagenid, '')), 3, '0')
-			LEFT JOIN public.opr_t_transportlspbwithcarinoutanddatetime c ON c.nodo = t.dn_od_sj
+			LEFT JOIN (
+				SELECT DISTINCT ON (UPPER(TRIM(nodo)))
+					nodo, nomobil, jammobiltiba
+				FROM public.opr_t_transportlspbwithcarinoutanddatetime
+				WHERE nodo IS NOT NULL AND TRIM(nodo) <> ''
+				ORDER BY UPPER(TRIM(nodo)), updated_at DESC NULLS LAST
+			) c ON UPPER(TRIM(c.nodo)) = UPPER(TRIM(t.dn_od_sj))
 			WHERE t.dn_od_sj IS NOT NULL AND t.dn_od_sj <> ''
 			%s
 		),
@@ -540,6 +546,25 @@ func SaveLSPB(c *gin.Context) {
 
 	if noDO == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "DN / OD / SJ Number wajib diisi"})
+		return
+	}
+
+	// 🔒 PENJAGAAN ANTI-DOUBLE: DN / OD / SJ tidak boleh sama
+	var dupCount int64
+	if !isEdit {
+		database.Table("public.opr_t_transportlspb").
+			Where("UPPER(TRIM(dn_od_sj)) = UPPER(TRIM(?))", noDO).
+			Count(&dupCount)
+	} else if !strings.EqualFold(strings.TrimSpace(noDO), strings.TrimSpace(originalNoDO)) {
+		database.Table("public.opr_t_transportlspb").
+			Where("UPPER(TRIM(dn_od_sj)) = UPPER(TRIM(?)) AND UPPER(TRIM(dn_od_sj)) <> UPPER(TRIM(?))", noDO, originalNoDO).
+			Count(&dupCount)
+	}
+	if dupCount > 0 {
+		c.JSON(http.StatusConflict, gin.H{
+			"status":  "error",
+			"message": fmt.Sprintf("Nomor DN / OD / SJ %s sudah terdaftar! Tidak boleh double.", noDO),
+		})
 		return
 	}
 
