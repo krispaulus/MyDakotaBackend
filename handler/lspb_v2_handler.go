@@ -314,7 +314,8 @@ func GetLSPBV2ReportList(c *gin.Context) {
 			SELECT DISTINCT ON (b.bbl_bttid)
 				TRIM(b.bbl_bttid) AS btt_key,
 				b.bbl_tanggal::date AS bbl_dt_diterima,
-				COALESCE(NULLIF(TRIM(to_jsonb(b)->>'bbl_penerima'), ''), NULLIF(TRIM(to_jsonb(b)->>'bbl_namapenerima'), ''), '') AS bbl_penerima
+				COALESCE(NULLIF(TRIM(to_jsonb(b)->>'bbl_penerima'), ''), NULLIF(TRIM(to_jsonb(b)->>'bbl_namapenerima'), ''), '') AS bbl_penerima,
+				COALESCE(NULLIF(TRIM(to_jsonb(b)->>'bbl_foto'), ''), '') AS bbl_foto
 			FROM public.opr_t_ebbl b
 			INNER JOIN distinct_btt db ON db.nomorbtt = b.bbl_bttid
 			WHERE UPPER(TRIM(COALESCE(b.bbl_terimayn, ''))) = 'Y'
@@ -379,6 +380,7 @@ func GetLSPBV2ReportList(c *gin.Context) {
 			COALESCE(lt.udara, 0)::int AS udara,
 			COALESCE(f.raw_dt_diterima, bbl.bbl_dt_diterima) AS dt_diterima,
 			COALESCE(f.raw_nama_penerima, NULLIF(bbl.bbl_penerima, ''), '') AS nama_penerima,
+			COALESCE(bbl.bbl_foto, '') AS foto_pod,
 			f.is_gagal,
 			f.keterangan,
 			COALESCE(ksj.tgl_kembali_sj, f.raw_dt_dokumen_kembali) AS dt_dokumen_kembali,
@@ -438,6 +440,7 @@ func GetLSPBV2ReportList(c *gin.Context) {
 		RawVolume        float64    `gorm:"column:raw_volume"`
 		RawBerat         float64    `gorm:"column:raw_berat"`
 		ArtihNoKw        string     `gorm:"column:artih_nokw"`
+		FotoPOD          string     `gorm:"column:foto_pod"`
 	}
 
 	var rows []rawV2Row
@@ -556,6 +559,7 @@ func GetLSPBV2ReportList(c *gin.Context) {
 			"bttt_ukuran":               r.RawVolume,
 			"bttt_berat":                beratFinal,
 			"no_skb":                    r.NoSKB,
+			"foto_pod":                  r.FotoPOD,
 		})
 	}
 

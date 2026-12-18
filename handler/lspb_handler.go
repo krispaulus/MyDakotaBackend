@@ -232,7 +232,8 @@ func GetLSPBReportList(c *gin.Context) {
 			SELECT DISTINCT ON (TRIM(b.bbl_bttid))
 				TRIM(b.bbl_bttid) AS btt_key,
 				b.bbl_tanggal::date AS bbl_dt_diterima,
-				COALESCE(NULLIF(TRIM(to_jsonb(b)->>'bbl_penerima'), ''), NULLIF(TRIM(to_jsonb(b)->>'bbl_namapenerima'), ''), '') AS bbl_penerima
+				COALESCE(NULLIF(TRIM(to_jsonb(b)->>'bbl_penerima'), ''), NULLIF(TRIM(to_jsonb(b)->>'bbl_namapenerima'), ''), '') AS bbl_penerima,
+				COALESCE(NULLIF(TRIM(to_jsonb(b)->>'bbl_foto'), ''), '') AS bbl_foto
 			FROM public.opr_t_ebbl b
 			INNER JOIN distinct_btt db ON db.nomorbtt = TRIM(b.bbl_bttid)
 			WHERE UPPER(TRIM(COALESCE(b.bbl_terimayn, ''))) = 'Y'
@@ -273,6 +274,7 @@ func GetLSPBReportList(c *gin.Context) {
 				COALESCE(lt.udara, 0) AS udara,
 				COALESCE(f.raw_dt_diterima, bbl.bbl_dt_diterima) AS dt_diterima,
 				COALESCE(f.raw_nama_penerima, NULLIF(bbl.bbl_penerima, ''), '') AS nama_penerima,
+				COALESCE(bbl.bbl_foto, '') AS foto_pod,
 				COALESCE(inv.artih_nokw, '') AS artih_nokw,
 				COALESCE(tb.tgl_terima_btt_kembali, '') AS tgl_terima_btt_kembali
 			FROM filtered_raw f
@@ -401,7 +403,8 @@ func GetLSPBReportList(c *gin.Context) {
 			bttt_beratvol,
 			bttt_ukuran,
 			bttt_berat,
-			tgl_terima_btt_kembali
+			tgl_terima_btt_kembali,
+			foto_pod
 		FROM estimasi_lspb
 		WHERE 1=1
 	`, baseWhereSQL)

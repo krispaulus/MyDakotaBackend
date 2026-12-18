@@ -345,6 +345,7 @@ func GetDriverLoperResiHandler(c *gin.Context) {
 			COALESCE(NULLIF(e.bttt_jmlunit, 0), 1)::int AS koli,
 			GREATEST(COALESCE(e.bttt_berat, 0), COALESCE(e.bttt_beratvol, 0)) AS berat,
 			COALESCE(e.bttt_tagihtujuan, 0) AS nominal_cod,
+			COALESCE(NULLIF(TRIM(to_jsonb(eb)->>'bbl_foto'), ''), '') AS foto_pod,
 			CASE 
 				WHEN UPPER(x.hist_id) IN ('TERKIRIM', '7') THEN 'TERKIRIM'
 				WHEN x.hist_id <> '' THEN UPPER(x.hist_id)
@@ -352,6 +353,14 @@ func GetDriverLoperResiHandler(c *gin.Context) {
 			END AS status_antar
 		FROM driver_resi x
 		LEFT JOIN public.mkt_t_econote e ON TRIM(e.bttt_id) = TRIM(x.no_btt)
+		LEFT JOIN LATERAL (
+			SELECT b.bbl_foto
+			FROM public.opr_t_ebbl b
+			WHERE LEFT(TRIM(b.bbl_bttid), 16) = TRIM(x.no_btt)
+			  AND COALESCE(TRIM(b.bbl_aktifyn), 'Y') = 'Y'
+			ORDER BY b.bbl_tanggal DESC
+			LIMIT 1
+		) eb ON true
 		WHERE COALESCE(TRIM(x.no_btt), '') <> ''
 		  AND UPPER(COALESCE(x.hist_id, '')) NOT IN ('TERKIRIM', '7')
 		  %s
