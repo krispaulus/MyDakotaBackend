@@ -656,6 +656,17 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 		noJurnalRealisasi = "-"
 	}
 
+	var dirOpsNama string
+	if err := database.Raw(`
+		SELECT COALESCE(TRIM(set_varvalue), '')
+		FROM public.glb_m_param
+		WHERE UPPER(REPLACE(TRIM(set_varname), '_', ' ')) = 'DIREKTUR OPERASIONAL'
+		ORDER BY CASE WHEN TRIM(COALESCE(set_cabid::text, '')) IN ('1', '001') THEN 0 ELSE 1 END
+		LIMIT 1
+	`).Scan(&dirOpsNama).Error; err != nil {
+		fmt.Println("ERR ambil DIREKTUR OPERASIONAL:", err)
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"status": "success",
 		"data": gin.H{
@@ -679,6 +690,7 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 			"nm_sopir2":           sjInfo.NmSopir2,
 			"tgl_berangkat":       sjInfo.TglBerangkat,
 			"tgl_kembali":         sjInfo.TglKembali,
+			"dir_ops_nama":        dirOpsNama,
 		},
 	})
 }
