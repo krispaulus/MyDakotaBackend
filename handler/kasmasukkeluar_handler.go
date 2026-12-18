@@ -242,25 +242,26 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 		ItemName string  `gorm:"column:item_name" json:"item_name"`
 		Nominal  float64 `gorm:"column:nominal" json:"nominal"`
 	}
+
 	var uangMukaList []UMItem
 	database.Raw(`
 		SELECT 
-			TRIM(tb.tri_bplkid) AS item_id,
+			TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid)) AS item_id,
 			COALESCE(
-				NULLIF(TRIM(b.bplk_nama), ''),
-				NULLIF(TRIM(bu.bplku_nama), ''),
 				NULLIF(TRIM(it.item_name), ''),
-				TRIM(tb.tri_bplkid)
+				NULLIF(TRIM(b.bplk_nama), ''),
+				'Biaya Operasional'
 			) AS item_name,
 			COALESCE(tb.tri_nominal, 0) AS nominal
 		FROM public.opr_m_trayekbplk tb
-		INNER JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(tb.tri_bplkid)
-		LEFT JOIN public.opr_m_bplk_urut bu ON TRIM(bu.bplku_id) = TRIM(tb.tri_bplksubid)
-		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id) = TRIM(tb.tri_bplkid)
+		LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(tb.tri_bplkid)
+		LEFT JOIN public.gl_m_item it ON 
+			(LEFT(LTRIM(TRIM(it.item_id::varchar), E'\uFEFF'), 3) || LPAD(SUBSTRING(LTRIM(TRIM(it.item_id::varchar), E'\uFEFF') FROM 4), 10, '0'))
+			=
+			(LEFT(TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid)), 3) || LPAD(SUBSTRING(TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid)) FROM 4), 10, '0'))
 		WHERE TRIM(tb.tri_hid) = TRIM(?)
 		  AND UPPER(TRIM(COALESCE(tb.tri_umyn, 'Y'))) = 'Y'
-		  AND COALESCE(tb.tri_nominal, 0) > 0
-		ORDER BY tb.tri_umyn DESC, b.bplk_nama ASC
+		ORDER BY tb.tri_umyn DESC, item_name ASC
 	`, sjInfo.TrayekID).Scan(&uangMukaList)
 
 	if len(uangMukaList) == 0 {
@@ -327,19 +328,8 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 	database.Raw(`
 		SELECT 
 			TRIM(r.sjr_bplkid) AS item_id,
-			COALESCE(
-				NULLIF(TRIM(b.bplk_nama), ''),
-				NULLIF(TRIM(it.item_name), ''),
-				NULLIF(TRIM(bu.bplku_nama), ''),
-				NULLIF(TRIM(r.sjr_ket), ''),
-				TRIM(r.sjr_bplkid)
-			) AS item_name,
-			COALESCE(
-				NULLIF(TRIM(r.sjr_ket), ''),
-				NULLIF(TRIM(b.bplk_nama), ''),
-				NULLIF(TRIM(it.item_name), ''),
-				''
-			) AS ket,
+			COALESCE(it.item_name, r.sjr_ket, 'Biaya Operasional') AS item_name,
+			COALESCE(r.sjr_ket, it.item_name, '') AS ket,
 			COALESCE(r.sjr_nominal, 0) AS nominal,
 			COALESCE(r.sjr_nominalum, 0) AS nominal_um,
 			TRIM(COALESCE(
@@ -348,11 +338,12 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 				'E101040030'
 			)) AS acc_code
 		FROM public.opr_t_esuratjalanrealisasi r
-		LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(r.sjr_bplkid)
-		LEFT JOIN public.opr_m_bplk_urut bu ON TRIM(bu.bplku_id) = TRIM(r.sjr_bplkid)
-		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id::varchar) = TRIM(r.sjr_bplkid::varchar)
+		LEFT JOIN public.gl_m_item it ON 
+			(LEFT(LTRIM(TRIM(it.item_id::varchar), E'\uFEFF'), 3) || LPAD(SUBSTRING(LTRIM(TRIM(it.item_id::varchar), E'\uFEFF') FROM 4), 10, '0'))
+			=
+			(LEFT(TRIM(r.sjr_bplkid::varchar), 3) || LPAD(SUBSTRING(TRIM(r.sjr_bplkid::varchar) FROM 4), 10, '0'))
 		WHERE UPPER(TRIM(r.sjr_sjhid)) = UPPER(TRIM(?))
-		  AND UPPER(TRIM(COALESCE(it.item_name, b.bplk_nama, r.sjr_ket, ''))) NOT LIKE '%UANG MUKA%'
+		  AND UPPER(TRIM(COALESCE(it.item_name, r.sjr_ket, ''))) NOT LIKE '%UANG MUKA%'
 		  AND TRIM(COALESCE(to_jsonb(it)->>'item_owncaid', to_jsonb(it)->>'item_caid', '')) <> 'A104010200'
 		ORDER BY item_name ASC
 	`, stNumber).Scan(&rincianRealisasi)
@@ -931,7 +922,10 @@ func PostingRealisasiBPLKHandler(c *gin.Context) {
 			COALESCE(r.sjr_nominal, 0) AS nominal,
 			COALESCE(r.sjr_nominalum, 0) AS nominal_um
 		FROM public.opr_t_esuratjalanrealisasi r
-		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id::varchar) = TRIM(r.sjr_bplkid::varchar)
+		LEFT JOIN public.gl_m_item it ON 
+			(LEFT(LTRIM(TRIM(it.item_id::varchar), E'\uFEFF'), 3) || LPAD(SUBSTRING(LTRIM(TRIM(it.item_id::varchar), E'\uFEFF') FROM 4), 10, '0'))
+			=
+			(LEFT(TRIM(r.sjr_bplkid::varchar), 3) || LPAD(SUBSTRING(TRIM(r.sjr_bplkid::varchar) FROM 4), 10, '0'))
 		WHERE UPPER(TRIM(r.sjr_sjhid)) = UPPER(?)
 		  AND UPPER(TRIM(COALESCE(it.item_name, r.sjr_ket, ''))) NOT LIKE '%UANG MUKA%'
 		  AND TRIM(COALESCE(to_jsonb(it)->>'item_owncaid', to_jsonb(it)->>'item_caid', '')) <> 'A104010200'
