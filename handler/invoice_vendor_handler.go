@@ -201,10 +201,43 @@ func GetInvoiceVendorDetailHandler(c *gin.Context) {
 	ppnAmt := (header.TotalDPP * header.PPNRate) / 100
 	header.TotalTagihan = (header.TotalDPP + ppnAmt) - pphAmt
 
+	// Ambil data Jurnal untuk cetak Voucher Pengeluaran Kas (jika sudah posting)
+	var jurnalHeader map[string]interface{}
+	var jurnalDetails []map[string]interface{}
+	jurNo := strings.TrimSpace(header.NoJurnal)
+	if jurNo != "" && jurNo != "-" {
+		database.Raw(`
+			SELECT
+				tjurh_no,
+				TO_CHAR(tjurh_tanggal, 'DD/MM/YYYY') AS tjurh_tanggal,
+				COALESCE(tjurh_keterangan, '') AS tjurh_keterangan,
+				COALESCE(tjurh_type, '') AS tjurh_type
+			FROM public.gl_t_jurnalh
+			WHERE TRIM(tjurh_no) = TRIM(?)
+			LIMIT 1
+		`, jurNo).Scan(&jurnalHeader)
+
+		database.Raw(`
+			SELECT
+				d.tjurd_acccode,
+				COALESCE(CAST(d.tjurd_agenid AS VARCHAR), '1') AS tjurd_agenid,
+				COALESCE(ca.ca_name, '') AS acc_name,
+				COALESCE(d.tjurd_keterangan, '') AS tjurd_keterangan,
+				COALESCE(d.tjurd_debet, 0) AS tjurd_debet,
+				COALESCE(d.tjurd_kredit, 0) AS tjurd_kredit
+			FROM public.gl_t_jurnald d
+			LEFT JOIN public.gl_m_chartaccount ca ON TRIM(ca.ca_id) = TRIM(d.tjurd_acccode)
+			WHERE TRIM(d.tjurd_tjurhno) = TRIM(?)
+			ORDER BY d.tjurd_acccode ASC, d.tjurd_agenid ASC
+		`, jurNo).Scan(&jurnalDetails)
+	}
+
 	c.JSON(http.StatusOK, gin.H{
-		"status":  "success",
-		"header":  header,
-		"details": details,
+		"status":         "success",
+		"header":         header,
+		"details":        details,
+		"jurnal_header":  jurnalHeader,
+		"jurnal_details": jurnalDetails,
 	})
 }
 

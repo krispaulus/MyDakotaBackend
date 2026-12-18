@@ -276,9 +276,6 @@ func CreateCustomerHandler(c *gin.Context) {
 
 	// 🎯 RESOLVE AGEN AKTIF (Prioritaskan cust_agenid / cust_kotaid dari frontend dropdown)
 	rawAgenSource := strings.TrimSpace(input.CustAgenID)
-	if rawAgenSource == "" {
-		rawAgenSource = valKotaID
-	}
 	if rawAgenSource == "" && agenExists {
 		rawAgenSource = fmt.Sprintf("%v", ctxAgenID)
 	}
