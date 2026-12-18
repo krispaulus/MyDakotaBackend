@@ -246,14 +246,21 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 	database.Raw(`
 		SELECT 
 			TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid)) AS item_id,
-			COALESCE(NULLIF(TRIM(b.bplk_nama), ''), NULLIF(TRIM(it.item_name), ''), 'Biaya Operasional') AS item_name,
+			COALESCE(
+				NULLIF(TRIM(bu.bplku_nama), ''),
+				NULLIF(TRIM(b.bplk_nama), ''),
+				NULLIF(TRIM(it.item_name), ''),
+				'BIAYA OPERASIONAL ' || TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid))
+			) AS item_name,
 			COALESCE(tb.tri_nominal, 0) AS nominal
 		FROM public.opr_m_trayekbplk tb
-		LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(tb.tri_bplkid)
+		LEFT JOIN public.opr_m_bplk_urut bu ON TRIM(bu.bplku_id) = TRIM(tb.tri_bplksubid)
+		LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid))
 		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id) = TRIM(COALESCE(NULLIF(TRIM(tb.tri_bplksubid), ''), tb.tri_bplkid))
 		WHERE TRIM(tb.tri_hid) = TRIM(?)
 		  AND UPPER(TRIM(COALESCE(tb.tri_umyn, 'Y'))) = 'Y'
-		ORDER BY tb.tri_umyn DESC, item_name ASC
+		  AND COALESCE(tb.tri_nominal, 0) > 0
+		ORDER BY tb.tri_bplksubid ASC
 	`, sjInfo.TrayekID).Scan(&uangMukaList)
 
 	if len(uangMukaList) == 0 {
@@ -320,8 +327,20 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 	database.Raw(`
 		SELECT 
 			TRIM(r.sjr_bplkid) AS item_id,
-			COALESCE(it.item_name, r.sjr_ket, 'Biaya Operasional') AS item_name,
-			COALESCE(r.sjr_ket, it.item_name, '') AS ket,
+			COALESCE(
+				NULLIF(TRIM(bu.bplku_nama), ''),
+				NULLIF(TRIM(b.bplk_nama), ''),
+				NULLIF(TRIM(it.item_name), ''),
+				NULLIF(TRIM(r.sjr_ket), ''),
+				'BIAYA OPERASIONAL'
+			) AS item_name,
+			COALESCE(
+				NULLIF(TRIM(r.sjr_ket), ''),
+				NULLIF(TRIM(bu.bplku_nama), ''),
+				NULLIF(TRIM(b.bplk_nama), ''),
+				it.item_name,
+				''
+			) AS ket,
 			COALESCE(r.sjr_nominal, 0) AS nominal,
 			COALESCE(r.sjr_nominalum, 0) AS nominal_um,
 			TRIM(COALESCE(
@@ -330,6 +349,8 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 				'E101040030'
 			)) AS acc_code
 		FROM public.opr_t_esuratjalanrealisasi r
+		LEFT JOIN public.opr_m_bplk_urut bu ON TRIM(bu.bplku_id) = TRIM(COALESCE(NULLIF(TRIM(r.sjr_bplkidum), ''), r.sjr_bplkid))
+		LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(COALESCE(NULLIF(TRIM(r.sjr_bplkidum), ''), r.sjr_bplkid))
 		LEFT JOIN public.gl_m_item it ON TRIM(it.item_id::varchar) = TRIM(r.sjr_bplkid::varchar)
 		WHERE UPPER(TRIM(r.sjr_sjhid)) = UPPER(TRIM(?))
 		  AND UPPER(TRIM(COALESCE(it.item_name, r.sjr_ket, ''))) NOT LIKE '%UANG MUKA%'
