@@ -209,25 +209,42 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 		return
 	}
 
-	// 1. Ambil info Surat Jalan (Kendaraan, Trayek, Tanggal Berangkat & Kembali)
+	// 1. Ambil info Surat Jalan (Kendaraan, Trayek, Driver, Tanggal Berangkat & Kembali)
 	var sjInfo struct {
 		SJHID        string `gorm:"column:sjh_id"`
 		KendID       string `gorm:"column:sjh_kendid"`
+		JnsKendNama  string `gorm:"column:jnskend_nama"`
 		TrayekID     string `gorm:"column:sjh_trayekid"`
+		TrayekNama   string `gorm:"column:trh_name"`
+		Sopir1NIP    string `gorm:"column:sopir1_nip"`
+		NmSopir1     string `gorm:"column:nm_sopir1"`
+		Sopir2NIP    string `gorm:"column:sopir2_nip"`
+		NmSopir2     string `gorm:"column:nm_sopir2"`
 		TglBerangkat string `gorm:"column:tgl_berangkat"`
 		TglKembali   string `gorm:"column:tgl_kembali"`
 		ApproveYN    string `gorm:"column:sjh_approve"`
 	}
 	errSJ := database.Raw(`
 		SELECT 
-			TRIM(sjh_id) AS sjh_id,
-			TRIM(COALESCE(sjh_kendid, '')) AS sjh_kendid,
-			TRIM(COALESCE(sjh_trayekid, '')) AS sjh_trayekid,
-			TO_CHAR(sjh_tanggal, 'YYYY-MM-DD') AS tgl_berangkat,
-			TO_CHAR(COALESCE(sjh_tanggalkembali, CURRENT_DATE), 'YYYY-MM-DD') AS tgl_kembali,
-			COALESCE(sjh_approve, 'N') AS sjh_approve
-		FROM public.opr_t_esuratjalan
-		WHERE UPPER(TRIM(sjh_id)) = UPPER(TRIM(?))
+			TRIM(sj.sjh_id) AS sjh_id,
+			TRIM(COALESCE(sj.sjh_kendid, '')) AS sjh_kendid,
+			COALESCE(TRIM(jk.jnskend_nama), '') AS jnskend_nama,
+			TRIM(COALESCE(sj.sjh_trayekid, '')) AS sjh_trayekid,
+			COALESCE(TRIM(th.trh_name), '') AS trh_name,
+			TRIM(COALESCE(sj.sjh_sopir1_nip, '')) AS sopir1_nip,
+			COALESCE(TRIM(s1.kry_nama), '') AS nm_sopir1,
+			TRIM(COALESCE(sj.sjh_sopir2_nip, '')) AS sopir2_nip,
+			COALESCE(TRIM(s2.kry_nama), '') AS nm_sopir2,
+			TO_CHAR(sj.sjh_tanggal, 'YYYY-MM-DD') AS tgl_berangkat,
+			TO_CHAR(COALESCE(sj.sjh_tanggalkembali, CURRENT_DATE), 'YYYY-MM-DD') AS tgl_kembali,
+			COALESCE(sj.sjh_approve, 'N') AS sjh_approve
+		FROM public.opr_t_esuratjalan sj
+		LEFT JOIN public.opr_m_trayekh th ON TRIM(th.trh_id) = TRIM(sj.sjh_trayekid)
+		LEFT JOIN public.glb_m_kendaraan k ON UPPER(REPLACE(TRIM(k.kend_id), ' ', '')) = UPPER(REPLACE(TRIM(sj.sjh_kendid), ' ', ''))
+		LEFT JOIN public.glb_m_jnskend jk ON TRIM(jk.jnskend_id::varchar) = TRIM(k.kend_jenis::varchar)
+		LEFT JOIN public.hrd_m_karyawan s1 ON TRIM(s1.kry_nip) = TRIM(sj.sjh_sopir1_nip)
+		LEFT JOIN public.hrd_m_karyawan s2 ON TRIM(s2.kry_nip) = TRIM(sj.sjh_sopir2_nip)
+		WHERE UPPER(TRIM(sj.sjh_id)) = UPPER(TRIM(?))
 		LIMIT 1
 	`, stNumber).Scan(&sjInfo).Error
 
@@ -654,6 +671,14 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 			"no_jurnal_komisi":    noJurnalKomisi,
 			"posting_realisasi":   postingRealisasi,
 			"no_jurnal_realisasi": noJurnalRealisasi,
+			"trayek_nama":         sjInfo.TrayekNama,
+			"jnskend_nama":        sjInfo.JnsKendNama,
+			"sopir1_nip":          sjInfo.Sopir1NIP,
+			"nm_sopir1":           sjInfo.NmSopir1,
+			"sopir2_nip":          sjInfo.Sopir2NIP,
+			"nm_sopir2":           sjInfo.NmSopir2,
+			"tgl_berangkat":       sjInfo.TglBerangkat,
+			"tgl_kembali":         sjInfo.TglKembali,
 		},
 	})
 }
