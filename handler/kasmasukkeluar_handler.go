@@ -538,15 +538,33 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 		WHERE UPPER(REPLACE(TRIM(COALESCE(sp.spt_nomobil::varchar, '')), ' ', '')) = UPPER(REPLACE(TRIM(?), ' ', ''))
 		  AND (
 			UPPER(TRIM(COALESCE(sp.spt_surattugas::varchar, ''))) = UPPER(TRIM(?))
-			OR (
-				sp.spt_tanggal::date BETWEEN ?::date AND ?::date
-			)
+			OR sp.spt_tanggal::date BETWEEN ?::date AND ?::date
 		  )
 		ORDER BY sp.spt_eid ASC, c.bttt_id ASC
 	`, sjInfo.KendID, stNumber, sjInfo.TglBerangkat, sjInfo.TglKembali).Scan(&spList)
 
+	// Catat BTT yang sudah terinput manual di opr_t_ekomisitemp supaya tidak dobel
+	manualBTTMap := make(map[string]bool)
+	var existingManualBTT []string
+	database.Raw(`
+		SELECT UPPER(TRIM(COALESCE(no_btt, '')))
+		FROM public.opr_t_ekomisitemp
+		WHERE UPPER(TRIM(sj_id)) = UPPER(TRIM(?))
+	`, stNumber).Scan(&existingManualBTT)
+	for _, btt := range existingManualBTT {
+		if btt != "" {
+			manualBTTMap[btt] = true
+		}
+	}
+
+	seenBTT := make(map[string]bool)
 	for _, item := range spList {
 		upBTT := strings.ToUpper(strings.TrimSpace(item.BTTID))
+		if manualBTTMap[upBTT] || seenBTT[upBTT] {
+			continue
+		}
+		seenBTT[upBTT] = true
+
 		if strings.Contains(upBTT, "A") || strings.Contains(upBTT, "B") {
 			jh := hitungJasaHandling(item.BTTAsalKota, item.BTTTujKota, item.Harga, item.Berat)
 			komisiList = append(komisiList, KomisiBPLKItem{
@@ -571,41 +589,148 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 				LIMIT 1
 			`, item.AsalKota, item.TujuanKota, item.SPTService).Scan(&tarifTransit)
 
-			if tarifTransit > 0 {
-				komisiList = append(komisiList, KomisiBPLKItem{
-					No:         item.SPTID,
-					NoBTT:      item.BTTID,
-					Layanan:    "PAKET",
-					BiayaKirim: 0,
-					Tarif:      tarifTransit,
-					AsalKota:   item.AsalKota,
-					TujuanKota: item.TujuanKota,
-					BeratBTT:   item.Berat,
-					Komisi:     item.Berat * tarifTransit,
-					Source:     "AUTO",
-				})
+			// Fallback tarif jika kategori 0 / servicetype tidak cocok (sesuai logika suggestion)
+			if tarifTransit <= 0 {
+				database.Raw(`
+					SELECT COALESCE(tr_nominal, 0)
+					FROM public.opr_m_tariftransit
+					WHERE UPPER(TRIM(tr_kotaasal)) = ? AND UPPER(TRIM(tr_kotatujuan)) = ?
+					LIMIT 1
+				`, item.AsalKota, item.TujuanKota).Scan(&tarifTransit)
 			}
+
+			layananLabel := "PAKET"
+			if tarifTransit <= 0 {
+				layananLabel = "PAKET (BELUM ADA TARIF)"
+			}
+			komisiList = append(komisiList, KomisiBPLKItem{
+				No:         item.SPTID,
+				NoBTT:      item.BTTID,
+				Layanan:    layananLabel,
+				BiayaKirim: 0,
+				Tarif:      tarifTransit,
+				AsalKota:   item.AsalKota,
+				TujuanKota: item.TujuanKota,
+				BeratBTT:   item.Berat,
+				Komisi:     item.Berat * tarifTransit,
+				Source:     "AUTO",
+			})
 		}
 	}
 
-	// 5B. Komisi Manual dari opr_t_ekomisitemp
-	// 5B. Komisi Manual dari opr_t_ekomisitemp
-	database.Exec(`
-		CREATE TABLE IF NOT EXISTS public.opr_t_ekomisitemp (
-			id SERIAL PRIMARY KEY,
-			sj_id VARCHAR(50),
-			no VARCHAR(100),
-			no_btt VARCHAR(100),
-			layanan VARCHAR(50),
-			biaya_kirim NUMERIC(18,2) DEFAULT 0,
-			tarif NUMERIC(18,4) DEFAULT 0,
-			asalkota VARCHAR(100),
-			tujuankota VARCHAR(100),
-			beratkg NUMERIC(18,2) DEFAULT 0,
-			komisi NUMERIC(18,2) DEFAULT 0
-		)
-	`)
+	// 5B. Komisi dari eLoper (via opr_t_loadingh -> opr_t_eloper -> opr_t_eloperdetail)
+	type loperBTT struct {
+		LoperID     string  `gorm:"column:loper_eid"`
+		BTTID       string  `gorm:"column:bttt_id"`
+		Berat       float64 `gorm:"column:bttt_berat"`
+		Harga       float64 `gorm:"column:bttt_harga"`
+		PaketYN     string  `gorm:"column:bttt_paketyn"`
+		ServID      int     `gorm:"column:bttt_servid"`
+		Series      string  `gorm:"column:bttt_series"`
+		BTTAsalKota string  `gorm:"column:asal_kota"`
+		BTTTujKota  string  `gorm:"column:tujuan_kota"`
+	}
 
+	var loperList []loperBTT
+	database.Raw(`
+		SELECT DISTINCT
+			TRIM(el.loper_eid::varchar) AS loper_eid,
+			TRIM(c.bttt_id::varchar) AS bttt_id,
+			COALESCE(c.bttt_berat, 0) AS bttt_berat,
+			COALESCE(c.bttt_harga, 0) AS bttt_harga,
+			UPPER(TRIM(COALESCE(c.bttt_paketyn, 'Y'))) AS bttt_paketyn,
+			CASE 
+				WHEN TRIM(COALESCE(c.bttt_servid::varchar, '')) ~ '^[0-9]+$' 
+				THEN TRIM(c.bttt_servid::varchar)::int 
+				ELSE 0 
+			END AS bttt_servid,
+			UPPER(TRIM(COALESCE(to_jsonb(c)->>'bttt_series', ''))) AS bttt_series,
+			UPPER(TRIM(COALESCE(ag.agen_kota, c.bttt_asalkota, ''))) AS asal_kota,
+			UPPER(TRIM(COALESCE(c.bttt_tujuankota, ''))) AS tujuan_kota
+		FROM public.opr_t_eloper el
+		JOIN public.opr_t_loadingh lh ON TRIM(lh.loadh_id::varchar) = TRIM(el.loper_loadhid::varchar)
+		JOIN public.opr_t_eloperdetail ld ON TRIM(ld.loperd_eloperid::varchar) = TRIM(el.loper_eid::varchar)
+		JOIN public.mkt_t_econote c ON TRIM(c.bttt_id::varchar) = TRIM(ld.loperd_bttid::varchar)
+		LEFT JOIN public.opr_t_ebbl eb ON TRIM(eb.bbl_bttid::varchar) = TRIM(ld.loperd_bttid::varchar)
+		LEFT JOIN public.glb_m_agen ag ON LTRIM(TRIM(ag.agen_id::varchar), '0') = LTRIM(TRIM(c.bttt_asalagenid::varchar), '0')
+		WHERE UPPER(TRIM(lh.loadh_sjhid::varchar)) = UPPER(TRIM(?))
+		  AND UPPER(TRIM(COALESCE(el.loper_aktifyn, 'Y'))) = 'Y'
+		ORDER BY loper_eid ASC, bttt_id ASC
+	`, stNumber).Scan(&loperList)
+
+	for _, item := range loperList {
+		upBTT := strings.ToUpper(strings.TrimSpace(item.BTTID))
+		if manualBTTMap[upBTT] || seenBTT[upBTT] {
+			continue
+		}
+		seenBTT[upBTT] = true
+
+		if item.Series == "A" || item.Series == "B" {
+			jh := hitungJasaHandling(item.BTTAsalKota, item.BTTTujKota, item.Harga, item.Berat)
+			komisiList = append(komisiList, KomisiBPLKItem{
+				No:         item.LoperID,
+				NoBTT:      item.BTTID,
+				Layanan:    "JASA HANDLING (" + item.Series + ")",
+				BiayaKirim: item.Harga,
+				Tarif:      0,
+				AsalKota:   item.BTTAsalKota,
+				TujuanKota: item.BTTTujKota,
+				BeratBTT:   item.Berat,
+				Komisi:     jh,
+				Source:     "AUTO",
+			})
+		} else if item.PaketYN == "N" {
+			komisiList = append(komisiList, KomisiBPLKItem{
+				No:         item.LoperID,
+				NoBTT:      item.BTTID,
+				Layanan:    "Carter",
+				BiayaKirim: item.Harga,
+				Tarif:      0.03,
+				AsalKota:   "-",
+				TujuanKota: "-",
+				BeratBTT:   0,
+				Komisi:     item.Harga * 0.03,
+				Source:     "AUTO",
+			})
+		} else {
+			var tarifLoper float64
+			database.Raw(`
+				SELECT COALESCE(tr_nominal, 0)
+				FROM public.opr_m_tariftransit
+				WHERE UPPER(TRIM(tr_kotaasal)) = ? AND UPPER(TRIM(tr_kotatujuan)) = ?
+				  AND tr_kategori = 1 AND tr_servicetype = ?
+				LIMIT 1
+			`, item.BTTAsalKota, item.BTTTujKota, item.ServID).Scan(&tarifLoper)
+
+			if tarifLoper <= 0 {
+				database.Raw(`
+					SELECT COALESCE(tr_nominal, 0)
+					FROM public.opr_m_tariftransit
+					WHERE UPPER(TRIM(tr_kotaasal)) = ? AND UPPER(TRIM(tr_kotatujuan)) = ?
+					LIMIT 1
+				`, item.BTTAsalKota, item.BTTTujKota).Scan(&tarifLoper)
+			}
+
+			layananLabel := "Regular"
+			if tarifLoper <= 0 {
+				layananLabel = "Regular (BELUM ADA TARIF)"
+			}
+			komisiList = append(komisiList, KomisiBPLKItem{
+				No:         item.LoperID,
+				NoBTT:      item.BTTID,
+				Layanan:    layananLabel,
+				BiayaKirim: 0,
+				Tarif:      tarifLoper,
+				AsalKota:   item.BTTAsalKota,
+				TujuanKota: item.BTTTujKota,
+				BeratBTT:   item.Berat,
+				Komisi:     item.Berat * tarifLoper,
+				Source:     "AUTO",
+			})
+		}
+	}
+
+	// 5C. Komisi Manual dari opr_t_ekomisitemp
 	var manualKomisi []KomisiBPLKItem
 	database.Raw(`
 		SELECT 
@@ -1192,16 +1317,51 @@ func GetCashBankListHandler(c *gin.Context) {
 		query = query.Where("cb.cb_id ILIKE ?", "%"+noTrans+"%")
 	}
 
-	// 2. Kunci filter cabang jika bukan Pusat/Holding
+	// 2. Filter spesifik sesuai agen / cabang (tidak dicampur)
 	if !isPusat && agenID != "" {
 		agenNoZero := strings.TrimLeft(agenID, "0")
+		if agenNoZero == "" {
+			agenNoZero = "0"
+		}
 		agen3Digit := fmt.Sprintf("%03s", agenNoZero)
 		query = query.Where(`(
-			TRIM(BOTH FROM COALESCE(cb.cb_transagenid, cb.cb_agenid, '')::varchar) IN (?, ?, ?)
-			OR UPPER(TRIM(COALESCE(a.agen_nama, ''))) = UPPER(?)
-		)`, agenID, agenNoZero, agen3Digit, cabangNama)
-	} else if cabangNama != "" {
-		query = query.Where("UPPER(TRIM(a.agen_nama)) = UPPER(?)", cabangNama)
+			LEFT(TRIM(cb.cb_id), 3) = ?
+			OR TRIM(BOTH FROM COALESCE(cb.cb_transagenid, cb.cb_agenid, '')::varchar) IN (?, ?, ?)
+		)`, agen3Digit, agenID, agenNoZero, agen3Digit)
+	} else if cabangNama != "" && !strings.EqualFold(cabangNama, "ALL") && cabangNama != "-- SEMUA CABANG --" {
+		// Filter berdasarkan nama cabang yang dipilih di dropdown
+		var targetAgenID string
+		database.Raw(`
+			SELECT TRIM(agen_id::varchar)
+			FROM public.glb_m_agen
+			WHERE UPPER(TRIM(agen_nama)) = UPPER(TRIM(?))
+			LIMIT 1
+		`, cabangNama).Scan(&targetAgenID)
+
+		if targetAgenID != "" {
+			targetNoZero := strings.TrimLeft(targetAgenID, "0")
+			if targetNoZero == "" {
+				targetNoZero = "0"
+			}
+			target3Digit := fmt.Sprintf("%03s", targetNoZero)
+			query = query.Where(`(
+				LEFT(TRIM(cb.cb_id), 3) = ?
+				OR TRIM(BOTH FROM COALESCE(cb.cb_transagenid, cb.cb_agenid, '')::varchar) IN (?, ?, ?)
+			)`, target3Digit, targetAgenID, targetNoZero, target3Digit)
+		} else {
+			query = query.Where("UPPER(TRIM(a.agen_nama)) = UPPER(?)", cabangNama)
+		}
+	} else if isPusat && agenID != "" && !strings.EqualFold(cabangNama, "ALL") {
+		// Saat Pusat/Holding tidak memilih "ALL", tetap tampilkan khusus agen aktif (misal DLI PUSAT -> 001)
+		agenNoZero := strings.TrimLeft(agenID, "0")
+		if agenNoZero == "" {
+			agenNoZero = "0"
+		}
+		agen3Digit := fmt.Sprintf("%03s", agenNoZero)
+		query = query.Where(`(
+			LEFT(TRIM(cb.cb_id), 3) = ?
+			OR TRIM(BOTH FROM COALESCE(cb.cb_transagenid, cb.cb_agenid, '')::varchar) IN (?, ?, ?)
+		)`, agen3Digit, agenID, agenNoZero, agen3Digit)
 	}
 
 	if aktifYN != "" {
