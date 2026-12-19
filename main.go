@@ -632,6 +632,7 @@ func main() {
 			authorized.POST("/gl/pembayaran-vendor/:id/posting", handler.PostingPembayaranVendorHandler)
 			authorized.POST("/gl/pembayaran-vendor/:id/unposting", handler.UnpostingPembayaranVendorHandler)
 			authorized.DELETE("/gl/pembayaran-vendor/:id", handler.DeletePembayaranVendorHandler)
+			authorized.GET("/gl/pembayaran-vendor/print", handler.PrintPembayaranVendorHandler)
 
 			authorized.GET("/gl/posting-jurnal/status", handler.GetPostingJurnalStatusHandler)
 			authorized.POST("/gl/posting-jurnal/process", handler.ProcessPostingJurnalHandler)

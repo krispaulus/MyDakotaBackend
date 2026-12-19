@@ -108,9 +108,18 @@ func GetPembayaranVendorListHandler(c *gin.Context) {
 		Joins("LEFT JOIN public.apt_t_invoicevendorh iv ON TRIM(BOTH FROM CAST(d.trectd_aptivhid AS VARCHAR)) = TRIM(BOTH FROM CAST(iv.aptivh_id AS VARCHAR))").
 		Where("COALESCE(h.tpayh_no, '') <> ''")
 
-	cbID := c.Query("cbid")
-	if cbID != "" {
-		query = query.Where("CAST(h.tpayh_cbid AS VARCHAR) = ?", cbID)
+	cbID := strings.TrimSpace(c.Query("cbid"))
+	if cbID != "" && strings.ToUpper(cbID) != "ALL" {
+		cbNum, err := strconv.Atoi(cbID)
+		if err == nil {
+			cbPad := fmt.Sprintf("%03d", cbNum)
+			query = query.Where(
+				"(CAST(h.tpayh_cbid AS VARCHAR) = ? OR LPAD(CAST(h.tpayh_cbid AS VARCHAR), 3, '0') = ? OR LEFT(TRIM(h.tpayh_no), 3) = ? OR LEFT(TRIM(d.trectd_aptivhid), 3) = ?)",
+				strconv.Itoa(cbNum), cbPad, cbPad, cbPad,
+			)
+		} else {
+			query = query.Where("CAST(h.tpayh_cbid AS VARCHAR) = ?", cbID)
+		}
 	}
 
 	// 🌟 Sembunyikan transaksi BATAL / VOID secara default jika show_deleted != 'Y'
@@ -207,7 +216,15 @@ func CreatePembayaranVendorHandler(c *gin.Context) {
 		"tpayh_updatetime": time.Now(),
 	}
 
-	if err := database.Table("public.gl_t_pembayaranvendorh").Create(insertHeader).Error; err != nil {
+	tx := database.Begin()
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+
+	if err := tx.Table("public.gl_t_pembayaranvendorh").Create(insertHeader).Error; err != nil {
+		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan Pembayaran Vendor: " + err.Error()})
 		return
 	}
@@ -215,14 +232,19 @@ func CreatePembayaranVendorHandler(c *gin.Context) {
 	// Insert detail per invoice SETELAH header berhasil disimpan
 	for _, item := range req.Details {
 		if strings.TrimSpace(item.InvoiceID) != "" {
-			database.Table("public.gl_t_pembayaranvendord").Create(map[string]interface{}{
+			if err := tx.Table("public.gl_t_pembayaranvendord").Create(map[string]interface{}{
 				"trectd_tpayhno":  strings.TrimSpace(req.TPayHNo),
 				"trectd_aptivhid": strings.TrimSpace(item.InvoiceID),
 				"trectd_nilai":    item.Nilai,
-			})
+			}).Error; err != nil {
+				tx.Rollback()
+				c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan detail invoice: " + err.Error()})
+				return
+			}
 		}
 	}
 
+	tx.Commit()
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
 		"message": "Pembayaran Vendor Berhasil Disimpan!",
@@ -375,6 +397,7 @@ func UpdatePembayaranVendorHandler(c *gin.Context) {
 func GetVendorInvoicesHandler(c *gin.Context) {
 	database := getPembayaranVendorDB(c)
 	vendID := c.Query("vend_id")
+	cbID := strings.TrimSpace(c.Query("cbid"))
 	startDate := c.Query("start_date")
 	endDate := c.Query("end_date")
 	bypassDate := c.Query("bypass_date")
@@ -401,6 +424,13 @@ func GetVendorInvoicesHandler(c *gin.Context) {
 		query = query.Where("aptivh_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")
 	}
 
+	if cbID != "" && strings.ToUpper(cbID) != "ALL" {
+		if cbNum, err := strconv.Atoi(cbID); err == nil {
+			cbPad := fmt.Sprintf("%03d", cbNum)
+			query = query.Where("LEFT(TRIM(aptivh_id), 3) = ?", cbPad)
+		}
+	}
+
 	var results []map[string]interface{}
 	if err := query.Order("aptivh_tanggal DESC").Scan(&results).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
@@ -413,7 +443,10 @@ func GetVendorInvoicesHandler(c *gin.Context) {
 func PrintPembayaranVendorHandler(c *gin.Context) {
 	database := getPembayaranVendorDB(c)
 	userID, _ := c.Get("username")
-	payNo := c.Param("id")
+	payNo := strings.TrimSpace(c.Query("no"))
+	if payNo == "" {
+		payNo = strings.TrimSpace(c.Param("id"))
+	}
 
 	// Update status print
 	database.Table("public.gl_t_pembayaranvendorh").

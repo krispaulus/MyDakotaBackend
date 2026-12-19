@@ -536,8 +536,14 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 		LEFT JOIN public.glb_m_agen ag2 ON LTRIM(TRIM(ag2.agen_id::varchar), '0') = LTRIM(TRIM(sp.spt_tujuanagenid::varchar), '0')
 		LEFT JOIN public.glb_m_agen agbtt ON LTRIM(TRIM(agbtt.agen_id::varchar), '0') = LTRIM(TRIM(c.bttt_asalagenid::varchar), '0')
 		WHERE UPPER(REPLACE(TRIM(COALESCE(sp.spt_nomobil::varchar, '')), ' ', '')) = UPPER(REPLACE(TRIM(?), ' ', ''))
-		  AND UPPER(TRIM(COALESCE(sp.spt_surattugas::varchar, ''))) = UPPER(TRIM(?))
-	`, sjInfo.KendID, stNumber).Scan(&spList)
+		  AND (
+			UPPER(TRIM(COALESCE(sp.spt_surattugas::varchar, ''))) = UPPER(TRIM(?))
+			OR (
+				sp.spt_tanggal::date BETWEEN ?::date AND ?::date
+			)
+		  )
+		ORDER BY sp.spt_eid ASC, c.bttt_id ASC
+	`, sjInfo.KendID, stNumber, sjInfo.TglBerangkat, sjInfo.TglKembali).Scan(&spList)
 
 	for _, item := range spList {
 		upBTT := strings.ToUpper(strings.TrimSpace(item.BTTID))
