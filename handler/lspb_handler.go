@@ -142,21 +142,9 @@ func GetLSPBReportList(c *gin.Context) {
 						ELSE NULL
 					END
 				) AS dt_handover,
-				COALESCE(
-					NULLIF(TRIM(t.pickupfrom), ''),
-					(
-						SELECT NULLIF(TRIM(t_hist.pickupfrom), '')
-						FROM public.opr_t_transportlspb t_hist
-						WHERE TRIM(COALESCE(t_hist.customerid, '')) = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))
-							AND NULLIF(TRIM(t_hist.pickupfrom), '') IS NOT NULL
-						  AND UPPER(TRIM(t_hist.pickupfrom)) NOT LIKE 'CGK%%'
-						ORDER BY t_hist.tanggal_handover DESC NULLS LAST
-						LIMIT 1
-					),
-					NULLIF(TRIM(k_asal.kota_nama), ''),
-					NULLIF(TRIM(a.agen_kota), ''),
-					''
-				) AS pickup_from,
+				NULLIF(TRIM(t.pickupfrom), '') AS raw_pickup_from,
+				NULLIF(TRIM(k_asal.kota_nama), '') AS asal_kota_nama,
+				NULLIF(TRIM(a.agen_kota), '') AS agen_kota_nama,
 				COALESCE(NULLIF(TRIM(e.bttt_tujuannama), ''), '-') AS bttt_tujuannama,
 				COALESCE(NULLIF(TRIM(e.bttt_tujuankota), ''), '-') AS bttt_tujuan_kota,
 				COALESCE(NULLIF(TRIM(e.bttt_asalkota), ''), 'BEKASI') AS bttt_asal_kota,
@@ -219,6 +207,18 @@ func GetLSPBReportList(c *gin.Context) {
 		distinct_btt AS (
 			SELECT DISTINCT nomorbtt FROM filtered_raw WHERE nomorbtt <> ''
 		),
+		pickup_hist_bulk AS (
+			SELECT DISTINCT ON (TRIM(COALESCE(t_hist.customerid, '')))
+				TRIM(COALESCE(t_hist.customerid, '')) AS cust_key,
+				TRIM(t_hist.pickupfrom) AS pickup_from
+			FROM public.opr_t_transportlspb t_hist
+			WHERE TRIM(COALESCE(t_hist.customerid, '')) IN (
+				SELECT DISTINCT customer_id FROM filtered_raw WHERE customer_id <> ''
+			)
+			  AND NULLIF(TRIM(t_hist.pickupfrom), '') IS NOT NULL
+			  AND UPPER(TRIM(t_hist.pickupfrom)) NOT LIKE 'CGK%%'
+			ORDER BY TRIM(COALESCE(t_hist.customerid, '')), t_hist.tanggal_handover DESC NULLS LAST
+		),
 		inv_bulk AS (
 			SELECT
 				TRIM(d.artid_bttid::varchar) AS btt_key,
@@ -275,6 +275,7 @@ func GetLSPBReportList(c *gin.Context) {
 		base_lspb AS (
 			SELECT
 				f.*,
+				COALESCE(f.raw_pickup_from, ph.pickup_from, f.asal_kota_nama, f.agen_kota_nama, '') AS pickup_from,
 				COALESCE(lt.darat, 0) AS darat,
 				COALESCE(lt.laut, 0) AS laut,
 				COALESCE(lt.udara, 0) AS udara,
@@ -284,6 +285,7 @@ func GetLSPBReportList(c *gin.Context) {
 				COALESCE(inv.artih_nokw, '') AS artih_nokw,
 				COALESCE(tb.tgl_terima_btt_kembali, '') AS tgl_terima_btt_kembali
 			FROM filtered_raw f
+			LEFT JOIN pickup_hist_bulk ph ON ph.cust_key = f.customer_id
 			LEFT JOIN inv_bulk inv ON inv.btt_key = f.nomorbtt
 			LEFT JOIN bbl_bulk bbl ON bbl.btt_key = f.nomorbtt
 			LEFT JOIN tb_bulk tb ON tb.btt_key = f.nomorbtt
