@@ -709,6 +709,7 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 					SELECT COALESCE(tr_nominal, 0)
 					FROM public.opr_m_tariftransit
 					WHERE UPPER(TRIM(tr_kotaasal)) = ? AND UPPER(TRIM(tr_kotatujuan)) = ?
+					  AND tr_kategori = 1
 					LIMIT 1
 				`, item.BTTAsalKota, item.BTTTujKota).Scan(&tarifLoper)
 			}
