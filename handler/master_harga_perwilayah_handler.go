@@ -108,7 +108,7 @@ func GetTarifTransitList(c *gin.Context) {
 
 // 2. AUTOCOMPLETE PROVINSI (Tembak db.DBDBS)
 func GetProvinsiOptions(c *gin.Context) {
-	database := db.DB // Panggil DB Master yang menyimpan ekodepos
+	database := db.DLIDB
 	var provs []string
 	database.Table("glb_m_ekodepos").
 		Where("propinsi IS NOT NULL AND propinsi != ''").
@@ -121,7 +121,7 @@ func GetProvinsiOptions(c *gin.Context) {
 
 // 3. AUTOCOMPLETE KOTA (Tembak db.DBDBS)
 func GetKotaByProvinsi(c *gin.Context) {
-	database := db.DB // Panggil DB Master yang menyimpan ekodepos
+	database := db.DLIDB
 	prov := c.Query("provinsi")
 	q := strings.TrimSpace(c.Query("query"))
 
@@ -141,7 +141,7 @@ func GetKotaByProvinsi(c *gin.Context) {
 
 // 3. CREATE TARIF TRANSIT (Dengan Check Duplicate)
 func CreateTarifTransit(c *gin.Context) {
-	database := db.DB
+	database := db.DLIDB
 	var req models.TarifTransitRequest
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -183,7 +183,7 @@ func CreateTarifTransit(c *gin.Context) {
 
 // 4. UPDATE TARIF TRANSIT
 func UpdateTarifTransit(c *gin.Context) {
-	database := db.DB
+	database := db.DLIDB
 	idStr := c.Param("id")
 
 	var req models.TarifTransitRequest
@@ -214,7 +214,7 @@ func UpdateTarifTransit(c *gin.Context) {
 
 // 5. DELETE TARIF TRANSIT
 func DeleteTarifTransit(c *gin.Context) {
-	database := db.DB
+	database := db.DLIDB
 	idStr := c.Param("id")
 
 	if err := database.Delete(&models.OprMTarifTransit{}, idStr).Error; err != nil {

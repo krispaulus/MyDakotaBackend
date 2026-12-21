@@ -590,13 +590,15 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 			`, item.AsalKota, item.TujuanKota, item.SPTService).Scan(&tarifTransit)
 
 			// Fallback tarif jika kategori 0 / servicetype tidak cocok (sesuai logika suggestion)
+			// Di bagian 5A (setelah query tr_kategori = 0 arah normal)
 			if tarifTransit <= 0 {
 				database.Raw(`
-					SELECT COALESCE(tr_nominal, 0)
-					FROM public.opr_m_tariftransit
-					WHERE UPPER(TRIM(tr_kotaasal)) = ? AND UPPER(TRIM(tr_kotatujuan)) = ?
-					LIMIT 1
-				`, item.AsalKota, item.TujuanKota).Scan(&tarifTransit)
+				SELECT COALESCE(tr_nominal, 0)
+				FROM public.opr_m_tariftransit
+				WHERE UPPER(TRIM(tr_kotaasal)) = ? AND UPPER(TRIM(tr_kotatujuan)) = ?
+				AND tr_kategori = 0 AND tr_servicetype = ?
+				LIMIT 1
+			`, item.TujuanKota, item.AsalKota, item.SPTService).Scan(&tarifTransit)
 			}
 
 			layananLabel := "PAKET"
