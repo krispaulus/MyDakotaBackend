@@ -294,9 +294,9 @@ func GetVendorOptionsHandler(c *gin.Context) {
 	database := getPembayaranVendorDB(c)
 
 	var list []VendorOptionModel
-	err := database.Table("public.apt_t_invoicevendorh").
-		Select("DISTINCT COALESCE(aptivh_vendid, '') AS vend_id, TRIM(aptivh_vendname) AS vend_name").
-		Where("COALESCE(aptivh_vendname, '') <> '' AND COALESCE(aptivh_delete, 'N') = 'N'").
+	err := database.Table("public.mkt_m_vendor").
+		Select("COALESCE(vend_id, '') AS vend_id, TRIM(vend_name) AS vend_name").
+		Where("COALESCE(vend_name, '') <> '' AND COALESCE(vend_aktifyn, 'Y') = 'Y'").
 		Order("vend_name ASC").
 		Scan(&list).Error
 
