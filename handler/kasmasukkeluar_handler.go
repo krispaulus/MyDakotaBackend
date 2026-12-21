@@ -1814,10 +1814,10 @@ func GetMasterItemBiayaHandler(c *gin.Context) {
 		Where("COALESCE(item_aktifyn, 'Y') = 'Y'")
 
 	if keyword != "" {
-		query = query.Where("item_name ILIKE ? OR item_id ILIKE ?", "%"+keyword+"%", "%"+keyword+"%")
+		query = query.Where("item_name ILIKE ? OR item_id ILIKE ?", "%"+keyword+"%", "%"+keyword+"%").Limit(30)
 	}
 
-	if err := query.Order("item_name ASC").Limit(30).Scan(&list).Error; err != nil {
+	if err := query.Order("item_name ASC").Scan(&list).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
 		return
 	}
