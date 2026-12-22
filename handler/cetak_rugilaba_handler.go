@@ -54,27 +54,28 @@ func GetRugiLabaReportHandler(c *gin.Context) {
 
 	query := fmt.Sprintf(`
 		SELECT 
-			c.ca_id,
-			c.ca_name,
-			UPPER(COALESCE(c.ca_jenis, 'D')) AS ca_jenis,
+			TRIM(c.ca_id) AS ca_id,
+			TRIM(c.ca_name) AS ca_name,
+			UPPER(COALESCE(TRIM(c.ca_jenis), 'D')) AS ca_jenis,
+			UPPER(COALESCE(TRIM(c.ca_type), 'D')) AS ca_type,
 			COALESCE(SUM(%s), 0) AS raw_awal_debet,
 			COALESCE(SUM(%s), 0) AS raw_awal_kredit,
 			COALESCE(SUM(COALESCE(m.%s, 0)), 0) AS debet_mutasi,
 			COALESCE(SUM(COALESCE(m.%s, 0)), 0) AS kredit_mutasi
 		FROM public.gl_m_chartaccount c
 		LEFT JOIN public.gl_t_mutasisaldoca m 
-			ON c.ca_id = m.tmsca_caid AND m.tmsca_tahun = $1
+			ON TRIM(c.ca_id) = TRIM(m.tmsca_caid) AND CAST(m.tmsca_tahun AS VARCHAR) = $1
 	`, formulaDebetAwal, formulaKreditAwal, colDebet, colKredit)
 
 	var args []interface{}
 	args = append(args, tahunStr)
 
-	if cabangID != "" && cabangID != "1" && cabangID != "PUSAT" && cabangID != "KONSOLIDASI" {
-		query += " AND CAST(m.tmsca_agenid AS VARCHAR) = $2"
+	if cabangID != "" && cabangID != "1" && cabangID != "001" && cabangID != "PUSAT" && cabangID != "KONSOLIDASI" {
+		query += " AND LPAD(TRIM(m.tmsca_agenid::varchar), 3, '0') = LPAD(TRIM($2), 3, '0')"
 		args = append(args, cabangID)
 	}
 
-	query += " WHERE COALESCE(c.ca_aktifyn, 'Y') = 'Y' GROUP BY c.ca_id, c.ca_name, c.ca_jenis ORDER BY c.ca_id ASC"
+	query += " WHERE COALESCE(TRIM(c.ca_aktifyn), 'Y') = 'Y' GROUP BY c.ca_id, c.ca_name, c.ca_jenis, c.ca_type ORDER BY c.ca_id ASC"
 
 	var rawResults []map[string]interface{}
 	if err := database.Raw(query, args...).Scan(&rawResults).Error; err != nil {
@@ -87,14 +88,11 @@ func GetRugiLabaReportHandler(c *gin.Context) {
 	var totalPendapatan, totalBeban float64
 
 	for _, row := range rawResults {
-		caID := fmt.Sprintf("%v", row["ca_id"])
-		caName := fmt.Sprintf("%v", row["ca_name"])
+		caID := strings.TrimSpace(fmt.Sprintf("%v", row["ca_id"]))
+		caName := strings.TrimSpace(fmt.Sprintf("%v", row["ca_name"]))
 		caJenis := fmt.Sprintf("%v", row["ca_jenis"])
-
-		// Filter Mode Header ('H'): Tampilkan hanya akun header berakhiran '0000'
-		if jnslap == "H" && len(caID) >= 10 && !strings.HasSuffix(caID, "0000") && caJenis != "H" {
-			continue
-		}
+		caType := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", row["ca_type"])))
+		showRow := !(jnslap == "H" && len(caID) >= 10 && !strings.HasSuffix(caID, "0000") && caJenis != "H")
 
 		rawAwalD, _ := strconv.ParseFloat(fmt.Sprintf("%v", row["raw_awal_debet"]), 64)
 		rawAwalK, _ := strconv.ParseFloat(fmt.Sprintf("%v", row["raw_awal_kredit"]), 64)
@@ -102,35 +100,37 @@ func GetRugiLabaReportHandler(c *gin.Context) {
 		mutasiK, _ := strconv.ParseFloat(fmt.Sprintf("%v", row["kredit_mutasi"]), 64)
 
 		upperID := strings.ToUpper(caID)
-		isParentGroupHeader := caID == "D100000000" || caID == "E100000000" || caID == "4000000000" || caID == "5000000000"
 
-		// 🔹 KELOMPOK PENDAPATAN (PREFIX 'D', 'P', '4') -> NORMAL KREDIT
-		if strings.HasPrefix(upperID, "D") || strings.HasPrefix(upperID, "P") || strings.HasPrefix(upperID, "4") {
+		// 🔹 KELOMPOK PENDAPATAN (PREFIX 'D', 'P', '4', 'F101') -> NORMAL KREDIT
+		if strings.HasPrefix(upperID, "D") || strings.HasPrefix(upperID, "P") ||
+			strings.HasPrefix(upperID, "4") || strings.HasPrefix(upperID, "F101") {
 			saldoAkhir := (rawAwalK - rawAwalD) + mutasiK - mutasiD
 
-			if (jnslap == "H" && !isParentGroupHeader) || (jnslap == "D" && caJenis == "D") {
+			if caType == "D" {
 				totalPendapatan += saldoAkhir
 			}
-
-			pendapatanList = append(pendapatanList, map[string]interface{}{
-				"ca_id":       caID,
-				"ca_name":     caName,
-				"saldo_akhir": saldoAkhir,
-			})
+			if showRow {
+				pendapatanList = append(pendapatanList, map[string]interface{}{
+					"ca_id":       caID,
+					"ca_name":     caName,
+					"saldo_akhir": saldoAkhir,
+				})
+			}
 		} else if strings.HasPrefix(upperID, "E") || strings.HasPrefix(upperID, "5") ||
-			strings.HasPrefix(upperID, "6") || strings.HasPrefix(upperID, "7") {
-			// 🔸 KELOMPOK BEBAN/BIAYA (PREFIX 'E', '5', '6', '7') -> NORMAL DEBET
+			strings.HasPrefix(upperID, "6") || strings.HasPrefix(upperID, "7") || strings.HasPrefix(upperID, "F102") {
+			// 🔸 KELOMPOK BEBAN/BIAYA (PREFIX 'E', '5', '6', '7', 'F102') -> NORMAL DEBET
 			saldoAkhir := (rawAwalD - rawAwalK) + mutasiD - mutasiK
 
-			if (jnslap == "H" && !isParentGroupHeader) || (jnslap == "D" && caJenis == "D") {
+			if caType == "D" {
 				totalBeban += saldoAkhir
 			}
-
-			bebanList = append(bebanList, map[string]interface{}{
-				"ca_id":       caID,
-				"ca_name":     caName,
-				"saldo_akhir": saldoAkhir,
-			})
+			if showRow {
+				bebanList = append(bebanList, map[string]interface{}{
+					"ca_id":       caID,
+					"ca_name":     caName,
+					"saldo_akhir": saldoAkhir,
+				})
+			}
 		}
 	}
 
