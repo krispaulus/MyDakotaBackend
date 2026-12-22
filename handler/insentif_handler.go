@@ -53,11 +53,16 @@ func GetInsentifPICOptions(c *gin.Context) {
 	if q != "" {
 		var pics []map[string]interface{}
 		err := database.Raw(`
-			SELECT TRIM(kry_nip) AS nip, TRIM(kry_nama) AS nama
-			FROM public.hrd_m_karyawan
-			WHERE COALESCE(kry_aktifyn, 'Y') = 'Y'
-			  AND (TRIM(kry_nip) ILIKE ? OR TRIM(kry_nama) ILIKE ?)
-			ORDER BY TRIM(kry_nama) ASC
+			SELECT DISTINCT
+				TRIM(k.kry_nip) AS nip,
+				TRIM(k.kry_nama) AS nama
+			FROM public.hrd_m_karyawan k
+			INNER JOIN public.mkt_m_customer c
+				ON TRIM(c.cust_pic) = TRIM(k.kry_nip)
+			WHERE COALESCE(k.kry_aktifyn, 'Y') = 'Y'
+			  AND TRIM(COALESCE(c.cust_pic, '')) <> ''
+			  AND (TRIM(k.kry_nip) ILIKE ? OR TRIM(k.kry_nama) ILIKE ?)
+			ORDER BY TRIM(k.kry_nama) ASC
 			LIMIT 25
 		`, "%"+q+"%", "%"+q+"%").Scan(&pics).Error
 
@@ -107,7 +112,6 @@ func GetInsentifPICList(c *gin.Context) {
 
 	tgl1 := strings.TrimSpace(c.Query("tgl1"))
 	tgl2 := strings.TrimSpace(c.Query("tgl2"))
-	chkTgl := strings.TrimSpace(c.Query("chktgl"))
 	agenID := strings.TrimSpace(c.Query("agenid"))
 	picNama := strings.TrimSpace(c.Query("picnama"))
 	status := strings.TrimSpace(c.Query("status"))
@@ -117,9 +121,15 @@ func GetInsentifPICList(c *gin.Context) {
 
 	conds = append(conds, "COALESCE(h.ipich_deleteyn, 'N') = 'N'")
 
-	if chkTgl == "true" && tgl1 != "" && tgl2 != "" {
+	if tgl1 != "" && tgl2 != "" {
 		conds = append(conds, "h.ipich_periodeawal <= ?::timestamp AND h.ipich_periodeakhir >= ?::timestamp")
 		args = append(args, tgl2+" 23:59:59", tgl1+" 00:00:00")
+	} else if tgl1 != "" {
+		conds = append(conds, "h.ipich_periodeakhir >= ?::timestamp")
+		args = append(args, tgl1+" 00:00:00")
+	} else if tgl2 != "" {
+		conds = append(conds, "h.ipich_periodeawal <= ?::timestamp")
+		args = append(args, tgl2+" 23:59:59")
 	}
 
 	if agenID != "" {
@@ -581,9 +591,16 @@ func GenerateInsentifPIC(c *gin.Context) {
 			SELECT 
 				TRIM(t.nomorbtt) AS nomorbtt,
 				TRIM(t.dn_od_sj) AS dn_od_sj,
-				CASE 
-					WHEN t.tanggal_handover::text LIKE '%/%/%' THEN TO_CHAR(TO_DATE(SPLIT_PART(t.tanggal_handover::text, ' ', 1), 'MM/DD/YYYY'), 'YYYY-MM-DD')
-					WHEN NULLIF(SPLIT_PART(COALESCE(t.tanggal_handover::text, ''), ' ', 1), '') IS NOT NULL THEN SPLIT_PART(t.tanggal_handover::text, ' ', 1)
+				CASE
+					WHEN NULLIF(TRIM(COALESCE(t.tanggal_handover::text, '')), '') IS NULL THEN NULL
+					WHEN SPLIT_PART(TRIM(t.tanggal_handover::text), ' ', 1) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+						THEN SPLIT_PART(TRIM(t.tanggal_handover::text), ' ', 1)
+					WHEN SPLIT_PART(TRIM(t.tanggal_handover::text), ' ', 1) ~ '^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}$'
+						THEN CASE
+							WHEN SPLIT_PART(SPLIT_PART(TRIM(t.tanggal_handover::text), ' ', 1), '/', 1)::int > 12
+								THEN TO_CHAR(TO_DATE(SPLIT_PART(TRIM(t.tanggal_handover::text), ' ', 1), 'DD/MM/YYYY'), 'YYYY-MM-DD')
+							ELSE TO_CHAR(TO_DATE(SPLIT_PART(TRIM(t.tanggal_handover::text), ' ', 1), 'MM/DD/YYYY'), 'YYYY-MM-DD')
+						END
 					ELSE NULL
 				END AS tgl_ho,
 				UPPER(COALESCE(NULLIF(TRIM(s.serv_name), ''), 'DARAT')) AS serv_name,
