@@ -231,7 +231,12 @@ func GetLSPBV2ReportList(c *gin.Context) {
 				t.keterangan,
 				t.tanggal_dokumenkembali,
 				t.spb_id,
-				to_jsonb(t)->>'tanggal_pi_approve' AS artih_tgl_acc
+				COALESCE(to_jsonb(t)->>'tanggal_kendaraan_tiba', '') AS tanggal_kendaraan_tiba,
+				to_jsonb(t)->>'tanggal_pi_approve' AS artih_tgl_acc,
+				COALESCE(to_jsonb(t)->>'inv', 'N') AS inv,
+				COALESCE(to_jsonb(t)->>'grn', 'N') AS grn,
+				COALESCE(to_jsonb(t)->>'fp', 'N') AS fp,
+				COALESCE(to_jsonb(t)->>'dll', 'N') AS dll
 			FROM public.opr_t_transportlspb t
 			WHERE t.dn_od_sj IS NOT NULL AND t.dn_od_sj <> ''
 			%s
@@ -243,6 +248,12 @@ func GetLSPBV2ReportList(c *gin.Context) {
 				TRIM(COALESCE(t.raw_nomorbtt, '')) AS nomorbtt,
 				COALESCE(NULLIF(TRIM(m.cust_name), ''), NULLIF(TRIM(e.bttt_asalname), ''), '-') AS cust_name,
 				COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.raw_customerid), '') AS customer_id,
+				COALESCE(NULLIF(t.tanggal_kendaraan_tiba, ''), c.jammobiltiba, '') AS tanggal_kendaraan_tiba,
+				COALESCE(t.artih_tgl_acc, '') AS artih_tgl_acc,
+				t.inv,
+				t.grn,
+				t.fp,
+				t.dll,
 				COALESCE(
 					e.bttt_tanggal::date,
 					CASE
@@ -278,7 +289,6 @@ func GetLSPBV2ReportList(c *gin.Context) {
 				LEFT(COALESCE(NULLIF(TRIM(c.jammobilkeluar::text), ''), ''), 5) AS jam_mobil_keluar,
 				LEFT(COALESCE(NULLIF(TRIM(c.jammobiltiba::text), ''), ''), 5) AS jam_mobil_tiba,
 				COALESCE(NULLIF(TRIM(c.noskb), ''), '') AS no_skb,
-				COALESCE(t.artih_tgl_acc, '') AS artih_tgl_acc,
 				COALESCE(dtl.jumlahkoli, e.bttt_jmlunit, 0)::numeric AS raw_koli,
 				COALESCE(dtl.beratvolume, e.bttt_beratvol, 0)::numeric AS raw_berat_vol,
 				COALESCE(dtl.volume, NULLIF(REGEXP_REPLACE(COALESCE(e.bttt_ukuran::text, '0'), '[^0-9.]', '', 'g'), '')::numeric, 0)::numeric AS raw_volume,
@@ -375,6 +385,11 @@ func GetLSPBV2ReportList(c *gin.Context) {
 			f.bttt_tujuan_kota,
 			f.serv_name,
 			f.tanggal_berangkat,
+			f.tanggal_kendaraan_tiba,
+			f.inv,
+			f.grn,
+			f.fp,
+			f.dll,
 			COALESCE(lt.darat, 0)::int AS darat,
 			COALESCE(lt.laut, 0)::int AS laut,
 			COALESCE(lt.udara, 0)::int AS udara,
@@ -441,6 +456,11 @@ func GetLSPBV2ReportList(c *gin.Context) {
 		RawBerat         float64    `gorm:"column:raw_berat"`
 		ArtihNoKw        string     `gorm:"column:artih_nokw"`
 		FotoPOD          string     `gorm:"column:foto_pod"`
+		TanggalKendaraanTiba string `gorm:"column:tanggal_kendaraan_tiba"`
+		Inv                  string `gorm:"column:inv"`
+		Grn                  string `gorm:"column:grn"`
+		Fp                   string `gorm:"column:fp"`
+		Dll                  string `gorm:"column:dll"`
 	}
 
 	var rows []rawV2Row
@@ -560,6 +580,11 @@ func GetLSPBV2ReportList(c *gin.Context) {
 			"bttt_berat":                beratFinal,
 			"no_skb":                    r.NoSKB,
 			"foto_pod":                  r.FotoPOD,
+			"tanggal_kendaraan_tiba":    r.TanggalKendaraanTiba,
+			"inv":                       r.Inv,
+			"grn":                       r.Grn,
+			"fp":                        r.Fp,
+			"dll":                       r.Dll,
 		})
 	}
 
