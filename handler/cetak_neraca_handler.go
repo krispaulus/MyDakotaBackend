@@ -55,16 +55,16 @@ func GetNeracaReportHandler(c *gin.Context) {
 
 	query := fmt.Sprintf(`
 		SELECT 
-			c.ca_id,
-			c.ca_name,
-			UPPER(COALESCE(c.ca_jenis, 'D')) AS ca_jenis,
+			TRIM(c.ca_id) AS ca_id,
+			TRIM(c.ca_name) AS ca_name,
+			UPPER(COALESCE(TRIM(c.ca_jenis), 'D')) AS ca_jenis,
 			COALESCE(SUM(%s), 0) AS raw_awal_debet,
 			COALESCE(SUM(%s), 0) AS raw_awal_kredit,
 			COALESCE(SUM(COALESCE(m.%s, 0)), 0) AS debet_mutasi,
 			COALESCE(SUM(COALESCE(m.%s, 0)), 0) AS kredit_mutasi
 		FROM public.gl_m_chartaccount c
 		LEFT JOIN public.gl_t_mutasisaldoca m 
-			ON c.ca_id = m.tmsca_caid AND m.tmsca_tahun = $1
+			ON TRIM(c.ca_id) = TRIM(m.tmsca_caid) AND CAST(m.tmsca_tahun AS VARCHAR) = $1
 	`, formulaDebetAwal, formulaKreditAwal, colDebet, colKredit)
 
 	var args []interface{}
@@ -123,9 +123,13 @@ func GetNeracaReportHandler(c *gin.Context) {
 			// 🔸 KELOMPOK PASIVA (Normal Kredit)
 			saldoAkhir := (rawAwalK - rawAwalD) + mutasiK - mutasiD
 
-			// Di Pasiva Mode Header, ABAIKAN Header Utama (B100000000 Kewajiban & C100000000 Ekuitas)
-			// Karena anak-anaknya di bawah (B101, B102, C101, C102) sudah dihitung!
-			isPasivaParentHeader := caID == "B100000000" || caID == "C100000000"
+			// Di Pasiva Mode Header, ABAIKAN Header Utama (B100, C100) serta duplikat parent Rekening Selisih (C200, C201)
+			// agar C201010000 hanya terhitung 1 kali.
+			caIDTrim := strings.TrimSpace(caID)
+			isPasivaParentHeader := caIDTrim == "B100000000" ||
+				caIDTrim == "C100000000" ||
+				caIDTrim == "C200000000" ||
+				caIDTrim == "C201000000"
 			if !isPasivaParentHeader {
 				totalPasiva += saldoAkhir
 			}
@@ -202,13 +206,13 @@ func ExportNeracaXlsHandler(c *gin.Context) {
 
 	query := fmt.Sprintf(`
 		SELECT 
-			c.ca_id, c.ca_name, UPPER(COALESCE(c.ca_jenis, 'D')) AS ca_jenis,
+			TRIM(c.ca_id) AS ca_id, TRIM(c.ca_name) AS ca_name, UPPER(COALESCE(TRIM(c.ca_jenis), 'D')) AS ca_jenis,
 			COALESCE(SUM(%s), 0) AS raw_awal_debet,
 			COALESCE(SUM(%s), 0) AS raw_awal_kredit,
 			COALESCE(SUM(COALESCE(m.%s, 0)), 0) AS debet_mutasi,
 			COALESCE(SUM(COALESCE(m.%s, 0)), 0) AS kredit_mutasi
 		FROM public.gl_m_chartaccount c
-		LEFT JOIN public.gl_t_mutasisaldoca m ON c.ca_id = m.tmsca_caid AND m.tmsca_tahun = $1
+		LEFT JOIN public.gl_t_mutasisaldoca m ON TRIM(c.ca_id) = TRIM(m.tmsca_caid) AND CAST(m.tmsca_tahun AS VARCHAR) = $1
 	`, strings.Join(sumDebetAwal, " + "), strings.Join(sumKreditAwal, " + "), colDebet, colKredit)
 
 	var args []interface{}
@@ -316,7 +320,11 @@ func ExportNeracaXlsHandler(c *gin.Context) {
 
 			saldoAkhir := (rawAwalK - rawAwalD) + mutasiK - mutasiD
 
-			isPasivaParentHeader := caID == "B100000000" || caID == "C100000000"
+			caIDTrim := strings.TrimSpace(caID)
+			isPasivaParentHeader := caIDTrim == "B100000000" ||
+				caIDTrim == "C100000000" ||
+				caIDTrim == "C200000000" ||
+				caIDTrim == "C201000000"
 			if !isPasivaParentHeader {
 				totalPasiva += saldoAkhir
 			}
