@@ -227,11 +227,11 @@ func GetPenerimaanPembayaranKreditDetailHandler(c *gin.Context) {
 			SELECT
 				h.artih_tanggal,
 				CASE
-					WHEN COALESCE(h.artih_dpp, 0) > 0 THEN COALESCE(h.artih_dpp, 0)
+					WHEN COALESCE(h.artih_dpp, 0) > 100 THEN COALESCE(h.artih_dpp, 0)
 					ELSE ROUND(COALESCE(h.artih_total, 0) / 1.011, 2)
 				END AS harga_jual,
 				CASE
-					WHEN COALESCE(h.artih_ppn, 0) > 0 THEN COALESCE(h.artih_ppn, 0)
+					WHEN COALESCE(h.artih_ppn, 0) > 10 THEN COALESCE(h.artih_ppn, 0)
 					ELSE ROUND(COALESCE(h.artih_total, 0) - (COALESCE(h.artih_total, 0) / 1.011), 2)
 				END AS ppn_val,
 				CASE
@@ -753,15 +753,15 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 			h.fmt_fp AS no_invoice,
 			h.artih_tanggal AS tanggal,
 			CASE 
-				WHEN COALESCE(h.artih_dpp, 0) > 0 THEN h.artih_dpp
+				WHEN COALESCE(h.artih_dpp, 0) > 100 THEN h.artih_dpp
 				ELSE ROUND(h.true_total / 1.011, 2)
 			END AS dpp,
 			CASE 
-				WHEN COALESCE(h.artih_ppn, 0) > 0 THEN h.artih_ppn
+				WHEN COALESCE(h.artih_ppn, 0) > 10 THEN h.artih_ppn
 				ELSE ROUND(h.true_total - (h.true_total / 1.011), 2)
 			END AS ppn,
 			CASE 
-				WHEN COALESCE(h.artih_dpp, 0) > 0 THEN h.artih_dpp
+				WHEN COALESCE(h.artih_dpp, 0) > 100 THEN h.artih_dpp
 				ELSE ROUND(h.true_total / 1.011, 2)
 			END AS harga_jual,
 			GREATEST(
