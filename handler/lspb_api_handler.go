@@ -81,8 +81,17 @@ type eHistoryRow struct {
 	HistKet      string    `gorm:"column:hist_ket"`
 }
 
-// GetLSPBReportAPI menangani GET /api/logistik/lspb/
+// GetLSPBReportAPI menangani GET /api/logistik/lspb/ (Initial / Full Pull)
 func GetLSPBReportAPI(c *gin.Context) {
+	handleLSPBReport(c, false, "GET_REPORT")
+}
+
+// UpdateLSPBFetchStatusAPI menangani GET /api/logistik/lspb/update/ (Incremental / Data Baru Saja)
+func UpdateLSPBFetchStatusAPI(c *gin.Context) {
+	handleLSPBReport(c, true, "GET_UPDATE")
+}
+
+func handleLSPBReport(c *gin.Context, onlyUnfetched bool, actionName string) {
 	startTime := time.Now()
 	clientIP := c.ClientIP()
 	rawQuery := c.Request.URL.RawQuery
@@ -95,19 +104,19 @@ func GetLSPBReportAPI(c *gin.Context) {
 
 	// 1. Validasi API Key (Wajib)
 	if apiKey == "" {
-		writeLSPBBotLog("GET_REPORT", clientIP, apiKey, "INVALID_KEY", 0, time.Since(startTime), rawQuery, nil)
+		writeLSPBBotLog(actionName, clientIP, apiKey, "INVALID_KEY", 0, time.Since(startTime), rawQuery, nil)
 		c.JSON(http.StatusOK, gin.H{"ERR": "INVALID CUSTOMER APIS KEY"})
 		return
 	}
 
 	custFilter, valid := validateLSPBApiKey(database, apiKey)
 	if !valid {
-		writeLSPBBotLog("GET_REPORT", clientIP, apiKey, "INVALID_KEY", 0, time.Since(startTime), rawQuery, nil)
+		writeLSPBBotLog(actionName, clientIP, apiKey, "INVALID_KEY", 0, time.Since(startTime), rawQuery, nil)
 		c.JSON(http.StatusOK, gin.H{"ERR": "INVALID CUSTOMER APIS KEY"})
 		return
 	}
 
-	// 2. Parsing Parameter Filter Query String (Parameterized - Bebas SQL Injection)
+	// 2. Parsing Parameter Filter Query String
 	var preConditions []string
 	var args []interface{}
 
@@ -123,6 +132,11 @@ func GetLSPBReportAPI(c *gin.Context) {
 			ELSE NULL
 		END
 	)) >= 2022`)
+
+	// KHUSUS GET UPDATE: hanya ambil data yang belum pernah ditarik
+	if onlyUnfetched {
+		preConditions = append(preConditions, "COALESCE(UPPER(TRIM(t.apifetchyn)), 'N') <> 'Y'")
+	}
 
 	// Filter customer berdasarkan api_keterangan dari glb_m_api_access
 	if custFilter != "" {
@@ -146,19 +160,19 @@ func GetLSPBReportAPI(c *gin.Context) {
 	) BETWEEN ? AND ?`)
 	args = append(args, startDate.Format("2006-01-02"), endDate.Format("2006-01-02"))
 
-	// Filter DN
+	// Filter DN (mendukung 1 DN maupun banyak DN dipisah koma)
 	if dnParam := strings.TrimSpace(c.Query("dn")); dnParam != "" {
 		if strings.Contains(dnParam, ",") {
 			parts := strings.Split(dnParam, ",")
-			var cleanDNs []string
+			var orClauses []string
 			for _, p := range parts {
 				if trimmed := strings.TrimSpace(p); trimmed != "" {
-					cleanDNs = append(cleanDNs, trimmed)
+					orClauses = append(orClauses, "t.dn_od_sj ILIKE ?")
+					args = append(args, "%"+trimmed+"%")
 				}
 			}
-			if len(cleanDNs) > 0 {
-				preConditions = append(preConditions, "TRIM(t.dn_od_sj) IN ?")
-				args = append(args, cleanDNs)
+			if len(orClauses) > 0 {
+				preConditions = append(preConditions, "("+strings.Join(orClauses, " OR ")+")")
 			}
 		} else {
 			preConditions = append(preConditions, "t.dn_od_sj ILIKE ?")
@@ -172,7 +186,7 @@ func GetLSPBReportAPI(c *gin.Context) {
 		args = append(args, awb)
 	}
 
-	// Filter teks partial langsung ke tabel fisik
+	// Filter teks partial
 	if pickup := strings.TrimSpace(c.Query("PickupFrom")); pickup != "" {
 		preConditions = append(preConditions, "e.bttt_asalkota ILIKE ?")
 		args = append(args, "%"+pickup+"%")
@@ -206,7 +220,7 @@ func GetLSPBReportAPI(c *gin.Context) {
 
 	preWhereClause := strings.Join(preConditions, " AND ")
 
-	// 3. Eksekusi Query Utama LANGSUNG ke tabel fisik (tanpa JOIN ke vw_transport_lspb yang berat)
+	// 3. Eksekusi Query Utama (urut berdasarkan tanggal handover terbaru)
 	query := fmt.Sprintf(`
 		SELECT 
 			REGEXP_REPLACE(TRIM(t.dn_od_sj), '[\t\s]+', ' ', 'g') AS dn_od_sj,
@@ -260,7 +274,7 @@ func GetLSPBReportAPI(c *gin.Context) {
 			LIMIT 1
 		) lt ON TRUE
 		WHERE %s
-		ORDER BY t.dn_od_sj DESC
+		ORDER BY dt_handover DESC NULLS LAST, t.dn_od_sj DESC
 		LIMIT 5000
 	`, preWhereClause)
 
@@ -269,13 +283,13 @@ func GetLSPBReportAPI(c *gin.Context) {
 	defer cancel()
 
 	if err := database.WithContext(ctx).Raw(query, args...).Scan(&dbRows).Error; err != nil {
-		writeLSPBBotLog("GET_REPORT", clientIP, apiKey, "DB_ERROR: "+err.Error(), 0, time.Since(startTime), rawQuery, nil)
+		writeLSPBBotLog(actionName, clientIP, apiKey, "DB_ERROR: "+err.Error(), 0, time.Since(startTime), rawQuery, nil)
 		c.JSON(http.StatusInternalServerError, gin.H{"ERR": "DATABASE QUERY ERROR"})
 		return
 	}
 
 	if len(dbRows) == 0 {
-		writeLSPBBotLog("GET_REPORT", clientIP, apiKey, "NO_DATA", 0, time.Since(startTime), rawQuery, nil)
+		writeLSPBBotLog(actionName, clientIP, apiKey, "NO_DATA", 0, time.Since(startTime), rawQuery, nil)
 		c.JSON(http.StatusOK, gin.H{"ERR": "NO DATA AVAILABLE"})
 		return
 	}
@@ -299,6 +313,8 @@ func GetLSPBReportAPI(c *gin.Context) {
 	filterMiss := c.Query("miss")
 
 	var report []LSPBReportItem
+	var fetchedDNs []string
+	dnSeen := make(map[string]bool)
 	rowNum := 1
 
 	for _, r := range dbRows {
@@ -346,9 +362,10 @@ func GetLSPBReportAPI(c *gin.Context) {
 			continue
 		}
 
+		cleanDN := strings.TrimSpace(r.DN)
 		item := LSPBReportItem{
 			ROW:                        strconv.Itoa(rowNum),
-			DN:                         strings.TrimSpace(r.DN),
+			DN:                         cleanDN,
 			CUSTOMER:                   strings.TrimSpace(r.Customer),
 			DELIVERTO:                  strings.TrimSpace(r.DeliverTo),
 			DELIVERCITY:                strings.TrimSpace(r.DeliverCity),
@@ -383,62 +400,46 @@ func GetLSPBReportAPI(c *gin.Context) {
 		}
 
 		report = append(report, item)
+		if cleanDN != "" && !dnSeen[cleanDN] {
+			dnSeen[cleanDN] = true
+			fetchedDNs = append(fetchedDNs, cleanDN)
+		}
 		rowNum++
 	}
 
 	if len(report) == 0 {
-		writeLSPBBotLog("GET_REPORT", clientIP, apiKey, "NO_DATA", 0, time.Since(startTime), rawQuery, nil)
+		writeLSPBBotLog(actionName, clientIP, apiKey, "NO_DATA", 0, time.Since(startTime), rawQuery, nil)
 		c.JSON(http.StatusOK, gin.H{"ERR": "NO DATA AVAILABLE"})
 		return
 	}
 
-	writeLSPBBotLog("GET_REPORT", clientIP, apiKey, "SUCCESS", len(report), time.Since(startTime), rawQuery, report)
+	// 7. Tandai otomatis data yang sudah terkirim ke customer (apifetchyn = 'Y')
+	if err := markLSPBFetchedBatch(database, fetchedDNs); err != nil {
+		writeLSPBBotLog(actionName, clientIP, apiKey, "FLAG_WARN: "+err.Error(), len(report), time.Since(startTime), rawQuery, report)
+	} else {
+		writeLSPBBotLog(actionName, clientIP, apiKey, "SUCCESS", len(report), time.Since(startTime), rawQuery, report)
+	}
+
 	c.JSON(http.StatusOK, gin.H{"REPORT": report})
 }
 
-// UpdateLSPBFetchStatusAPI menangani GET /api/logistik/lspb/update/
-func UpdateLSPBFetchStatusAPI(c *gin.Context) {
-	startTime := time.Now()
-	clientIP := c.ClientIP()
-	rawQuery := c.Request.URL.RawQuery
-	apiKey := strings.TrimSpace(c.Query("key"))
-	dn := strings.TrimSpace(c.Query("dn"))
-
-	database, ok := db.ResolveDB("C")
-	if !ok || database == nil {
-		database = db.DB
+// markLSPBFetchedBatch menandai apifetchyn = 'Y' secara batch (500 DN per query)
+func markLSPBFetchedBatch(database *gorm.DB, dnList []string) error {
+	const batchSize = 500
+	for i := 0; i < len(dnList); i += batchSize {
+		end := i + batchSize
+		if end > len(dnList) {
+			end = len(dnList)
+		}
+		chunk := dnList[i:end]
+		if err := database.Exec(
+			`UPDATE public.opr_t_transportlspb SET apifetchyn = 'Y' WHERE TRIM(dn_od_sj) IN ?`,
+			chunk,
+		).Error; err != nil {
+			return err
+		}
 	}
-
-	if apiKey == "" {
-		writeLSPBBotLog("GET_UPDATE", clientIP, apiKey, "INVALID_KEY", 0, time.Since(startTime), rawQuery, nil)
-		c.JSON(http.StatusOK, gin.H{"ERR": "INVALID CUSTOMER APIS KEY"})
-		return
-	}
-	if _, valid := validateLSPBApiKey(database, apiKey); !valid {
-		writeLSPBBotLog("GET_UPDATE", clientIP, apiKey, "INVALID_KEY", 0, time.Since(startTime), rawQuery, nil)
-		c.JSON(http.StatusOK, gin.H{"ERR": "INVALID CUSTOMER APIS KEY"})
-		return
-	}
-	if dn == "" {
-		writeLSPBBotLog("GET_UPDATE", clientIP, apiKey, "NO_DATA", 0, time.Since(startTime), rawQuery, nil)
-		c.JSON(http.StatusOK, gin.H{"ERR": "NO DATA AVAILABLE"})
-		return
-	}
-
-	res := database.Exec(`UPDATE public.opr_t_transportlspb SET apifetchyn = 'Y' WHERE TRIM(dn_od_sj) = ?`, dn)
-	if res.Error != nil {
-		writeLSPBBotLog("GET_UPDATE", clientIP, apiKey, "DB_ERROR", 0, time.Since(startTime), rawQuery, nil)
-		c.JSON(http.StatusInternalServerError, gin.H{"ERR": "UPDATE FAILED"})
-		return
-	}
-	if res.RowsAffected == 0 {
-		writeLSPBBotLog("GET_UPDATE", clientIP, apiKey, "NO_DATA", 0, time.Since(startTime), rawQuery, nil)
-		c.JSON(http.StatusOK, gin.H{"ERR": "NO DATA AVAILABLE"})
-		return
-	}
-
-	writeLSPBBotLog("GET_UPDATE", clientIP, apiKey, "UPDATE_SUCCESS", int(res.RowsAffected), time.Since(startTime), rawQuery, nil)
-	c.JSON(http.StatusOK, gin.H{"RESULT": "UPDATE SUCCESS"})
+	return nil
 }
 
 // --- HELPER FUNCTIONS ---
