@@ -58,6 +58,7 @@ func GetNeracaReportHandler(c *gin.Context) {
 			TRIM(c.ca_id) AS ca_id,
 			TRIM(c.ca_name) AS ca_name,
 			UPPER(COALESCE(TRIM(c.ca_jenis), 'D')) AS ca_jenis,
+			UPPER(COALESCE(TRIM(c.ca_type), 'D')) AS ca_type,
 			COALESCE(SUM(%s), 0) AS raw_awal_debet,
 			COALESCE(SUM(%s), 0) AS raw_awal_kredit,
 			COALESCE(SUM(COALESCE(m.%s, 0)), 0) AS debet_mutasi,
@@ -75,7 +76,7 @@ func GetNeracaReportHandler(c *gin.Context) {
 		args = append(args, cabangID)
 	}
 
-	query += " WHERE COALESCE(c.ca_aktifyn, 'Y') = 'Y' GROUP BY c.ca_id, c.ca_name, c.ca_jenis ORDER BY c.ca_id ASC"
+	query += " WHERE COALESCE(c.ca_aktifyn, 'Y') = 'Y' GROUP BY c.ca_id, c.ca_name, c.ca_jenis, c.ca_type ORDER BY c.ca_id ASC"
 
 	var rawResults []map[string]interface{}
 	if err := database.Raw(query, args...).Scan(&rawResults).Error; err != nil {
@@ -91,6 +92,7 @@ func GetNeracaReportHandler(c *gin.Context) {
 		caID := fmt.Sprintf("%v", row["ca_id"])
 		caName := fmt.Sprintf("%v", row["ca_name"])
 		caJenis := fmt.Sprintf("%v", row["ca_jenis"])
+		caType := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", row["ca_type"])))
 
 		// 🎯 FILTER MODE HEADER ('H'): Hanya ambil akun level header (berakhiran '0000')
 		if jnslap == "H" && len(caID) >= 10 && !strings.HasSuffix(caID, "0000") && caJenis != "H" {
@@ -108,8 +110,7 @@ func GetNeracaReportHandler(c *gin.Context) {
 		if strings.HasPrefix(upperID, "A") || strings.HasPrefix(caID, "1") || strings.HasPrefix(caID, "2") {
 			saldoAkhir := (rawAwalD - rawAwalK) + mutasiD - mutasiK
 
-			// Di Aktiva, hitung seluruh akun yang muncul di tabel Mode Header (kecuali jika ada Grand Total Utama A100000000)
-			if caID != "A100000000" && caID != "A200000000" {
+			if caType == "D" {
 				totalAktiva += saldoAkhir
 			}
 
@@ -125,15 +126,9 @@ func GetNeracaReportHandler(c *gin.Context) {
 
 			// Di Pasiva Mode Header, ABAIKAN Header Utama (B100, C100) serta duplikat parent Rekening Selisih (C200, C201)
 			// agar C201010000 hanya terhitung 1 kali.
-			caIDTrim := strings.TrimSpace(caID)
-			isPasivaParentHeader := caIDTrim == "B100000000" ||
-				caIDTrim == "C100000000" ||
-				caIDTrim == "C200000000" ||
-				caIDTrim == "C201000000"
-			if !isPasivaParentHeader {
+			if caType == "D" {
 				totalPasiva += saldoAkhir
 			}
-
 			pasivaList = append(pasivaList, map[string]interface{}{
 				"ca_id":       caID,
 				"ca_name":     caName,
@@ -206,7 +201,10 @@ func ExportNeracaXlsHandler(c *gin.Context) {
 
 	query := fmt.Sprintf(`
 		SELECT 
-			TRIM(c.ca_id) AS ca_id, TRIM(c.ca_name) AS ca_name, UPPER(COALESCE(TRIM(c.ca_jenis), 'D')) AS ca_jenis,
+			TRIM(c.ca_id) AS ca_id,
+			TRIM(c.ca_name) AS ca_name,
+			UPPER(COALESCE(TRIM(c.ca_jenis), 'D')) AS ca_jenis,
+			UPPER(COALESCE(TRIM(c.ca_type), 'D')) AS ca_type,
 			COALESCE(SUM(%s), 0) AS raw_awal_debet,
 			COALESCE(SUM(%s), 0) AS raw_awal_kredit,
 			COALESCE(SUM(COALESCE(m.%s, 0)), 0) AS debet_mutasi,
@@ -222,7 +220,7 @@ func ExportNeracaXlsHandler(c *gin.Context) {
 		query += " AND CAST(m.tmsca_agenid AS VARCHAR) = $2"
 		args = append(args, cabangID)
 	}
-	query += " WHERE COALESCE(c.ca_aktifyn, 'Y') = 'Y' GROUP BY c.ca_id, c.ca_name, c.ca_jenis ORDER BY c.ca_id ASC"
+	query += " WHERE COALESCE(c.ca_aktifyn, 'Y') = 'Y' GROUP BY c.ca_id, c.ca_name, c.ca_jenis, c.ca_type ORDER BY c.ca_id ASC"
 
 	var rawResults []map[string]interface{}
 	_ = database.Raw(query, args...).Scan(&rawResults)
@@ -267,6 +265,7 @@ func ExportNeracaXlsHandler(c *gin.Context) {
 		caID := fmt.Sprintf("%v", row["ca_id"])
 		caName := fmt.Sprintf("%v", row["ca_name"])
 		caJenis := fmt.Sprintf("%v", row["ca_jenis"])
+		caType := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", row["ca_type"])))
 
 		if jnslap == "H" && len(caID) >= 10 && !strings.HasSuffix(caID, "0000") && caJenis != "H" {
 			continue
@@ -282,7 +281,7 @@ func ExportNeracaXlsHandler(c *gin.Context) {
 
 			saldoAkhir := (rawAwalD - rawAwalK) + mutasiD - mutasiK
 
-			if caID != "A100000000" && caID != "A200000000" {
+			if caType == "D" {
 				totalAktiva += saldoAkhir
 			}
 
@@ -304,6 +303,7 @@ func ExportNeracaXlsHandler(c *gin.Context) {
 		caID := fmt.Sprintf("%v", row["ca_id"])
 		caName := fmt.Sprintf("%v", row["ca_name"])
 		caJenis := fmt.Sprintf("%v", row["ca_jenis"])
+		caType := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", row["ca_type"])))
 
 		if jnslap == "H" && len(caID) >= 10 && !strings.HasSuffix(caID, "0000") && caJenis != "H" {
 			continue
@@ -320,12 +320,7 @@ func ExportNeracaXlsHandler(c *gin.Context) {
 
 			saldoAkhir := (rawAwalK - rawAwalD) + mutasiK - mutasiD
 
-			caIDTrim := strings.TrimSpace(caID)
-			isPasivaParentHeader := caIDTrim == "B100000000" ||
-				caIDTrim == "C100000000" ||
-				caIDTrim == "C200000000" ||
-				caIDTrim == "C201000000"
-			if !isPasivaParentHeader {
+			if caType == "D" {
 				totalPasiva += saldoAkhir
 			}
 
