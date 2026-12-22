@@ -637,6 +637,7 @@ func main() {
 			authorized.GET("/gl/posting-jurnal/status", handler.GetPostingJurnalStatusHandler)
 			authorized.POST("/gl/posting-jurnal/process", handler.ProcessPostingJurnalHandler)
 			authorized.GET("/gl/posting-jurnal/year-options", handler.GetYearOptionsHandler)
+			authorized.POST("/gl/posting-jurnal/unposting", handler.ProcessUnpostingJurnalHandler)
 
 			authorized.GET("/gl/setoran-cod", handler.GetSetoranCODListHandler)
 			authorized.GET("/gl/setoran-cod/detail/:id", handler.GetSetoranCODDetailHandler)
