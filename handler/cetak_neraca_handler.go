@@ -86,56 +86,67 @@ func GetNeracaReportHandler(c *gin.Context) {
 
 	var aktivaList []map[string]interface{}
 	var pasivaList []map[string]interface{}
-	var totalAktiva, totalPasiva float64
+	var totalAktiva, totalPasiva, labaRugiBerjalan float64
 
 	for _, row := range rawResults {
 		caID := fmt.Sprintf("%v", row["ca_id"])
 		caName := fmt.Sprintf("%v", row["ca_name"])
 		caJenis := fmt.Sprintf("%v", row["ca_jenis"])
 		caType := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", row["ca_type"])))
-
-		// 🎯 FILTER MODE HEADER ('H'): Hanya ambil akun level header (berakhiran '0000')
-		if jnslap == "H" && len(caID) >= 10 && !strings.HasSuffix(caID, "0000") && caJenis != "H" {
-			continue
-		}
+		showRow := !(jnslap == "H" && len(caID) >= 10 && !strings.HasSuffix(caID, "0000") && caJenis != "H")
 
 		rawAwalD, _ := strconv.ParseFloat(fmt.Sprintf("%v", row["raw_awal_debet"]), 64)
 		rawAwalK, _ := strconv.ParseFloat(fmt.Sprintf("%v", row["raw_awal_kredit"]), 64)
 		mutasiD, _ := strconv.ParseFloat(fmt.Sprintf("%v", row["debet_mutasi"]), 64)
 		mutasiK, _ := strconv.ParseFloat(fmt.Sprintf("%v", row["kredit_mutasi"]), 64)
 
-		upperID := strings.ToUpper(caID)
+		upperID := strings.ToUpper(strings.TrimSpace(caID))
 
-		// 🔹 KELOMPOK AKTIVA (Normal Debet)
+		// KELOMPOK AKTIVA (Normal Debet)
 		if strings.HasPrefix(upperID, "A") || strings.HasPrefix(caID, "1") || strings.HasPrefix(caID, "2") {
 			saldoAkhir := (rawAwalD - rawAwalK) + mutasiD - mutasiK
 
 			if caType == "D" {
 				totalAktiva += saldoAkhir
 			}
-
-			aktivaList = append(aktivaList, map[string]interface{}{
-				"ca_id":       caID,
-				"ca_name":     caName,
-				"saldo_akhir": saldoAkhir,
-			})
+			if showRow {
+				aktivaList = append(aktivaList, map[string]interface{}{
+					"ca_id":       caID,
+					"ca_name":     caName,
+					"saldo_akhir": saldoAkhir,
+				})
+			}
 		} else if strings.HasPrefix(upperID, "B") || strings.HasPrefix(upperID, "C") ||
 			strings.HasPrefix(caID, "3") || strings.HasPrefix(caID, "4") || strings.HasPrefix(caID, "K") {
-			// 🔸 KELOMPOK PASIVA (Normal Kredit)
+			// KELOMPOK PASIVA (Normal Kredit)
 			saldoAkhir := (rawAwalK - rawAwalD) + mutasiK - mutasiD
 
-			// Di Pasiva Mode Header, ABAIKAN Header Utama (B100, C100) serta duplikat parent Rekening Selisih (C200, C201)
-			// agar C201010000 hanya terhitung 1 kali.
-			if caType == "D" {
+			// Kecualikan C102010200 dari totalPasiva karena digantikan labaRugiBerjalan (D - E - F)
+			if caType == "D" && upperID != "C102010200" {
 				totalPasiva += saldoAkhir
 			}
-			pasivaList = append(pasivaList, map[string]interface{}{
-				"ca_id":       caID,
-				"ca_name":     caName,
-				"saldo_akhir": saldoAkhir,
-			})
+			if showRow {
+				pasivaList = append(pasivaList, map[string]interface{}{
+					"ca_id":       caID,
+					"ca_name":     caName,
+					"saldo_akhir": saldoAkhir,
+				})
+			}
+		} else if strings.HasPrefix(upperID, "D") || strings.HasPrefix(upperID, "E") || strings.HasPrefix(upperID, "F") {
+			// Akumulasi Laba/Rugi Tahun Berjalan (Kredit - Debet) dari akun detail
+			if caType == "D" {
+				labaRugiBerjalan += (rawAwalK - rawAwalD) + mutasiK - mutasiD
+			}
 		}
 	}
+
+	// Tambahkan Laba/Rugi Tahun Berjalan ke Total Pasiva (Ekuitas)
+	totalPasiva += labaRugiBerjalan
+	pasivaList = append(pasivaList, map[string]interface{}{
+		"ca_id":       "C102010200-LR",
+		"ca_name":     "LABA (RUGI) TAHUN BERJALAN (D - E - F)",
+		"saldo_akhir": labaRugiBerjalan,
+	})
 
 	// 🎯 EVALUASI BALANCED PRESISI
 	diff := math.Abs(totalAktiva - totalPasiva)
