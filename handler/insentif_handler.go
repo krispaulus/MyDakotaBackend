@@ -607,11 +607,25 @@ func GenerateInsentifPIC(c *gin.Context) {
 				COALESCE(lt.darat, 0) AS darat,
 				COALESCE(lt.laut, 0) AS laut,
 				COALESCE(lt.udara, 0) AS udara,
-				(
-					SELECT TO_CHAR(MAX(h.mkt_t_kembalisj_tanggal), 'YYYY-MM-DD')
-					FROM public.mkt_t_kembalisj_h h
-					INNER JOIN public.mkt_t_kembalisj_d d ON h.mkt_t_kembalisj_id = d.mkt_t_kembalisj_id_h
-					WHERE TRIM(d.mkt_t_kembalisj_nosj) = TRIM(t.dn_od_sj)
+				COALESCE(
+					(
+						SELECT TO_CHAR(MAX(h.mkt_t_kembalisj_tanggal), 'YYYY-MM-DD')
+						FROM public.mkt_t_kembalisj_h h
+						INNER JOIN public.mkt_t_kembalisj_d d ON h.mkt_t_kembalisj_id = d.mkt_t_kembalisj_id_h
+						WHERE TRIM(d.mkt_t_kembalisj_nosj) = TRIM(t.dn_od_sj)
+					),
+					CASE
+						WHEN NULLIF(TRIM(COALESCE(t.tanggal_dokumenkembali::text, '')), '') IS NULL THEN NULL
+						WHEN SPLIT_PART(TRIM(t.tanggal_dokumenkembali::text), ' ', 1) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+							THEN SPLIT_PART(TRIM(t.tanggal_dokumenkembali::text), ' ', 1)
+						WHEN SPLIT_PART(TRIM(t.tanggal_dokumenkembali::text), ' ', 1) ~ '^[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}$'
+							THEN CASE
+								WHEN SPLIT_PART(SPLIT_PART(TRIM(t.tanggal_dokumenkembali::text), ' ', 1), '/', 1)::int > 12
+									THEN TO_CHAR(TO_DATE(SPLIT_PART(TRIM(t.tanggal_dokumenkembali::text), ' ', 1), 'DD/MM/YYYY'), 'YYYY-MM-DD')
+								ELSE TO_CHAR(TO_DATE(SPLIT_PART(TRIM(t.tanggal_dokumenkembali::text), ' ', 1), 'MM/DD/YYYY'), 'YYYY-MM-DD')
+							END
+						ELSE NULL
+					END
 				) AS tgl_kembali
 			FROM public.opr_t_transportlspb t
 			LEFT JOIN public.mkt_t_econote e ON TRIM(e.bttt_id) = TRIM(t.nomorbtt)
@@ -620,7 +634,14 @@ func GenerateInsentifPIC(c *gin.Context) {
 				SELECT COALESCE(l.darat,0) AS darat, COALESCE(l.laut,0) AS laut, COALESCE(l.udara,0) AS udara
 				FROM public.opr_t_transportplanningleadtime l
 				WHERE TRIM(l.customer_id) = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))
-				  AND REGEXP_REPLACE(UPPER(COALESCE(l.kota_tujuan, '')), '^(KAB\.|KABUPATEN|KOTA)\s+', '') = REGEXP_REPLACE(UPPER(COALESCE(e.bttt_tujuankota, '')), '^(KAB\.|KABUPATEN|KOTA)\s+', '')
+				  AND TRIM(REGEXP_REPLACE(
+						REGEXP_REPLACE(UPPER(COALESCE(l.kota_tujuan, '')), '^(KAB\.|KABUPATEN|KOTA)\s+|\s+(KAB\.|KABUPATEN|KOTA)$', '', 'g'),
+						'\s+', ' ', 'g'
+					  ))
+					= TRIM(REGEXP_REPLACE(
+						REGEXP_REPLACE(UPPER(COALESCE(e.bttt_tujuankota, '')), '^(KAB\.|KABUPATEN|KOTA)\s+|\s+(KAB\.|KABUPATEN|KOTA)$', '', 'g'),
+						'\s+', ' ', 'g'
+					  ))
 				LIMIT 1
 			) lt ON TRUE
 			WHERE TRIM(COALESCE(t.dn_od_sj, '')) <> ''
