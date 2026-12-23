@@ -184,8 +184,10 @@ func GetPenerimaanPembayaranKreditDetailHandler(c *gin.Context) {
 			COALESCE(TRIM(h.trecth_keterangan), '') AS trecth_keterangan,
 			COALESCE(TRIM(h.trecth_deleteyn), 'N') AS trecth_deleteyn,
 			COALESCE(TRIM(h.trecth_postingyn), 'N') AS trecth_postingyn,
-			COALESCE(TRIM(h.trecth_tjurhno), '-') AS trecth_tjurhno
+			COALESCE(TRIM(h.trecth_tjurhno), '-') AS trecth_tjurhno,
+			COALESCE(TRIM(a.agen_nama), '-') AS agen_nama
 		`).
+		Joins("LEFT JOIN public.glb_m_agen a ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(SUBSTRING(h.trecth_no, 1, 3)), 3, '0')").
 		Where("TRIM(h.trecth_no) = TRIM(?)", noReceipt).
 		Scan(&head).Error
 
