@@ -131,7 +131,7 @@ func GetPembayaranVendorListHandler(c *gin.Context) {
 		query = query.Where("h.tpayh_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")
 	}
 	if vendName != "" {
-		query = query.Where("h.tpayh_vendname ILIKE ?", "%"+vendName+"%")
+		query = query.Where("TRIM(h.tpayh_vendname) ILIKE ?", "%"+strings.TrimSpace(vendName)+"%")
 	}
 	if noPayment != "" {
 		query = query.Where("h.tpayh_no ILIKE ?", "%"+noPayment+"%")
@@ -462,7 +462,7 @@ func PrintPembayaranVendorHandler(c *gin.Context) {
 		Where("tpayh_no = ?", payNo).
 		Take(&header)
 
-	var details []map[string]interface{}
+	details := make([]map[string]interface{}, 0)
 	database.Table("public.gl_t_pembayaranvendord d").
 		Select("d.trectd_aptivhid, d.trectd_nilai, TO_CHAR(iv.aptivh_tanggal, 'YYYY-MM-DD') AS aptivh_tanggal, iv.aptivh_keterangan, iv.aptivh_total, COALESCE(iv.aptivh_ppn,0) AS aptivh_ppn, COALESCE(iv.aptivh_pph,0) AS aptivh_pph").
 		Joins("INNER JOIN public.apt_t_invoicevendorh iv ON iv.aptivh_id = d.trectd_aptivhid").
@@ -470,13 +470,29 @@ func PrintPembayaranVendorHandler(c *gin.Context) {
 		Order("iv.aptivh_tanggal ASC").
 		Scan(&details)
 
-	var jurnal []map[string]interface{}
-	if fmt.Sprintf("%v", header["tpayh_postingyn"]) == "Y" && strings.TrimSpace(fmt.Sprintf("%v", header["tpayh_tjurhno"])) != "" {
-		database.Table("public.gl_t_jurnald").
-			Where("tjurd_tjurhno = ?", header["tpayh_tjurhno"]).
-			Order("tjurd_acccode ASC").
-			Scan(&jurnal)
+	jurnal := make([]map[string]interface{}, 0)
+	postingYN := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", header["tpayh_postingyn"])))
+	jurNo := strings.TrimSpace(fmt.Sprintf("%v", header["tpayh_tjurhno"]))
+
+	if postingYN == "Y" && jurNo != "" && jurNo != "<nil>" && jurNo != "-" {
+		err := database.Raw(`
+			SELECT
+				d.tjurd_acccode,
+				COALESCE(CAST(d.tjurd_agenid AS VARCHAR), '1') AS tjurd_agenid,
+				COALESCE(ca.ca_name, '') AS acc_name,
+				COALESCE(d.tjurd_keterangan, '') AS tjurd_keterangan,
+				COALESCE(d.tjurd_debet, 0) AS tjurd_debet,
+				COALESCE(d.tjurd_kredit, 0) AS tjurd_kredit
+			FROM public.gl_t_jurnald d
+			LEFT JOIN public.gl_m_chartaccount ca ON TRIM(CAST(ca.ca_id AS VARCHAR)) = TRIM(CAST(d.tjurd_acccode AS VARCHAR))
+			WHERE TRIM(CAST(d.tjurd_tjurhno AS VARCHAR)) = TRIM(?)
+			ORDER BY d.tjurd_acccode ASC
+		`, jurNo).Scan(&jurnal).Error
+		if err != nil {
+			fmt.Printf("[PRINT JURNAL ERROR] payNo=%s jurNo=%s err=%v\n", payNo, jurNo, err)
+		}
 	}
+	fmt.Printf("[PRINT JURNAL] payNo=%s posting=%s jurNo=%s rows=%d\n", payNo, postingYN, jurNo, len(jurnal))
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
