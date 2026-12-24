@@ -175,9 +175,8 @@ func GetLSPBReportList(c *gin.Context) {
 					ELSE NULL
 				END AS dt_dokumen_kembali,
 				COALESCE(NULLIF(TRIM(t.spb_id), ''), '') AS spb_id,
-				COALESCE(NULLIF(TRIM(c.nomobil), ''), '') AS no_mobil,
 				COALESCE(SPLIT_PART(COALESCE(t.tanggal_berangkat::text, ''), ' ', 1), '') AS tanggal_berangkat,
-				COALESCE(to_jsonb(t)->>'tanggal_kendaraan_tiba', c.jammobiltiba, '') AS tanggal_kendaraan_tiba,
+				COALESCE(to_jsonb(t)->>'tanggal_kendaraan_tiba', '') AS raw_tgl_kend_tiba,
 				COALESCE(to_jsonb(t)->>'tanggal_pi_approve', '') AS artih_tgl_acc,
 				COALESCE(to_jsonb(t)->>'inv', 'N') AS inv,
 				COALESCE(to_jsonb(t)->>'grn', 'N') AS grn,
@@ -194,28 +193,34 @@ func GetLSPBReportList(c *gin.Context) {
 			LEFT JOIN public.mkt_m_customer m ON m.cust_id = COALESCE(NULLIF(TRIM(e.bttt_asalcustid), ''), TRIM(t.customerid))
 			LEFT JOIN public.glb_m_kota k_asal ON TRIM(k_asal.kota_id::text) = COALESCE(NULLIF(TRIM(e.bttt_asalkota), ''), TRIM(m.cust_kotaid))
 			LEFT JOIN public.glb_m_agen a ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(e.bttt_asalagenid, '')), 3, '0')
-			LEFT JOIN (
-				SELECT DISTINCT ON (UPPER(TRIM(nodo)))
-					nodo, nomobil, jammobiltiba
-				FROM public.opr_t_transportlspbwithcarinoutanddatetime
-				WHERE nodo IS NOT NULL AND TRIM(nodo) <> ''
-				ORDER BY UPPER(TRIM(nodo)), updated_at DESC NULLS LAST
-			) c ON UPPER(TRIM(c.nodo)) = UPPER(TRIM(t.dn_od_sj))
 			WHERE t.dn_od_sj IS NOT NULL AND t.dn_od_sj <> ''
 			%s
 		),
 		distinct_btt AS (
 			SELECT DISTINCT nomorbtt FROM filtered_raw WHERE nomorbtt <> ''
 		),
+		distinct_do AS (
+			SELECT DISTINCT UPPER(TRIM(dn_od_sj)) AS do_key FROM filtered_raw WHERE dn_od_sj <> ''
+		),
+		distinct_cust AS (
+			SELECT DISTINCT customer_id FROM filtered_raw WHERE customer_id <> ''
+		),
+		car_inout_bulk AS (
+			SELECT DISTINCT ON (UPPER(TRIM(c.nodo)))
+				UPPER(TRIM(c.nodo)) AS do_key,
+				COALESCE(NULLIF(TRIM(c.nomobil), ''), '') AS no_mobil,
+				COALESCE(c.jammobiltiba, '') AS jammobiltiba
+			FROM public.opr_t_transportlspbwithcarinoutanddatetime c
+			INNER JOIN distinct_do d ON d.do_key = UPPER(TRIM(c.nodo))
+			ORDER BY UPPER(TRIM(c.nodo)), c.updated_at DESC NULLS LAST
+		),
 		pickup_hist_bulk AS (
 			SELECT DISTINCT ON (TRIM(COALESCE(t_hist.customerid, '')))
 				TRIM(COALESCE(t_hist.customerid, '')) AS cust_key,
 				TRIM(t_hist.pickupfrom) AS pickup_from
 			FROM public.opr_t_transportlspb t_hist
-			WHERE TRIM(COALESCE(t_hist.customerid, '')) IN (
-				SELECT DISTINCT customer_id FROM filtered_raw WHERE customer_id <> ''
-			)
-			  AND NULLIF(TRIM(t_hist.pickupfrom), '') IS NOT NULL
+			INNER JOIN distinct_cust dc ON dc.customer_id = TRIM(COALESCE(t_hist.customerid, ''))
+			WHERE NULLIF(TRIM(t_hist.pickupfrom), '') IS NOT NULL
 			  AND UPPER(TRIM(t_hist.pickupfrom)) NOT LIKE 'CGK%%'
 			ORDER BY TRIM(COALESCE(t_hist.customerid, '')), t_hist.tanggal_handover DESC NULLS LAST
 		),
@@ -266,7 +271,7 @@ func GetLSPBReportList(c *gin.Context) {
 				COALESCE(l.laut, 0)::int AS laut,
 				COALESCE(l.udara, 0)::int AS udara
 			FROM public.opr_t_transportplanningleadtime l
-			WHERE l.customer_id IN (SELECT DISTINCT customer_id FROM filtered_raw WHERE customer_id <> '')
+			INNER JOIN distinct_cust dc ON dc.customer_id = l.customer_id
 			ORDER BY 
 				l.customer_id,
 				REGEXP_REPLACE(UPPER(COALESCE(l.kota_tujuan, '')), '^(KAB\.|KABUPATEN|KOTA)\s+', ''),
@@ -275,6 +280,8 @@ func GetLSPBReportList(c *gin.Context) {
 		base_lspb AS (
 			SELECT
 				f.*,
+				COALESCE(c.no_mobil, '') AS no_mobil,
+				COALESCE(NULLIF(f.raw_tgl_kend_tiba, ''), c.jammobiltiba, '') AS tanggal_kendaraan_tiba,
 				COALESCE(f.raw_pickup_from, ph.pickup_from, f.asal_kota_nama, f.agen_kota_nama, '') AS pickup_from,
 				COALESCE(lt.darat, 0) AS darat,
 				COALESCE(lt.laut, 0) AS laut,
@@ -285,6 +292,7 @@ func GetLSPBReportList(c *gin.Context) {
 				COALESCE(inv.artih_nokw, '') AS artih_nokw,
 				COALESCE(tb.tgl_terima_btt_kembali, '') AS tgl_terima_btt_kembali
 			FROM filtered_raw f
+			LEFT JOIN car_inout_bulk c ON c.do_key = UPPER(TRIM(f.dn_od_sj))
 			LEFT JOIN pickup_hist_bulk ph ON ph.cust_key = f.customer_id
 			LEFT JOIN inv_bulk inv ON inv.btt_key = f.nomorbtt
 			LEFT JOIN bbl_bulk bbl ON bbl.btt_key = f.nomorbtt
