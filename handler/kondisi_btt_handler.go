@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -108,79 +109,77 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 	var allResults []KondisiBTTItem
 
 	if showBTT {
-		baseQuery := database.Table("public.mkt_t_econote e").
-			Select(`
-				e.*,
-				COALESCE(c.cust_name, e.bttt_asalname, '') AS resolved_cust_name,
-				COALESCE(c.cust_pic, '') AS resolved_pic,
-				COALESCE(a.agen_nama, 'DLI PUSAT') AS resolved_agen_asal,
-				COALESCE(NULLIF(TRIM(ag_tujuan.agen_nama), ''), NULLIF(TRIM(e.bttt_tujuankota), ''), 'DLI PUSAT') AS resolved_cab_berwenang,
-				UPPER(TRIM(COALESCE(s.serv_name, ''))) AS resolved_serv_name,
-				COALESCE(p.pck_biaya::numeric, 0) AS resolved_pck_biaya
-			`).
-			Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(c.cust_id::varchar) = TRIM(e.bttt_asalcustid::varchar)").
-			Joins("LEFT JOIN public.glb_m_agen a ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(LEFT(TRIM(e.bttt_id::varchar), 3), 3, '0')").
-			Joins("LEFT JOIN public.glb_m_agen ag_tujuan ON LPAD(TRIM(ag_tujuan.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(e.bttt_tujuanagenid::varchar, '')), 3, '0')").
-			Joins("LEFT JOIN public.mkt_m_service s ON TRIM(s.serv_id::varchar) = TRIM(e.bttt_servid::varchar)").
-			Joins("LEFT JOIN public.pck_t_packing p ON TRIM(p.pck_id::varchar) = TRIM(COALESCE(e.bttt_packingid::varchar, ''))").
-			Where("COALESCE(e.bttt_aktifyn, 'Y') = 'Y'")
+		var whereConds []string
+		var whereArgs []interface{}
+		whereConds = append(whereConds, "COALESCE(e.bttt_aktifyn, 'Y') = 'Y'")
 
 		if !bypassTanggal && startDate != "" && endDate != "" {
-			baseQuery = baseQuery.Where("e.bttt_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")
+			whereConds = append(whereConds, "e.bttt_tanggal BETWEEN ? AND ?")
+			whereArgs = append(whereArgs, startDate+" 00:00:00", endDate+" 23:59:59")
 		}
 		if cabangAsal != "" && cabangAsal != "ALL" {
-			baseQuery = baseQuery.Where("LPAD(LEFT(TRIM(e.bttt_id::varchar), 3), 3, '0') = LPAD(?, 3, '0')", cabangAsal)
+			whereConds = append(whereConds, "LPAD(LEFT(TRIM(e.bttt_id::varchar), 3), 3, '0') = LPAD(?, 3, '0')")
+			whereArgs = append(whereArgs, cabangAsal)
 		}
 		if cabangBerwenang != "" {
-			baseQuery = baseQuery.Where("(ag_tujuan.agen_nama ILIKE ? OR e.bttt_tujuankota ILIKE ?)", "%"+cabangBerwenang+"%", "%"+cabangBerwenang+"%")
+			whereConds = append(whereConds, "(ag_tujuan.agen_nama ILIKE ? OR e.bttt_tujuankota ILIKE ?)")
+			whereArgs = append(whereArgs, "%"+cabangBerwenang+"%", "%"+cabangBerwenang+"%")
 		}
 		if pic != "" {
-			baseQuery = baseQuery.Where("c.cust_pic ILIKE ?", "%"+pic+"%")
+			whereConds = append(whereConds, "c.cust_pic ILIKE ?")
+			whereArgs = append(whereArgs, "%"+pic+"%")
 		}
 		if customer != "" {
-			baseQuery = baseQuery.Where("(c.cust_name ILIKE ? OR e.bttt_asalname ILIKE ? OR e.bttt_asalcustid::varchar ILIKE ?)",
-				"%"+customer+"%", "%"+customer+"%", "%"+customer+"%")
+			whereConds = append(whereConds, "(c.cust_name ILIKE ? OR e.bttt_asalname ILIKE ? OR e.bttt_asalcustid::varchar ILIKE ?)")
+			whereArgs = append(whereArgs, "%"+customer+"%", "%"+customer+"%", "%"+customer+"%")
 		}
 		if pembayaran == "TUNAI" {
-			baseQuery = baseQuery.Where("TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) = '1'")
+			whereConds = append(whereConds, "TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) = '1'")
 		} else if pembayaran == "KREDIT" {
-			baseQuery = baseQuery.Where("TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) = '2'")
+			whereConds = append(whereConds, "TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) = '2'")
 		} else if pembayaran == "TAGIH TURUN" {
-			baseQuery = baseQuery.Where("TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) NOT IN ('1', '2')")
+			whereConds = append(whereConds, "TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) NOT IN ('1', '2')")
 		}
 		if jenisNaikTurun == "N" {
-			baseQuery = baseQuery.Where("TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) <> '3'")
+			whereConds = append(whereConds, "TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) <> '3'")
 		} else if jenisNaikTurun == "T" {
-			baseQuery = baseQuery.Where("TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) = '3'")
+			whereConds = append(whereConds, "TRIM(COALESCE(e.bttt_pembayaran::varchar, '')) = '3'")
 		}
 
-		baseQuery = baseQuery.Order("e.bttt_tanggal ASC, e.bttt_id ASC")
+		whereSQL := strings.Join(whereConds, " AND ")
 
-		lspbJoin := `LEFT JOIN (SELECT ''::varchar AS btt_key, 'N'::varchar AS is_kembali, NULL::timestamp AS tgl_kembali, ''::varchar AS no_spb WHERE 1=0) lspb ON lspb.btt_key = TRIM(fb.bttt_id::varchar)`
+		// CTE lspb hanya proses BTT yang ada di distinct_btt
+		lspbCTE := `lspb_bulk AS (
+			SELECT ''::varchar AS btt_key, 'N'::varchar AS is_kembali, NULL::timestamp AS tgl_kembali, ''::varchar AS no_spb WHERE 1=0
+		)`
 		if hasLSPB {
-			lspbJoin = `LEFT JOIN (
+			lspbCTE = `lspb_bulk AS (
 				SELECT
-					TRIM(nomorbtt::varchar) AS btt_key,
-					MAX(CASE WHEN COALESCE(grn, 'N') = 'Y' OR tanggal_diterima IS NOT NULL THEN 'Y' ELSE 'N' END) AS is_kembali,
-					MAX(tanggal_diterima)::timestamp AS tgl_kembali,
+					TRIM(t.nomorbtt::varchar) AS btt_key,
+					MAX(CASE WHEN COALESCE(t.grn, 'N') = 'Y' OR t.tanggal_diterima IS NOT NULL THEN 'Y' ELSE 'N' END) AS is_kembali,
+					MAX(t.tanggal_diterima)::timestamp AS tgl_kembali,
 					MAX(COALESCE(
-						NULLIF(TRIM(COALESCE(to_jsonb(opr_t_transportlspb)->>'no_spb', '')), ''),
-						NULLIF(TRIM(COALESCE(to_jsonb(opr_t_transportlspb)->>'nomor_spb', '')), ''),
-						NULLIF(TRIM(COALESCE(to_jsonb(opr_t_transportlspb)->>'spb_id', '')), ''),
-						NULLIF(TRIM(COALESCE(to_jsonb(opr_t_transportlspb)->>'nospb', '')), ''),
-						NULLIF(TRIM(COALESCE(to_jsonb(opr_t_transportlspb)->>'sp_id', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(t)->>'no_spb', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(t)->>'nomor_spb', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(t)->>'spb_id', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(t)->>'nospb', '')), ''),
+						NULLIF(TRIM(COALESCE(to_jsonb(t)->>'sp_id', '')), ''),
 						''
 					)) AS no_spb
-				FROM public.opr_t_transportlspb
-				WHERE nomorbtt IS NOT NULL AND TRIM(nomorbtt::varchar) <> ''
-				GROUP BY TRIM(nomorbtt::varchar)
-			) lspb ON lspb.btt_key = TRIM(fb.bttt_id::varchar)`
+				FROM public.opr_t_transportlspb t
+				INNER JOIN distinct_btt db ON db.btt_key = TRIM(t.nomorbtt::varchar)
+				WHERE t.nomorbtt IS NOT NULL AND TRIM(t.nomorbtt::varchar) <> ''
+				GROUP BY TRIM(t.nomorbtt::varchar)
+			)`
 		}
 
+		// CTE spb hanya proses BTT yang ada di distinct_btt
 		hasESPNaik := tableExists(database, "public.opr_t_esp_naik")
-		spbJoin := `LEFT JOIN (SELECT ''::varchar AS btt_key, ''::varchar AS sp_id WHERE 1=0) spb ON spb.btt_key = TRIM(fb.bttt_id::varchar)`
+		spbCTE := `spb_bulk AS (
+			SELECT ''::varchar AS btt_key, ''::varchar AS sp_id WHERE 1=0
+		)`
 		if hasESPTurun && hasESPNaik {
-			spbJoin = `LEFT JOIN (
+			spbCTE = `spb_bulk AS (
 				SELECT btt_key, MAX(sp_id) AS sp_id FROM (
 					SELECT
 						TRIM(COALESCE(to_jsonb(et)->>'sp_bttid', to_jsonb(et)->>'bttt_id', to_jsonb(et)->>'btt_id', '')) AS btt_key,
@@ -192,6 +191,7 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 							''
 						) AS sp_id
 					FROM public.opr_t_esp_turun et
+					WHERE TRIM(COALESCE(to_jsonb(et)->>'sp_bttid', to_jsonb(et)->>'bttt_id', to_jsonb(et)->>'btt_id', '')) IN (SELECT btt_key FROM distinct_btt)
 					UNION ALL
 					SELECT
 						TRIM(COALESCE(to_jsonb(en)->>'sp_bttid', to_jsonb(en)->>'bttt_id', to_jsonb(en)->>'btt_id', '')) AS btt_key,
@@ -203,12 +203,13 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 							''
 						) AS sp_id
 					FROM public.opr_t_esp_naik en
+					WHERE TRIM(COALESCE(to_jsonb(en)->>'sp_bttid', to_jsonb(en)->>'bttt_id', to_jsonb(en)->>'btt_id', '')) IN (SELECT btt_key FROM distinct_btt)
 				) u
 				WHERE btt_key <> '' AND sp_id <> ''
 				GROUP BY btt_key
-			) spb ON spb.btt_key = TRIM(fb.bttt_id::varchar)`
+			)`
 		} else if hasESPTurun {
-			spbJoin = `LEFT JOIN (
+			spbCTE = `spb_bulk AS (
 				SELECT
 					TRIM(COALESCE(to_jsonb(et)->>'sp_bttid', to_jsonb(et)->>'bttt_id', to_jsonb(et)->>'btt_id', '')) AS btt_key,
 					MAX(COALESCE(
@@ -219,14 +220,116 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 						''
 					)) AS sp_id
 				FROM public.opr_t_esp_turun et
+				WHERE TRIM(COALESCE(to_jsonb(et)->>'sp_bttid', to_jsonb(et)->>'bttt_id', to_jsonb(et)->>'btt_id', '')) IN (SELECT btt_key FROM distinct_btt)
 				GROUP BY TRIM(COALESCE(to_jsonb(et)->>'sp_bttid', to_jsonb(et)->>'bttt_id', to_jsonb(et)->>'btt_id', ''))
-			) spb ON spb.btt_key = TRIM(fb.bttt_id::varchar)`
+			)`
 		}
 
-		finalQuery := database.Table("(?) AS fb", baseQuery).
-			Select(`
+		// Post filter (invoice, lunas, btt kembali, tgl pelunasan)
+		var postConds []string
+		var postArgs []interface{}
+		if bttKembali == "Y" {
+			postConds = append(postConds, "COALESCE(lspb.is_kembali, 'N') = 'Y'")
+		} else if bttKembali == "N" {
+			postConds = append(postConds, "COALESCE(lspb.is_kembali, 'N') <> 'Y'")
+		}
+		isInvoicedExpr := `(inv.artih_id IS NOT NULL OR fb.flag_inv_yn = 'Y' OR fb.raw_no_inv NOT IN ('', '-'))`
+		if sudahInvoice == "Y" {
+			postConds = append(postConds, isInvoicedExpr)
+		} else if sudahInvoice == "N" {
+			postConds = append(postConds, "NOT "+isInvoicedExpr)
+		}
+		if bayar == "Y" {
+			postConds = append(postConds, "(COALESCE(rc.total_bayar, 0) > 0 OR COALESCE(fb.bttt_bayaryn, 'N') = 'Y')")
+		} else if bayar == "N" {
+			postConds = append(postConds, "(COALESCE(rc.total_bayar, 0) = 0 AND COALESCE(fb.bttt_bayaryn, 'N') <> 'Y')")
+		}
+		if tglPelunasan != "" {
+			postConds = append(postConds, "rc.tgl_bayar <= ?")
+			postArgs = append(postArgs, tglPelunasan+" 23:59:59")
+		}
+		postWhereSQL := ""
+		if len(postConds) > 0 {
+			postWhereSQL = " AND " + strings.Join(postConds, " AND ")
+		}
+
+		limitSQL := ""
+		if bypassTanggal {
+			limitSQL = " LIMIT 1000 "
+		}
+
+		fullSQL := fmt.Sprintf(`
+			WITH filtered_btt AS (
+				SELECT
+					TRIM(e.bttt_id::varchar) AS btt_key,
+					e.bttt_tanggal,
+					e.bttt_pembayaran,
+					e.bttt_asalcustid,
+					e.bttt_servid,
+					e.bttt_packingid,
+					e.bttt_harga,
+					e.bttt_biayapenerus,
+					e.bttt_jmlunit,
+					e.bttt_berat,
+					e.bttt_beratvol,
+					e.bttt_tujuankota,
+					e.bttt_tujuankecamatan,
+					e.bttt_tujuannama,
+					e.bttt_nosuratjalan,
+					e.bttt_bayaryn,
+					UPPER(TRIM(COALESCE(to_jsonb(e)->>'bttt_invoiceyn', 'N'))) AS flag_inv_yn,
+					TRIM(COALESCE(to_jsonb(e)->>'bttt_noinvoice', to_jsonb(e)->>'bttt_invoiceid', '')) AS raw_no_inv,
+					COALESCE(c.cust_name, e.bttt_asalname, '') AS resolved_cust_name,
+					COALESCE(c.cust_pic, '') AS resolved_pic,
+					COALESCE(a.agen_nama, 'DLI PUSAT') AS resolved_agen_asal,
+					COALESCE(NULLIF(TRIM(ag_tujuan.agen_nama), ''), NULLIF(TRIM(e.bttt_tujuankota), ''), 'DLI PUSAT') AS resolved_cab_berwenang,
+					UPPER(TRIM(COALESCE(s.serv_name, ''))) AS resolved_serv_name,
+					COALESCE(p.pck_biaya::numeric, 0) AS resolved_pck_biaya
+				FROM public.mkt_t_econote e
+				LEFT JOIN public.mkt_m_customer c ON TRIM(c.cust_id::varchar) = TRIM(e.bttt_asalcustid::varchar)
+				LEFT JOIN public.glb_m_agen a ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(LEFT(TRIM(e.bttt_id::varchar), 3), 3, '0')
+				LEFT JOIN public.glb_m_agen ag_tujuan ON LPAD(TRIM(ag_tujuan.agen_id::varchar), 3, '0') = LPAD(TRIM(COALESCE(e.bttt_tujuanagenid::varchar, '')), 3, '0')
+				LEFT JOIN public.mkt_m_service s ON TRIM(s.serv_id::varchar) = TRIM(e.bttt_servid::varchar)
+				LEFT JOIN public.pck_t_packing p ON TRIM(p.pck_id::varchar) = TRIM(COALESCE(e.bttt_packingid::varchar, ''))
+				WHERE %s
+			),
+			distinct_btt AS (
+				SELECT DISTINCT btt_key FROM filtered_btt WHERE btt_key <> ''
+			),
+			inv_bulk AS (
+				SELECT
+					TRIM(d.artid_bttid::varchar) AS btt_key,
+					MAX(TRIM(h.artih_id)) AS artih_id,
+					MAX(
+						CASE
+							WHEN TRIM(COALESCE(h.artih_nokw, '')) <> '' THEN REPLACE(TRIM(h.artih_nokw), '/OTA/', '/001/')
+							ELSE CONCAT(RIGHT(TRIM(h.artih_id), 4), '/DLI/', LPAD(LEFT(TRIM(h.artih_id), 3), 3, '0'), '/', TO_CHAR(h.artih_tanggal, 'MM/YY'))
+						END
+					) AS artih_nokw,
+					MAX(h.artih_tanggal) AS artih_tanggal
+				FROM public.art_t_invoiced d
+				INNER JOIN distinct_btt db ON db.btt_key = TRIM(d.artid_bttid::varchar)
+				INNER JOIN public.art_t_invoiceh h ON TRIM(h.artih_id) = TRIM(d.artid_artihid)
+				WHERE COALESCE(h.artih_delete, 'N') <> 'Y'
+				GROUP BY TRIM(d.artid_bttid::varchar)
+			),
+			rc_bulk AS (
+				SELECT
+					TRIM(rd.trectddd_nobtt::varchar) AS btt_key,
+					MAX(rh.trecth_no) AS no_bayar,
+					MAX(rh.trecth_tanggal) AS tgl_bayar,
+					MAX(REPLACE(TRIM(COALESCE(to_jsonb(rh)->>'trecth_journalid', to_jsonb(rh)->>'trecth_jurnalid', '')), 'OTA', '001')) AS no_jurnal,
+					SUM(COALESCE(rd.trectddd_bayar, 0)) AS total_bayar
+				FROM public.art_t_receiptdddd rd
+				INNER JOIN distinct_btt db ON db.btt_key = TRIM(rd.trectddd_nobtt::varchar)
+				INNER JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(rd.trectddd_trecthno)
+				GROUP BY TRIM(rd.trectddd_nobtt::varchar)
+			),
+			%s,
+			%s
+			SELECT
 				CASE WHEN TRIM(COALESCE(fb.bttt_pembayaran::varchar, '')) = '3' THEN 'BTT TURUN' ELSE 'BTT NAIK' END AS tipe_dokumen,
-				TRIM(fb.bttt_id::varchar) AS no_dokumen,
+				fb.btt_key AS no_dokumen,
 				fb.bttt_tanggal AS tgl_dokumen,
 				COALESCE(TRIM(fb.bttt_asalcustid::varchar), '') AS cust_id,
 				fb.resolved_cust_name AS cust_name,
@@ -237,7 +340,7 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 					WHEN TRIM(COALESCE(fb.bttt_servid::varchar, '')) IN ('3', '03', 'U') THEN 'UDARA'
 					ELSE 'DARAT'
 				END AS layanan,
-				CASE 
+				CASE
 					WHEN TRIM(COALESCE(fb.bttt_pembayaran::varchar, '')) = '1' THEN 'TUNAI'
 					WHEN TRIM(COALESCE(fb.bttt_pembayaran::varchar, '')) = '2' THEN 'KREDIT'
 					ELSE 'TAGIH TURUN'
@@ -275,90 +378,29 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 				fb.resolved_cab_berwenang AS cabang_berwenang,
 				COALESCE(lspb.is_kembali, 'N') AS btt_kembali_yn,
 				CASE
-					WHEN inv.artih_id IS NOT NULL
-					  OR UPPER(TRIM(COALESCE(to_jsonb(fb)->>'bttt_invoiceyn', 'N'))) = 'Y'
-					  OR TRIM(COALESCE(to_jsonb(fb)->>'bttt_noinvoice', to_jsonb(fb)->>'bttt_invoiceid', '')) NOT IN ('', '-')
+					WHEN inv.artih_id IS NOT NULL OR fb.flag_inv_yn = 'Y' OR fb.raw_no_inv NOT IN ('', '-')
 					THEN 'Y' ELSE 'N'
 				END AS sudah_invoice_yn,
-				COALESCE(
-					inv.artih_id,
-					NULLIF(TRIM(COALESCE(to_jsonb(fb)->>'bttt_noinvoice', to_jsonb(fb)->>'bttt_invoiceid', '')), ''),
-					'-'
-				) AS no_invoice,
+				COALESCE(inv.artih_id, NULLIF(fb.raw_no_inv, ''), '-') AS no_invoice,
 				CASE
 					WHEN COALESCE(rc.total_bayar, 0) > 0 OR COALESCE(fb.bttt_bayaryn, 'N') = 'Y'
 					THEN 'Y' ELSE 'N'
 				END AS terbayar_yn,
-				LPAD(LEFT(TRIM(fb.bttt_id::varchar), 3), 3, '0') AS agen_asal_id,
+				LPAD(LEFT(fb.btt_key, 3), 3, '0') AS agen_asal_id,
 				fb.resolved_agen_asal AS agen_asal_nama
-			`).
-			Joins(`LEFT JOIN (
-				SELECT
-					btt_key,
-					MAX(artih_id) AS artih_id,
-					MAX(artih_nokw) AS artih_nokw,
-					MAX(artih_tanggal) AS artih_tanggal
-				FROM (
-					SELECT
-						TRIM(COALESCE(
-							NULLIF(TRIM(COALESCE(to_jsonb(d)->>'artid_bttid', '')), ''),
-							NULLIF(TRIM(COALESCE(to_jsonb(d)->>'artid_nobtt', '')), ''),
-							NULLIF(TRIM(COALESCE(to_jsonb(d)->>'artid_resi', '')), ''),
-							''
-						)) AS btt_key,
-						TRIM(h.artih_id) AS artih_id,
-						CASE
-							WHEN TRIM(COALESCE(h.artih_nokw, '')) <> '' THEN REPLACE(TRIM(h.artih_nokw), '/OTA/', '/001/')
-							ELSE CONCAT(RIGHT(TRIM(h.artih_id), 4), '/DLI/', LPAD(LEFT(TRIM(h.artih_id), 3), 3, '0'), '/', TO_CHAR(h.artih_tanggal, 'MM/YY'))
-						END AS artih_nokw,
-						h.artih_tanggal AS artih_tanggal
-					FROM public.art_t_invoiced d
-					INNER JOIN public.art_t_invoiceh h ON TRIM(h.artih_id) = TRIM(d.artid_artihid)
-					WHERE COALESCE(h.artih_delete, 'N') <> 'Y'
-				) sub_inv
-				WHERE btt_key <> ''
-				GROUP BY btt_key
-			) inv ON inv.btt_key = TRIM(fb.bttt_id::varchar)`).
-			Joins(`LEFT JOIN (
-				SELECT
-					TRIM(rd.trectddd_nobtt::varchar) AS btt_key,
-					MAX(rh.trecth_no) AS no_bayar,
-					MAX(rh.trecth_tanggal) AS tgl_bayar,
-					MAX(REPLACE(TRIM(COALESCE(to_jsonb(rh)->>'trecth_journalid', to_jsonb(rh)->>'trecth_jurnalid', '')), 'OTA', '001')) AS no_jurnal,
-					SUM(COALESCE(rd.trectddd_bayar, 0)) AS total_bayar
-				FROM public.art_t_receiptdddd rd
-				INNER JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(rd.trectddd_trecthno)
-				GROUP BY TRIM(rd.trectddd_nobtt::varchar)
-			) rc ON rc.btt_key = TRIM(fb.bttt_id::varchar)`).
-			Joins(lspbJoin).
-			Joins(spbJoin)
+			FROM filtered_btt fb
+			LEFT JOIN inv_bulk inv ON inv.btt_key = fb.btt_key
+			LEFT JOIN rc_bulk rc ON rc.btt_key = fb.btt_key
+			LEFT JOIN lspb_bulk lspb ON lspb.btt_key = fb.btt_key
+			LEFT JOIN spb_bulk spb ON spb.btt_key = fb.btt_key
+			WHERE 1=1 %s
+			ORDER BY fb.bttt_tanggal ASC, fb.btt_key ASC
+			%s
+		`, whereSQL, lspbCTE, spbCTE, postWhereSQL, limitSQL)
 
-		if bttKembali == "Y" {
-			finalQuery = finalQuery.Where("COALESCE(lspb.is_kembali, 'N') = 'Y'")
-		} else if bttKembali == "N" {
-			finalQuery = finalQuery.Where("COALESCE(lspb.is_kembali, 'N') <> 'Y'")
-		}
-		isInvoicedExpr := `(
-			inv.artih_id IS NOT NULL
-			OR UPPER(TRIM(COALESCE(to_jsonb(fb)->>'bttt_invoiceyn', 'N'))) = 'Y'
-			OR TRIM(COALESCE(to_jsonb(fb)->>'bttt_noinvoice', to_jsonb(fb)->>'bttt_invoiceid', '')) NOT IN ('', '-')
-		)`
-		if sudahInvoice == "Y" {
-			finalQuery = finalQuery.Where(isInvoicedExpr)
-		} else if sudahInvoice == "N" {
-			finalQuery = finalQuery.Where("NOT " + isInvoicedExpr)
-		}
-		if bayar == "Y" {
-			finalQuery = finalQuery.Where("(COALESCE(rc.total_bayar, 0) > 0 OR COALESCE(fb.bttt_bayaryn, 'N') = 'Y')")
-		} else if bayar == "N" {
-			finalQuery = finalQuery.Where("(COALESCE(rc.total_bayar, 0) = 0 AND COALESCE(fb.bttt_bayaryn, 'N') <> 'Y')")
-		}
-		if tglPelunasan != "" {
-			finalQuery = finalQuery.Where("rc.tgl_bayar <= ?", tglPelunasan+" 23:59:59")
-		}
-
+		allArgs := append(whereArgs, postArgs...)
 		var bttItems []KondisiBTTItem
-		if err := finalQuery.Order("fb.bttt_tanggal ASC, fb.bttt_id ASC").Scan(&bttItems).Error; err != nil {
+		if err := database.Raw(fullSQL, allArgs...).Scan(&bttItems).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal query kondisi BTT: " + err.Error()})
 			return
 		}
