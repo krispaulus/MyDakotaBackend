@@ -40,6 +40,19 @@ func getUsernameContext(c *gin.Context) string {
 	return strings.TrimSpace(fmt.Sprintf("%v", u))
 }
 
+func isSuperAdminContext(c *gin.Context) bool {
+	for _, key := range []string{"usertype", "role", "role_akses"} {
+		if v, exists := c.Get(key); exists {
+			role := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", v)))
+			if role == "S" || role == "SUPERADMIN" {
+				return true
+			}
+		}
+	}
+	username := strings.ToLower(getUsernameContext(c))
+	return strings.HasPrefix(username, "super")
+}
+
 // ============================================================================
 //  1. GET /api/marketing/insentif-pic/options
 //     Mengambil daftar Cabang aktif, Persen Insentif aktif, & Pencarian Karyawan PIC
@@ -480,6 +493,13 @@ func hitungTglWajibKembali(tglHO time.Time, estHari int, liburMap map[string]boo
 //
 // ============================================================================
 func GenerateInsentifPIC(c *gin.Context) {
+	if !isSuperAdminContext(c) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"status":  "error",
+			"message": "Akses ditolak: hanya Superadmin yang dapat melakukan aksi ini.",
+		})
+		return
+	}
 	database := resolveInsentifDB(c)
 	userID := getUsernameContext(c)
 
@@ -770,6 +790,13 @@ func GenerateInsentifPIC(c *gin.Context) {
 //
 // ============================================================================
 func FinalisasiInsentifPIC(c *gin.Context) {
+	if !isSuperAdminContext(c) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"status":  "error",
+			"message": "Akses ditolak: hanya Superadmin yang dapat melakukan aksi ini.",
+		})
+		return
+	}
 	database := resolveInsentifDB(c)
 	userID := getUsernameContext(c)
 	noDok := strings.TrimSpace(c.Param("no"))
@@ -796,6 +823,13 @@ func FinalisasiInsentifPIC(c *gin.Context) {
 //
 // ============================================================================
 func DeleteInsentifPIC(c *gin.Context) {
+	if !isSuperAdminContext(c) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"status":  "error",
+			"message": "Akses ditolak: hanya Superadmin yang dapat melakukan aksi ini.",
+		})
+		return
+	}
 	database := resolveInsentifDB(c)
 	noDok := strings.TrimSpace(c.Param("no"))
 
@@ -818,6 +852,13 @@ func DeleteInsentifPIC(c *gin.Context) {
 // POST /api/marketing/insentif-pic/migrate-legacy
 // Body JSON: { "legacy_url": "https://dakotacargo.co.id/api/export_insentif_pic.asp", "api_key": "KEY_ANDA" }
 func MigrateInsentifPICFromLegacy(c *gin.Context) {
+	if !isSuperAdminContext(c) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"status":  "error",
+			"message": "Akses ditolak: hanya Superadmin yang dapat melakukan aksi ini.",
+		})
+		return
+	}
 	database := resolveInsentifDB(c)
 
 	var req struct {
