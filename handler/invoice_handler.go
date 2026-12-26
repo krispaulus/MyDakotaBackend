@@ -267,7 +267,7 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 	// Hanya konversi ke format 11-digit jika parameter BUKAN format /FP
 	cleanSearchID := invoiceID
 	d := regexp.MustCompile(`\D`).ReplaceAllString(invoiceID, "")
-	if strings.Contains(strings.ToUpper(invoiceID), "/FP") && len(d) >= 11 {
+	if strings.Contains(strings.ToUpper(invoiceID), "/FP") && len(d) >= 13 {
 		// Konversi 0010037/12/2026/FP -> 00112260037
 		cleanSearchID = fmt.Sprintf("%s%s%s%s", d[:3], d[7:9], d[11:13], d[3:7])
 	} else if len(d) == 11 {
@@ -437,7 +437,7 @@ func GetInvoiceDetailHandler(c *gin.Context) {
 		Joins("LEFT JOIN public.pck_t_packing p ON TRIM(p.pck_id::varchar) = TRIM(e.bttt_packingid::varchar)").
 		Joins("LEFT JOIN public.mkt_t_asuransi asr ON TRIM(asr.bttt_id::varchar) = TRIM(d.artid_bttid::varchar)").
 		// Where("TRIM(LOWER(d.artid_artihid::varchar)) IN (TRIM(LOWER(?)), TRIM(LOWER(?)))", realHeaderID, targetDetailID).
-		Where("TRIM(LOWER(d.artid_artihid::varchar)) = TRIM(LOWER(?))", targetDetailID).
+		Where("TRIM(LOWER(d.artid_artihid::varchar)) IN (TRIM(LOWER(?)), TRIM(LOWER(?)))", realHeaderID, targetDetailID).
 		Order("COALESCE(e.bttt_tanggal, NOW()) ASC, d.artid_bttid ASC").
 		Scan(&bttList).Error
 
