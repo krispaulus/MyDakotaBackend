@@ -287,6 +287,25 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 		return
 	}
 
+	// Bersihkan baris ringkasan UANG MUKA OPERASIONAL (A104010200) terlebih dahulu,
+	// termasuk baris dengan sjr_bplkid kosong
+	database.Exec(`
+		DELETE FROM public.opr_t_esuratjalanrealisasi r
+		WHERE UPPER(TRIM(r.sjr_sjhid)) = UPPER(TRIM(?))
+		  AND (
+			UPPER(TRIM(COALESCE(r.sjr_ket, ''))) LIKE '%UANG MUKA%'
+			OR EXISTS (
+				SELECT 1 FROM public.gl_m_item it
+				WHERE (LEFT(LTRIM(TRIM(it.item_id::varchar), E'\uFEFF'), 3) || LPAD(SUBSTRING(LTRIM(TRIM(it.item_id::varchar), E'\uFEFF') FROM 4), 10, '0'))
+				    = (LEFT(TRIM(r.sjr_bplkid::varchar), 3) || LPAD(SUBSTRING(TRIM(r.sjr_bplkid::varchar) FROM 4), 10, '0'))
+				  AND (
+					UPPER(TRIM(COALESCE(it.item_name, ''))) LIKE '%UANG MUKA%'
+					OR TRIM(COALESCE(to_jsonb(it)->>'item_owncaid', to_jsonb(it)->>'item_caid', '')) = 'A104010200'
+				  )
+			)
+		  )
+	`, stNumber)
+
 	// 3. Logika ASP: Jika total nominal realisasi = 0 dan ada template UM, reset & isi otomatis dari UM
 	var totalNomRealisasi float64
 	database.Table("public.opr_t_esuratjalanrealisasi").
@@ -307,19 +326,6 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 			})
 		}
 	}
-
-	// Ambil Rincian Realisasi terbaru
-	// Bersihkan baris ringkasan UANG MUKA OPERASIONAL (A104010200) jika tercatat di tabel realisasi
-	database.Exec(`
-		DELETE FROM public.opr_t_esuratjalanrealisasi r
-		USING public.gl_m_item it
-		WHERE TRIM(it.item_id::varchar) = TRIM(r.sjr_bplkid::varchar)
-		  AND UPPER(TRIM(r.sjr_sjhid)) = UPPER(TRIM(?))
-		  AND (
-			UPPER(TRIM(COALESCE(it.item_name, ''))) LIKE '%UANG MUKA%'
-			OR TRIM(COALESCE(to_jsonb(it)->>'item_owncaid', to_jsonb(it)->>'item_caid', '')) = 'A104010200'
-		  )
-	`, stNumber)
 
 	// Ambil Rincian Realisasi terbaru (hanya komponen biaya, bukan akun Uang Muka)
 	var rincianRealisasi []RealisasiRincianItem
