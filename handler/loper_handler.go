@@ -444,7 +444,8 @@ func GetLoperDetail(c *gin.Context) {
 			COALESCE(e.bttt_tagihtujuan, 0) AS cod,
 			'' AS status_bbl,
 			'' AS jam_bbl,
-			'' AS input_oleh
+			'' AS input_oleh,
+			'' AS foto_pod
 		FROM public.opr_t_eloperdetail d
 		LEFT JOIN public.mkt_t_econote e ON TRIM(d.loperd_bttid) = TRIM(e.bttt_id)
 		WHERE TRIM(d.loperd_eloperid) = TRIM(?)
@@ -460,21 +461,25 @@ func GetLoperDetail(c *gin.Context) {
 			StatusBBL string `gorm:"column:status_bbl"`
 			JamBBL    string `gorm:"column:jam_bbl"`
 			InputOleh string `gorm:"column:input_oleh"`
+			FotoPOD   string `gorm:"column:foto_pod"`
 		}
 		database.Raw(`
 			SELECT 
-				CASE WHEN bbl_terimayn = 'Y' THEN 'Diterima' WHEN bbl_terimayn = 'N' THEN 'Gagal' ELSE '' END AS status_bbl,
-				COALESCE(TO_CHAR(bbl_tanggal, 'HH24:MI'), '') AS jam_bbl,
-				COALESCE(bbl_updateid, '') AS input_oleh
-			FROM public.opr_t_ebbl
-			WHERE TRIM(bbl_bttid) = TRIM(?)
-			ORDER BY bbl_tanggal DESC
+				CASE WHEN b.bbl_terimayn = 'Y' THEN 'Diterima' WHEN b.bbl_terimayn = 'N' THEN 'Gagal' ELSE '' END AS status_bbl,
+				COALESCE(TO_CHAR(b.bbl_tanggal, 'HH24:MI'), '') AS jam_bbl,
+				COALESCE(b.bbl_updateid, '') AS input_oleh,
+				COALESCE(NULLIF(TRIM(to_jsonb(b)->>'bbl_foto'), ''), '') AS foto_pod
+			FROM public.opr_t_ebbl b
+			WHERE TRIM(b.bbl_bttid) = TRIM(?)
+			  AND COALESCE(TRIM(b.bbl_aktifyn), 'Y') = 'Y'
+			ORDER BY b.bbl_tanggal DESC
 			LIMIT 1
 		`, noBtt).Scan(&bblInfo)
 
 		details[idx]["status_bbl"] = bblInfo.StatusBBL
 		details[idx]["jam_bbl"] = bblInfo.JamBBL
 		details[idx]["input_oleh"] = bblInfo.InputOleh
+		details[idx]["foto_pod"] = bblInfo.FotoPOD
 	}
 
 	c.JSON(http.StatusOK, gin.H{
