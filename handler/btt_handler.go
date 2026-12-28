@@ -1082,7 +1082,18 @@ func CreateBTT(c *gin.Context) {
 	userAgenID, _ := c.Get("agen_id")
 
 	// Generate nomor BTT dinamis berdasarkan tglPengiriman
-	bttIDStr, errBttID := getUniqueBttID(database, rawPayload, ptID, userAgenID, tglPengiriman)
+	tx := database.Begin()
+	defer tx.Rollback()
+
+	// Kunci generate nomor BTT per prefix agar dua request bersamaan tidak mengambil nomor yang sama
+	lockKey := fmt.Sprintf("btt_%s_%s", strings.ToUpper(fmt.Sprintf("%v", ptID)), tglPengiriman.Format("012006"))
+	if errLock := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", lockKey).Error; errLock != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "Gagal mengunci nomor BTT: " + errLock.Error()})
+		return
+	}
+
+	// Generate nomor BTT di dalam transaksi yang sama
+	bttIDStr, errBttID := getUniqueBttID(tx, rawPayload, ptID, userAgenID, tglPengiriman)
 	if errBttID != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"status": "error",
@@ -1286,19 +1297,24 @@ func CreateBTT(c *gin.Context) {
 		"bttt_updateid":        fmt.Sprintf("%v", userID),
 	}
 
-	err := database.Table("public.mkt_t_econote").Create(&dbRow).Error
+	err := tx.Table("public.mkt_t_econote").Create(&dbRow).Error
 	if err != nil {
 		fmt.Println("❌ [DB INSERT CRASH MELEDAK]:", err.Error())
 
 		if strings.Contains(err.Error(), "23505") || strings.Contains(err.Error(), "duplicate key") {
 			c.JSON(http.StatusConflict, gin.H{
 				"status": "error",
-				"error":  fmt.Sprintf("Waduh bro, nomor resi %s sudah pernah terdaftar di database! Harap refresh modal atau naikkan nomor urut manifest buntut kargo lu!", bttIDStr),
+				"error":  fmt.Sprintf("Nomor resi %s sudah terdaftar di database! Silakan coba simpan ulang.", bttIDStr),
 			})
 			return
 		}
 
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal simpan ke database pusat logistik: " + err.Error()})
+		return
+	}
+
+	if errCommit := tx.Commit().Error; errCommit != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal commit transaksi BTT: " + errCommit.Error()})
 		return
 	}
 

@@ -284,7 +284,11 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 					COALESCE(a.agen_nama, 'DLI PUSAT') AS resolved_agen_asal,
 					COALESCE(NULLIF(TRIM(ag_tujuan.agen_nama), ''), NULLIF(TRIM(e.bttt_tujuankota), ''), 'DLI PUSAT') AS resolved_cab_berwenang,
 					UPPER(TRIM(COALESCE(s.serv_name, ''))) AS resolved_serv_name,
-					COALESCE(p.pck_biaya::numeric, 0) AS resolved_pck_biaya
+					COALESCE(
+						NULLIF(TRIM(e.bttt_biayapacking::varchar), '')::numeric,
+						p.pck_biaya::numeric,
+						0
+					) AS resolved_pck_biaya
 				FROM public.mkt_t_econote e
 				LEFT JOIN public.mkt_m_customer c ON TRIM(c.cust_id::varchar) = TRIM(e.bttt_asalcustid::varchar)
 				LEFT JOIN public.glb_m_agen a ON LPAD(TRIM(a.agen_id::varchar), 3, '0') = LPAD(LEFT(TRIM(e.bttt_id::varchar), 3), 3, '0')
@@ -313,17 +317,48 @@ func GetKondisiBTTListHandler(c *gin.Context) {
 				WHERE COALESCE(h.artih_delete, 'N') <> 'Y'
 				GROUP BY TRIM(d.artid_bttid::varchar)
 			),
-			rc_bulk AS (
+rc_bulk AS (
 				SELECT
-					TRIM(rd.trectddd_nobtt::varchar) AS btt_key,
-					MAX(rh.trecth_no) AS no_bayar,
-					MAX(rh.trecth_tanggal) AS tgl_bayar,
-					MAX(REPLACE(TRIM(COALESCE(to_jsonb(rh)->>'trecth_journalid', to_jsonb(rh)->>'trecth_jurnalid', '')), 'OTA', '001')) AS no_jurnal,
-					SUM(COALESCE(rd.trectddd_bayar, 0)) AS total_bayar
-				FROM public.art_t_receiptdddd rd
-				INNER JOIN distinct_btt db ON db.btt_key = TRIM(rd.trectddd_nobtt::varchar)
-				INNER JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(rd.trectddd_trecthno)
-				GROUP BY TRIM(rd.trectddd_nobtt::varchar)
+					btt_key,
+					MAX(no_bayar) AS no_bayar,
+					MAX(tgl_bayar) AS tgl_bayar,
+					MAX(no_jurnal) AS no_jurnal,
+					SUM(total_bayar) AS total_bayar
+				FROM (
+					-- Sumber 1: pembayaran per BTT (art_t_receiptdddd)
+					SELECT
+						TRIM(rd.trectddd_nobtt::varchar) AS btt_key,
+						MAX(rh.trecth_no) AS no_bayar,
+						MAX(rh.trecth_tanggal) AS tgl_bayar,
+						MAX(REPLACE(TRIM(COALESCE(rh.trecth_tjurhno, '')), 'OTA', '001')) AS no_jurnal,
+						SUM(COALESCE(rd.trectddd_bayar, 0)) AS total_bayar
+					FROM public.art_t_receiptdddd rd
+					INNER JOIN distinct_btt db ON db.btt_key = TRIM(rd.trectddd_nobtt::varchar)
+					INNER JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(rd.trectddd_trecthno)
+					GROUP BY TRIM(rd.trectddd_nobtt::varchar)
+
+					UNION ALL
+
+					-- Sumber 2 (fallback): pembayaran per faktur (art_t_receiptdd) jika belum ada di art_t_receiptdddd
+					SELECT
+						ib.btt_key,
+						MAX(rh.trecth_no) AS no_bayar,
+						MAX(rh.trecth_tanggal) AS tgl_bayar,
+						MAX(REPLACE(TRIM(COALESCE(rh.trecth_tjurhno, '')), 'OTA', '001')) AS no_jurnal,
+						MAX(COALESCE(dd.trectdd_jumlah, 0)) AS total_bayar
+					FROM inv_bulk ib
+					INNER JOIN public.art_t_receiptdd dd
+						ON TRIM(dd.trectdd_nofpum) IN (TRIM(ib.artih_nokw), TRIM(ib.artih_id))
+					INNER JOIN public.art_t_receipth rh
+						ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
+					WHERE NOT EXISTS (
+						SELECT 1 FROM public.art_t_receiptdddd rd2
+						WHERE TRIM(rd2.trectddd_nobtt::varchar) = ib.btt_key
+						  AND COALESCE(rd2.trectddd_bayar, 0) > 0
+					)
+					GROUP BY ib.btt_key
+				) rc_all
+				GROUP BY btt_key
 			),
 			%s,
 			%s
