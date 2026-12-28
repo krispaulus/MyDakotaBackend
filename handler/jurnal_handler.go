@@ -119,8 +119,13 @@ func GetJurnalListHandler(c *gin.Context) {
 	}
 	offset := (page - 1) * limit
 
-	// 1. Cek status Holding/All & kode 3 digit cabang dari public.glb_m_agen
-	isPusat := agenID == "" || strings.EqualFold(agenID, "ALL") || strings.Contains(strings.ToUpper(agenID), "HOLDING")
+
+	// 1. Cek status Pusat/Holding/All & kode 3 digit cabang dari public.glb_m_agen
+	upperAgen := strings.ToUpper(agenID)
+	isPusat := agenID == "" || agenID == "1" || agenID == "001" ||
+		strings.EqualFold(agenID, "ALL") ||
+		strings.Contains(upperAgen, "HOLDING") ||
+		strings.Contains(upperAgen, "PUSAT")
 	kodeCabang3 := ""
 	if !isPusat {
 		var agenInfo struct {
@@ -131,7 +136,8 @@ func GetJurnalListHandler(c *gin.Context) {
 			SELECT 
 				LPAD(TRIM(COALESCE(NULLIF(TRIM(a.agen_kode), ''), a.agen_id::varchar)), 3, '0') AS kode3,
 				CASE 
-					WHEN UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%HOLDING%' THEN 'Y'
+					WHEN UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%HOLDING%'
+					  OR UPPER(TRIM(COALESCE(a.agen_nama, ''))) LIKE '%PUSAT%' THEN 'Y'
 					ELSE 'N'
 				END AS is_holding
 			FROM public.glb_m_agen a
@@ -379,11 +385,29 @@ func CreateJurnalHandler(c *gin.Context) {
 	}
 
 	cbID := strings.TrimSpace(req.TJurHCBID)
-	if cbID == "" && userAgenID != nil {
-		cbID = strings.TrimSpace(fmt.Sprintf("%v", userAgenID))
-	}
-	if cbID == "" {
-		cbID = "1"
+		if cbID == "" && userAgenID != nil {
+			cbID = strings.TrimSpace(fmt.Sprintf("%v", userAgenID))
+		}
+		if cbID == "" {
+			cbID = "1"
+		}
+
+	// Normalisasi cbID (mis. "SRG009") ke agen_id numerik 3 digit (mis. "006") dari glb_m_agen
+	var resolvedAgenID string
+	database.Raw(`
+		SELECT TRIM(num.agen_id::varchar)
+		FROM public.glb_m_agen src
+		JOIN public.glb_m_agen num
+		  ON UPPER(TRIM(num.agen_nama)) = UPPER(TRIM(src.agen_nama))
+		 AND TRIM(num.agen_id::varchar) ~ '^[0-9]+$'
+		WHERE TRIM(src.agen_id::varchar) = TRIM(?)
+		   OR UPPER(TRIM(COALESCE(src.agen_kode::varchar, ''))) = UPPER(TRIM(?))
+		   OR UPPER(TRIM(COALESCE(src.agen_nama, ''))) = UPPER(TRIM(?))
+		ORDER BY CASE WHEN TRIM(src.agen_id::varchar) = TRIM(?) THEN 1 ELSE 2 END
+		LIMIT 1
+	`, cbID, cbID, cbID, cbID).Scan(&resolvedAgenID)
+	if resolvedAgenID != "" {
+		cbID = resolvedAgenID
 	}
 
 	// Generate No Jurnal jika kosong: [YYMM][AGEN_3DIGIT][TIPE][URUTAN_5DIGIT]
@@ -392,7 +416,10 @@ func CreateJurnalHandler(c *gin.Context) {
 		if errDate != nil {
 			tglTrans = time.Now()
 		}
-		agen3Digit := fmt.Sprintf("%03s", cbID)
+		agen3Digit := fmt.Sprintf("%03s", strings.TrimLeft(cbID, "0"))
+		if agen3Digit == "000" {
+			agen3Digit = "001"
+		}
 		if len(agen3Digit) > 3 {
 			agen3Digit = agen3Digit[len(agen3Digit)-3:]
 		}
@@ -436,6 +463,9 @@ func CreateJurnalHandler(c *gin.Context) {
 	for _, d := range req.Details {
 		agenDetail := strings.TrimSpace(d.AgenID)
 		if agenDetail == "" {
+			agenDetail = cbID
+		} else if _, errNum := strconv.Atoi(agenDetail); errNum != nil {
+			// Jika masih kode non-angka (mis. "SRG009"), pakai cbID numerik yang sudah di-resolve
 			agenDetail = cbID
 		}
 		ketDetail := strings.TrimSpace(d.Keterangan)
@@ -502,6 +532,21 @@ func UpdateJurnalHandler(c *gin.Context) {
 			agenDetail := strings.TrimSpace(d.AgenID)
 			if agenDetail == "" {
 				agenDetail = "1"
+			} else if _, errNum := strconv.Atoi(agenDetail); errNum != nil {
+				var resolvedDetail string
+				database.Raw(`
+					SELECT TRIM(num.agen_id::varchar)
+					FROM public.glb_m_agen src
+					JOIN public.glb_m_agen num
+					  ON UPPER(TRIM(num.agen_nama)) = UPPER(TRIM(src.agen_nama))
+					 AND TRIM(num.agen_id::varchar) ~ '^[0-9]+$'
+					WHERE TRIM(src.agen_id::varchar) = TRIM(?)
+					   OR UPPER(TRIM(COALESCE(src.agen_kode::varchar, ''))) = UPPER(TRIM(?))
+					LIMIT 1
+				`, agenDetail, agenDetail).Scan(&resolvedDetail)
+				if resolvedDetail != "" {
+					agenDetail = resolvedDetail
+				}
 			}
 			ketDetail := strings.TrimSpace(d.Keterangan)
 			if ketDetail == "" {
