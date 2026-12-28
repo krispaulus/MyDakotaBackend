@@ -1515,10 +1515,7 @@ func SaveTransportPlanningBatch(c *gin.Context) {
 
 		// 🌟 6. Hubungkan seluruh nomor DN asli ke tabel relasi LSPB
 		if r.DNList != "" {
-			cleanCustID := req.CustomerID
-			if strings.Contains(strings.ToUpper(req.CustomerName), "MERCK") {
-				cleanCustID = "0010000021"
-			}
+			cleanCustID := strings.TrimSpace(req.CustomerID)
 
 			for _, d := range strings.Split(r.DNList, ",") {
 				cleanDN := strings.TrimSpace(d)

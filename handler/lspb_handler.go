@@ -581,6 +581,21 @@ func SaveLSPB(c *gin.Context) {
 
 	custName := getStr("cust_name")
 	custID := getStr("customer_id")
+
+	// Jika BTT sudah ada di mkt_t_econote, pakai pemilik asli BTT agar tidak bentrok dengan trigger
+	if noBTT != "" {
+		var bttCustID string
+		database.Raw(`
+			SELECT TRIM(COALESCE(bttt_asalcustid, ''))
+			FROM public.mkt_t_econote
+			WHERE TRIM(bttt_id) = TRIM(?)
+			LIMIT 1
+		`, noBTT).Scan(&bttCustID)
+		if bttCustID != "" {
+			custID = bttCustID
+		}
+	}
+
 	if custID == "" && custName != "" {
 		database.Raw(`SELECT TRIM(cust_id) FROM public.mkt_m_customer WHERE UPPER(TRIM(cust_name)) = UPPER(TRIM(?)) LIMIT 1`, custName).Scan(&custID)
 	}
