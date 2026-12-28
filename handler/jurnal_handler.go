@@ -411,6 +411,10 @@ func CreateJurnalHandler(c *gin.Context) {
 	}
 
 	// Generate No Jurnal jika kosong: [YYMM][AGEN_3DIGIT][TIPE][URUTAN_5DIGIT]
+	tx := database.Begin()
+	defer tx.Rollback()
+
+	// Generate No Jurnal jika kosong: [YYMM][AGEN_3DIGIT][TIPE][URUTAN_5DIGIT]
 	if strings.TrimSpace(req.TJurHNo) == "" {
 		tglTrans, errDate := time.Parse("2006-01-02", req.TJurHTanggal)
 		if errDate != nil {
@@ -425,8 +429,14 @@ func CreateJurnalHandler(c *gin.Context) {
 		}
 		prefixJurnal := fmt.Sprintf("%s%s%s", tglTrans.Format("0601"), agen3Digit, req.TJurHType)
 
+		// Kunci per prefix jurnal selama transaksi
+		if errLock := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "jurnal_"+prefixJurnal).Error; errLock != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal mengunci nomor jurnal: " + errLock.Error()})
+			return
+		}
+
 		var lastJurnal string
-		database.Table("public.gl_t_jurnalh").
+		tx.Table("public.gl_t_jurnalh").
 			Select("tjurh_no").
 			Where("tjurh_no LIKE ?", prefixJurnal+"%").
 			Order("tjurh_no DESC").
@@ -454,7 +464,7 @@ func CreateJurnalHandler(c *gin.Context) {
 		"tjurh_updatetime": time.Now(),
 	}
 
-	if err := database.Table("public.gl_t_jurnalh").Create(insertHeader).Error; err != nil {
+	if err := tx.Table("public.gl_t_jurnalh").Create(insertHeader).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan Header Jurnal: " + err.Error()})
 		return
 	}
@@ -481,9 +491,15 @@ func CreateJurnalHandler(c *gin.Context) {
 			"tjurd_debet":      d.Debet,
 			"tjurd_kredit":     d.Kredit,
 		}
-		if err := database.Table("public.gl_t_jurnald").Create(insertD).Error; err != nil {
-			fmt.Printf("❌ [ERROR INSERT JURNALD] %v\n", err)
+		if err := tx.Table("public.gl_t_jurnald").Create(insertD).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan Detail Jurnal: " + err.Error()})
+			return
 		}
+	}
+
+	if err := tx.Commit().Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal commit transaksi Jurnal: " + err.Error()})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{

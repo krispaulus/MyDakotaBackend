@@ -176,25 +176,6 @@ func isSumateraPropinsi(prop string) bool {
 		p == "LAMPUNG" || strings.Contains(p, "BANGKA")
 }
 
-// Helper generate nomor jurnal format YYMM + 001 + TIPE + 5 digit urut
-func generateNoJurnalBPLK(tx *gorm.DB, tgl time.Time, tipe string) string {
-	prefix := fmt.Sprintf("%s001%s", tgl.Format("0601"), strings.ToUpper(tipe))
-	var lastNo string
-	tx.Table("public.gl_t_jurnalh").
-		Select("tjurh_no").
-		Where("tjurh_no LIKE ?", prefix+"%").
-		Order("tjurh_no DESC").
-		Limit(1).
-		Scan(&lastNo)
-
-	nextUrut := 1
-	if lastNo != "" && len(lastNo) >= len(prefix)+5 {
-		if num, err := strconv.Atoi(lastNo[len(prefix):]); err == nil {
-			nextUrut = num + 1
-		}
-	}
-	return fmt.Sprintf("%s%05d", prefix, nextUrut)
-}
 
 // =========================================================================
 // GET /api/gl/cashbank/bplk/realisasi?st=...
@@ -2190,23 +2171,8 @@ func ProsesUangMukaBPLKHandler(c *gin.Context) {
 	}
 	newCBID := fmt.Sprintf("%s%06d/%s/BK", agen3Digit, nextUrut, bulanTahun)
 
-	// 2. Generate No Jurnal: YYMM + 001 + K + [URUT_5DIGIT] (contoh: 2611001K00239)
-	prefixJurnal := fmt.Sprintf("%s%sK", tglTrans.Format("0601"), agen3Digit)
-	var nextUrutJurnal int = 1
-	var lastJurnal string
-	tx.Table("public.gl_t_jurnalh").
-		Select("tjurh_no").
-		Where("tjurh_no LIKE ?", prefixJurnal+"%").
-		Order("tjurh_no DESC").
-		Limit(1).
-		Scan(&lastJurnal)
-
-	if lastJurnal != "" && len(lastJurnal) >= len(prefixJurnal)+5 {
-		if num, err := strconv.Atoi(lastJurnal[len(prefixJurnal):]); err == nil {
-			nextUrutJurnal = num + 1
-		}
-	}
-	newNoJurnal := fmt.Sprintf("%s%05d", prefixJurnal, nextUrutJurnal)
+	// 2. Generate No Jurnal: YYMM + 001 + K + [URUT_5DIGIT] (sudah pakai pg_advisory_xact_lock)
+	newNoJurnal := generateNoJurnalBPLK(tx, tglTrans, "K")
 
 	keteranganJurnal := strings.TrimSpace(fmt.Sprintf("BPLK UANG MUKA %s %s", req.SJHID, sj.KendID))
 
@@ -2694,4 +2660,26 @@ func GetKomisiSuggestionsHandler(c *gin.Context) {
 		"btt_list":  bttList,
 		"kota_list": kotaList,
 	})
+}
+
+
+func generateNoJurnalBPLK(tx *gorm.DB, tgl time.Time, tipe string) string {
+	prefix := fmt.Sprintf("%s001%s", tgl.Format("0601"), strings.ToUpper(tipe))
+	tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "jurnal_"+prefix)
+
+	var lastNo string
+	tx.Table("public.gl_t_jurnalh").
+		Select("tjurh_no").
+		Where("tjurh_no LIKE ?", prefix+"%").
+		Order("tjurh_no DESC").
+		Limit(1).
+		Scan(&lastNo)
+
+	nextUrut := 1
+	if lastNo != "" && len(lastNo) >= len(prefix)+5 {
+		if num, err := strconv.Atoi(lastNo[len(prefix):]); err == nil {
+			nextUrut = num + 1
+		}
+	}
+	return fmt.Sprintf("%s%05d", prefix, nextUrut)
 }
