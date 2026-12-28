@@ -185,7 +185,7 @@ func GetLaporanPenjualan(c *gin.Context) {
 	}
 
 	if urut == "2" {
-		query += " ORDER BY total DESC, ec.bttt_tanggal DESC"
+		query += " ORDER BY biaya_kirim DESC, ec.bttt_tanggal DESC, ec.bttt_id DESC"
 	} else {
 		query += " ORDER BY cust_name ASC, ec.bttt_tanggal DESC, ec.bttt_id DESC"
 	}
@@ -209,15 +209,24 @@ func GetComboKotaPenjualan(c *gin.Context) {
 	}
 
 	var kotas []string
-	query := `
-		SELECT DISTINCT TRIM(bttt_tujuankota) AS kota
-		FROM public.mkt_t_econote 
-		WHERE bttt_tujuankota IS NOT NULL 
-		  AND TRIM(bttt_tujuankota) <> ''
-		  AND TRIM(bttt_tujuankota) <> '-'
-		ORDER BY kota ASC 
+	queryMaster := `
+		SELECT DISTINCT TRIM(kota_name) AS kota
+		FROM public.glb_m_kota
+		WHERE COALESCE(UPPER(TRIM(kota_aktifyn)), 'Y') = 'Y'
+		  AND TRIM(COALESCE(kota_name, '')) <> ''
+		ORDER BY kota ASC
 	`
-	database.Raw(query).Scan(&kotas)
+	if err := database.Raw(queryMaster).Scan(&kotas).Error; err != nil || len(kotas) == 0 {
+		queryFallback := `
+			SELECT DISTINCT TRIM(bttt_tujuankota) AS kota
+			FROM public.mkt_t_econote
+			WHERE bttt_tujuankota IS NOT NULL
+			  AND TRIM(bttt_tujuankota) <> ''
+			  AND TRIM(bttt_tujuankota) <> '-'
+			ORDER BY kota ASC
+		`
+		database.Raw(queryFallback).Scan(&kotas)
+	}
 	if kotas == nil {
 		kotas = []string{}
 	}

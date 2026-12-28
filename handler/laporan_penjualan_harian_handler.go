@@ -13,8 +13,8 @@ import (
 
 // Model Header Laporan Penjualan Harian
 type PenjualanHarianHeaderItem struct {
-	BTTHID        string  `json:"btth_id"`
-	BTTH居Tanggal  string  `json:"btth_tanggal"`
+	BTTHID        string  `gorm:"column:btth_id" json:"btth_id"`
+	BTTHTanggal   string  `gorm:"column:btth_tanggal" json:"btth_tanggal"`
 	AgenNama      string  `json:"agen_nama"`
 	JnBayar       string  `json:"jnbayar"`
 	PembayaranID  string  `json:"pembayaran_id"`
@@ -63,6 +63,8 @@ func GetLaporanPenjualanHarian(c *gin.Context) {
 	chkPosting := c.Query("chkposting") == "true"
 	noLap := strings.TrimSpace(c.Query("nolap"))
 	chkNoLap := c.Query("chknolap") == "true"
+	noBTT := strings.TrimSpace(c.Query("nobtt"))
+	chkNoBTT := c.Query("chknobtt") == "true"
 
 	query := `
 		SELECT 
@@ -93,13 +95,25 @@ func GetLaporanPenjualanHarian(c *gin.Context) {
 			COALESCE(NULLIF(TRIM(h.btth_tjurhno), ''), '-') AS btth_tjurhno,
 			COALESCE(NULLIF(TRIM(h.btth_nokw), ''), '-') AS btth_nokw,
 			COALESCE(NULLIF(TRIM(h.btth_activeyn), ''), 'Y') AS btth_activeyn,
-			COALESCE(sub.jml_btt, 0) AS total_btt
+			COALESCE(sub.jml_btt, 0) AS total_btt,
+			COALESCE(sub.jml_colly, 0) AS total_colly,
+			COALESCE(sub.jml_berat, 0) AS total_berat,
+			COALESCE(sub.jml_nominal, 0) AS total_nominal
 		FROM public.art_t_penjualanbtth h
 		LEFT JOIN (
-			SELECT bttd_btthid, COUNT(*) AS jml_btt
-			FROM public.art_t_penjualanbttd
-			GROUP BY bttd_btthid
-		) sub ON TRIM(h.btth_id) = TRIM(sub.bttd_btthid)
+			SELECT
+				TRIM(d.bttd_btthid) AS btth_id,
+				COUNT(*) AS jml_btt,
+				SUM(COALESCE(NULLIF(REGEXP_REPLACE(e.bttt_jmlunit::text, '[^0-9]', '', 'g'), '')::integer, 0)) AS jml_colly,
+				SUM(COALESCE(NULLIF(REGEXP_REPLACE(e.bttt_berat::text, '[^0-9.]', '', 'g'), '')::numeric, 0)) AS jml_berat,
+				SUM(
+					COALESCE(NULLIF(REGEXP_REPLACE(e.bttt_harga::text, '[^0-9.]', '', 'g'), '')::numeric, 0) +
+					COALESCE(NULLIF(REGEXP_REPLACE(e.bttt_biayapenerus::text, '[^0-9.]', '', 'g'), '')::numeric, 0)
+				) AS jml_nominal
+			FROM public.art_t_penjualanbttd d
+			LEFT JOIN public.mkt_t_econote e ON TRIM(e.bttt_id) = TRIM(d.bttd_bttid)
+			GROUP BY TRIM(d.bttd_btthid)
+		) sub ON TRIM(h.btth_id) = sub.btth_id
 		LEFT JOIN public.glb_m_agen ag ON TRIM(h.btth_agenid::text) = TRIM(ag.agen_id::text)
 		WHERE 1=1
 	`
@@ -111,20 +125,28 @@ func GetLaporanPenjualanHarian(c *gin.Context) {
 		args = append(args, tglAwal+" 00:00:00", tglAkhir+" 23:59:59")
 	}
 	if chkCabang && cabang != "" {
-		query += " AND (ag_prefix.agen_nama = ? OR ag_id.agen_nama = ? OR ag_num.agen_nama = ?)"
-		args = append(args, cabang, cabang, cabang)
+		query += " AND UPPER(TRIM(COALESCE(ag.agen_nama, ''))) = UPPER(TRIM(?))"
+		args = append(args, cabang)
 	}
 	if chkPembayaran && pembayaran != "" {
 		query += " AND TRIM(h.btth_pembayaran::text) = ?"
 		args = append(args, pembayaran)
 	}
 	if chkPosting && posting != "" {
-		query += " AND TRIM(h.btth_postingyn) = ?"
+		query += " AND UPPER(TRIM(COALESCE(h.btth_postingyn, 'N'))) = UPPER(TRIM(?))"
 		args = append(args, posting)
 	}
 	if chkNoLap && noLap != "" {
 		query += " AND h.btth_id ILIKE ?"
 		args = append(args, "%"+noLap+"%")
+	}
+	if chkNoBTT && noBTT != "" {
+		query += ` AND EXISTS (
+			SELECT 1 FROM public.art_t_penjualanbttd dx
+			WHERE TRIM(dx.bttd_btthid) = TRIM(h.btth_id)
+			  AND TRIM(dx.bttd_bttid) ILIKE ?
+		)`
+		args = append(args, "%"+noBTT+"%")
 	}
 
 	query += " ORDER BY h.btth_tanggal DESC, h.btth_id DESC LIMIT 300"
@@ -203,18 +225,21 @@ func GetBTTTersediaUntukLaporan(c *gin.Context) {
 			COALESCE(NULLIF(REGEXP_REPLACE(c.bttt_harga::text, '[^0-9.]', '', 'g'), '')::numeric, 0) + 
 			COALESCE(NULLIF(REGEXP_REPLACE(c.bttt_biayapenerus::text, '[^0-9.]', '', 'g'), '')::numeric, 0) AS total_biaya
 		FROM public.mkt_t_econote c
-		LEFT JOIN public.art_t_penjualanbttd d ON c.bttt_id = d.bttd_bttid
+		LEFT JOIN public.art_t_penjualanbttd d ON TRIM(c.bttt_id) = TRIM(d.bttd_bttid)
+		LEFT JOIN public.glb_m_agen ag ON TRIM(c.bttt_asalagenid::text) = TRIM(ag.agen_id::text)
 		WHERE d.bttd_bttid IS NULL
+		  AND COALESCE(NULLIF(TRIM(c.bttt_aktifyn), ''), 'Y') = 'Y'
 	`
 	var args []interface{}
 	if pembayaran != "" {
-		query += " AND c.bttt_pembayaran = ?"
+		query += " AND TRIM(c.bttt_pembayaran::text) = ?"
 		args = append(args, pembayaran)
 	}
 	if agenID != "" {
-		query += " AND c.bttt_asalagenid = ?"
-		args = append(args, agenID)
+		query += " AND (TRIM(c.bttt_asalagenid::text) = TRIM(?) OR UPPER(TRIM(COALESCE(ag.agen_nama, ''))) = UPPER(TRIM(?)))"
+		args = append(args, agenID, agenID)
 	}
+
 	query += " ORDER BY c.bttt_tanggal DESC LIMIT 100"
 
 	var results []PenjualanHarianDetailItem
@@ -265,7 +290,16 @@ func CreateLaporanPenjualanHarian(c *gin.Context) {
 		tglLaporan = now.Format("2006-01-02")
 	}
 
-	if err := tx.Exec(sqlHeader, noLap, tglLaporan, req.AgenID, req.Pembayaran).Error; err != nil {
+	resolvedAgenID := strings.TrimSpace(req.AgenID)
+	if resolvedAgenID != "" {
+		var foundID string
+		tx.Raw(`SELECT TRIM(agen_id::text) FROM public.glb_m_agen WHERE UPPER(TRIM(agen_nama)) = UPPER(TRIM(?)) OR TRIM(agen_id::text) = TRIM(?) LIMIT 1`, resolvedAgenID, resolvedAgenID).Scan(&foundID)
+		if foundID != "" {
+			resolvedAgenID = foundID
+		}
+	}
+
+	if err := tx.Exec(sqlHeader, noLap, tglLaporan, resolvedAgenID, req.Pembayaran).Error; err != nil {
 		tx.Rollback()
 		c.JSON(http.StatusInternalServerError, gin.H{"message": "Gagal menyimpan header: " + err.Error()})
 		return
