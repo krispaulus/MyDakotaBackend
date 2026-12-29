@@ -504,6 +504,7 @@ func main() {
 
 			// 📄 OPERASIONAL: SURAT TUGAS SUPIR / SURAT JALAN
 			authorized.GET("/operasional/surattugas-list", handler.GetSuratTugasList)
+			authorized.GET("/operasional/surattugas-export", handler.ExportSuratTugasCSV)
 			authorized.POST("/operasional/surattugas-create", handler.CreateSuratTugas)
 			authorized.PUT("/operasional/surattugas-update", handler.UpdateSuratTugas)
 			authorized.DELETE("/operasional/surattugas-delete", handler.DeleteSuratTugas)

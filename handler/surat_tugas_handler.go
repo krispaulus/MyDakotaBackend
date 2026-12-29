@@ -1520,3 +1520,144 @@ func resolveCabangCode3(database *gorm.DB, rawAgenID string) string {
 	}
 	return dbCode
 }
+
+// 📥 EXPORT SURAT TUGAS / SURAT JALAN KE CSV
+func ExportSuratTugasCSV(c *gin.Context) {
+	ptID, _ := c.Get("pt_id")
+	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Database tidak terhubung"})
+		return
+	}
+
+	tgla := strings.TrimSpace(c.Query("tgla"))
+	tgle := strings.TrimSpace(c.Query("tgle"))
+	cabang := strings.TrimSpace(c.Query("cabang"))
+	noSt := strings.TrimSpace(c.Query("no_st"))
+	noMobil := strings.TrimSpace(c.Query("no_mobil"))
+	nipSopir := strings.TrimSpace(c.Query("nip_sopir"))
+	sopirNama := strings.TrimSpace(c.Query("sopir_nama"))
+	tugasID := strings.TrimSpace(c.Query("tugas_id"))
+	trayekID := strings.TrimSpace(c.Query("trayek_id"))
+
+	filterClause := ""
+
+	if cabang != "" && strings.ToUpper(cabang) != "ALL" {
+		cabangNoZero := strings.TrimLeft(cabang, "0")
+		if cabangNoZero == "" {
+			cabangNoZero = "0"
+		}
+		filterClause += fmt.Sprintf(` AND (
+			LTRIM(TRIM(COALESCE(s.sjh_startagenid::varchar, '')), '0') = '%s'
+			OR LTRIM(LEFT(TRIM(s.sjh_id), 3), '0') = '%s'
+		) `, cabangNoZero, cabangNoZero)
+	}
+
+	if noSt == "" && noMobil == "" && nipSopir == "" && tgla != "" && tgle != "" {
+		filterClause += fmt.Sprintf(` AND CAST(s.sjh_tanggal AS DATE) BETWEEN '%s' AND '%s' `, tgla, tgle)
+	}
+
+	if noSt != "" {
+		filterClause += fmt.Sprintf(` AND UPPER(TRIM(s.sjh_id)) LIKE UPPER('%%%s%%') `, noSt)
+	}
+	if noMobil != "" {
+		filterClause += fmt.Sprintf(` AND UPPER(REPLACE(TRIM(s.sjh_kendid), ' ', '')) LIKE UPPER('%%%s%%') `, strings.ReplaceAll(noMobil, " ", ""))
+	}
+	if nipSopir != "" {
+		filterClause += fmt.Sprintf(` AND (UPPER(TRIM(s.sjh_sopir1_nip)) LIKE UPPER('%%%s%%') OR UPPER(TRIM(s.sjh_sopir2_nip)) LIKE UPPER('%%%s%%')) `, nipSopir, nipSopir)
+	}
+	if sopirNama != "" {
+		filterClause += fmt.Sprintf(` AND (UPPER(sp1.kry_nama) LIKE UPPER('%%%s%%') OR UPPER(sp2.kry_nama) LIKE UPPER('%%%s%%') OR UPPER(s.sjh_sopir1_nip) LIKE UPPER('%%%s%%')) `, sopirNama, sopirNama, sopirNama)
+	}
+	if tugasID != "" {
+		filterClause += fmt.Sprintf(` AND TRIM(COALESCE(s.sjh_assid::varchar, '')) = '%s' `, tugasID)
+	}
+	if trayekID != "" {
+		filterClause += fmt.Sprintf(` AND TRIM(COALESCE(s.sjh_trayekid::varchar, '')) = '%s' `, trayekID)
+	}
+
+	queryStr := fmt.Sprintf(`
+		SELECT 
+			COALESCE(s.sjh_id, '-') AS sjh_id,
+			TO_CHAR(s.sjh_tanggal, 'YYYY-MM-DD HH24:MI:SS') AS sjh_tanggal,
+			TO_CHAR(s.sjh_tanggalkembali, 'YYYY-MM-DD HH24:MI:SS') AS sjh_tanggalkembali,
+			COALESCE(s.sjh_kendid, '-') AS sjh_kendid,
+			COALESCE(sp1.kry_nama, s.sjh_sopir1_nip, '-') AS nmsopir1,
+			COALESCE(sp2.kry_nama, s.sjh_sopir2_nip, '-') AS nmsopir2,
+			COALESCE(a.ass_nama, s.sjh_assid, '-') AS ass_nama,
+			COALESCE(cStart.agen_nama, s.sjh_startagenid, '-') AS cbgmulai,
+			COALESCE(cEnd.agen_nama, s.sjh_endagenid, '-') AS cbgselesai,
+			COALESCE(s.sjh_keterangan, '-') AS sjh_keterangan,
+			CASE WHEN COALESCE(s.sjh_completeyn, 'N') = 'Y' THEN 'SELESAI' ELSE 'BERJALAN' END AS status,
+			COALESCE(r.sjr_nominalum, r.sjr_nominal, 0) AS nominal_um
+		FROM public.opr_t_esuratjalan s
+		LEFT OUTER JOIN public.hrd_m_karyawan sp1 ON CAST(s.sjh_sopir1_nip AS VARCHAR) = CAST(sp1.kry_nip AS VARCHAR)
+		LEFT OUTER JOIN public.hrd_m_karyawan sp2 ON CAST(s.sjh_sopir2_nip AS VARCHAR) = CAST(sp2.kry_nip AS VARCHAR)
+		LEFT OUTER JOIN public.glb_m_agen cStart ON CAST(s.sjh_startagenid AS VARCHAR) = CAST(cStart.agen_id AS VARCHAR)
+		LEFT OUTER JOIN public.glb_m_agen cEnd ON CAST(s.sjh_endagenid AS VARCHAR) = CAST(cEnd.agen_id AS VARCHAR)
+		LEFT OUTER JOIN public.opr_m_assignment a ON CAST(s.sjh_assid AS VARCHAR) = CAST(a.ass_id AS VARCHAR)
+		LEFT OUTER JOIN public.opr_t_esuratjalanrealisasi r ON s.sjh_id = r.sjr_sjhid
+		WHERE 1=1 %s
+		ORDER BY s.sjh_tanggal DESC, s.sjh_id DESC
+	`, filterClause)
+
+	type ExportRow struct {
+		SJHID             string  `gorm:"column:sjh_id"`
+		SJHTanggal        string  `gorm:"column:sjh_tanggal"`
+		SJHTanggalKembali string  `gorm:"column:sjh_tanggalkembali"`
+		SJHKendID         string  `gorm:"column:sjh_kendid"`
+		NmSopir1          string  `gorm:"column:nmsopir1"`
+		NmSopir2          string  `gorm:"column:nmsopir2"`
+		AssNama           string  `gorm:"column:ass_nama"`
+		CbgMulai          string  `gorm:"column:cbgmulai"`
+		CbgSelesai        string  `gorm:"column:cbgselesai"`
+		SJHKeterangan     string  `gorm:"column:sjh_keterangan"`
+		Status            string  `gorm:"column:status"`
+		NominalUM         float64 `gorm:"column:nominal_um"`
+	}
+
+	var rows []ExportRow
+	if err := database.Raw(queryStr).Scan(&rows).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal export Surat Tugas: " + err.Error()})
+		return
+	}
+
+	fileName := fmt.Sprintf("Surat_Tugas_%s_sd_%s.csv", tgla, tgle)
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fileName))
+	c.Header("Content-Type", "text/csv; charset=utf-8")
+
+	writer := csv.NewWriter(c.Writer)
+	defer writer.Flush()
+
+	writer.Write([]string{
+		"NO. SURAT TUGAS",
+		"TANGGAL BERANGKAT",
+		"TANGGAL KEMBALI",
+		"NO. MOBIL",
+		"SOPIR 1",
+		"SOPIR 2",
+		"ASSIGNMENT",
+		"BERANGKAT DARI",
+		"PULANG KE",
+		"UANG MUKA (RP)",
+		"STATUS",
+		"KETERANGAN",
+	})
+
+	for _, r := range rows {
+		writer.Write([]string{
+			r.SJHID,
+			r.SJHTanggal,
+			r.SJHTanggalKembali,
+			r.SJHKendID,
+			r.NmSopir1,
+			r.NmSopir2,
+			r.AssNama,
+			r.CbgMulai,
+			r.CbgSelesai,
+			fmt.Sprintf("%.0f", r.NominalUM),
+			r.Status,
+			r.SJHKeterangan,
+		})
+	}
+}
