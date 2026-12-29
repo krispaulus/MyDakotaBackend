@@ -332,16 +332,13 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 		SELECT 
 			TRIM(r.sjr_bplkid) AS item_id,
 			COALESCE(
-				NULLIF(TRIM(bu.bplku_nama), ''),
-				NULLIF(TRIM(b.bplk_nama), ''),
 				NULLIF(TRIM(it.item_name), ''),
 				NULLIF(TRIM(r.sjr_ket), ''),
 				'Biaya Operasional'
 			) AS item_name,
 			COALESCE(
-				NULLIF(TRIM(bu.bplku_nama), ''),
-				NULLIF(TRIM(r.sjr_ket), ''),
 				NULLIF(TRIM(it.item_name), ''),
+				NULLIF(TRIM(r.sjr_ket), ''),
 				''
 			) AS ket,
 			COALESCE(r.sjr_nominal, 0) AS nominal,
@@ -352,8 +349,6 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 				'E101040030'
 			)) AS acc_code
 		FROM public.opr_t_esuratjalanrealisasi r
-		LEFT JOIN public.opr_m_bplk_urut bu ON TRIM(bu.bplku_id) = TRIM(r.sjr_bplkid::varchar)
-		LEFT JOIN public.opr_m_bplk b ON TRIM(b.bplk_id) = TRIM(r.sjr_bplkid::varchar)
 		LEFT JOIN public.gl_m_item it ON 
 			(LEFT(LTRIM(TRIM(it.item_id::varchar), E'\uFEFF'), 3) || LPAD(SUBSTRING(LTRIM(TRIM(it.item_id::varchar), E'\uFEFF') FROM 4), 10, '0'))
 			=
@@ -361,7 +356,7 @@ func GetBPLKRealisasiHandler(c *gin.Context) {
 		WHERE UPPER(TRIM(r.sjr_sjhid)) = UPPER(TRIM(?))
 		  AND UPPER(TRIM(COALESCE(it.item_name, r.sjr_ket, ''))) NOT LIKE '%UANG MUKA%'
 		  AND TRIM(COALESCE(to_jsonb(it)->>'item_owncaid', to_jsonb(it)->>'item_caid', '')) <> 'A104010200'
-		ORDER BY item_id ASC
+		ORDER BY item_name ASC
 	`, stNumber).Scan(&rincianRealisasi)
 
 	// 4. Ambil Daftar Pengisian BBM (OPR_T_IsiBBM) yang terhubung ke Surat Tugas atau Kendaraan dalam rentang ST
