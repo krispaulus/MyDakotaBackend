@@ -743,6 +743,40 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 			  AND COALESCE(TRIM(h.artih_delete), 'N') <> 'Y'
 			  AND COALESCE(TRIM(h.artih_postingyn), 'N') = 'Y'
 			  AND COALESCE(UPPER(TRIM(h.artih_terbayar)), 'N') <> 'Y'
+		),
+		inv_calc AS (
+			SELECT
+				h.*,
+				GREATEST(
+					h.true_total - GREATEST(
+						-- Hitung seluruh pembayaran di art_t_receiptdd (baik DRAFT maupun POSTED, selama tidak batal)
+						COALESCE((
+							SELECT SUM(dd.trectdd_jumlah)
+							FROM public.art_t_receiptdd dd
+							JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
+							WHERE TRIM(UPPER(dd.trectdd_nofpum)) IN (
+								TRIM(UPPER(COALESCE(h.artih_nokw, ''))),
+								TRIM(UPPER(COALESCE(h.artih_id, ''))),
+								TRIM(UPPER(h.fmt_fp)),
+								TRIM(UPPER(h.fmt_11digit))
+							)
+							  AND (
+								TRIM(LOWER(COALESCE(rh.trecth_custid, ''))) = TRIM(LOWER(COALESCE(h.artih_custid, '')))
+								OR TRIM(UPPER(COALESCE(rh.trecth_custname, ''))) = TRIM(UPPER(COALESCE(h.artih_custname, '')))
+							  )
+							  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
+						), 0),
+						COALESCE((
+							SELECT SUM(rc.trectddd_bayar)
+							FROM public.art_t_invoiced invd
+							JOIN public.art_t_receiptdddd rc ON TRIM(rc.trectddd_nobtt) = TRIM(invd.artid_bttid)
+							WHERE TRIM(invd.artid_artihid) IN (TRIM(COALESCE(h.artih_id, '')), TRIM(h.fmt_11digit))
+						), 0),
+						COALESCE(h.artih_dibayar, 0)
+					),
+					0
+				) AS sisa_tagihan
+			FROM inv_base h
 		)
 		SELECT 
 			CASE 
@@ -766,64 +800,9 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 				WHEN COALESCE(h.artih_dpp, 0) > 100 THEN h.artih_dpp
 				ELSE ROUND(h.true_total / 1.011, 2)
 			END AS harga_jual,
-			GREATEST(
-				h.true_total - GREATEST(
-					-- Hitung seluruh pembayaran di art_t_receiptdd (baik masih DRAFT maupun sudah POSTED, selama tidak batal)
-					COALESCE((
-						SELECT SUM(dd.trectdd_jumlah)
-						FROM public.art_t_receiptdd dd
-						JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
-						WHERE TRIM(UPPER(dd.trectdd_nofpum)) IN (
-							TRIM(UPPER(COALESCE(h.artih_nokw, ''))),
-							TRIM(UPPER(COALESCE(h.artih_id, ''))),
-							TRIM(UPPER(h.fmt_fp)),
-							TRIM(UPPER(h.fmt_11digit))
-						)
-						  AND (
-							TRIM(LOWER(COALESCE(rh.trecth_custid, ''))) = TRIM(LOWER(COALESCE(h.artih_custid, '')))
-							OR TRIM(UPPER(COALESCE(rh.trecth_custname, ''))) = TRIM(UPPER(COALESCE(h.artih_custname, '')))
-						  )
-						  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
-						  AND COALESCE(TRIM(rh.trecth_postingyn), 'N') = 'Y'
-					), 0),
-					COALESCE((
-						SELECT SUM(rc.trectddd_bayar)
-						FROM public.art_t_invoiced invd
-						JOIN public.art_t_receiptdddd rc ON TRIM(rc.trectddd_nobtt) = TRIM(invd.artid_bttid)
-						WHERE TRIM(invd.artid_artihid) IN (TRIM(COALESCE(h.artih_id, '')), TRIM(h.fmt_11digit))
-					), 0),
-					COALESCE(h.artih_dibayar, 0)
-				),
-				0
-			) AS jumlah_tagihan
-		FROM inv_base h
-		WHERE (
-			h.true_total - GREATEST(
-				COALESCE((
-					SELECT SUM(dd.trectdd_jumlah)
-					FROM public.art_t_receiptdd dd
-					JOIN public.art_t_receipth rh ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
-					WHERE TRIM(UPPER(dd.trectdd_nofpum)) IN (
-						TRIM(UPPER(COALESCE(h.artih_nokw, ''))),
-						TRIM(UPPER(COALESCE(h.artih_id, ''))),
-						TRIM(UPPER(h.fmt_fp)),
-						TRIM(UPPER(h.fmt_11digit))
-					)
-					  AND (
-						TRIM(LOWER(COALESCE(rh.trecth_custid, ''))) = TRIM(LOWER(COALESCE(h.artih_custid, '')))
-						OR TRIM(UPPER(COALESCE(rh.trecth_custname, ''))) = TRIM(UPPER(COALESCE(h.artih_custname, '')))
-					  )
-					  AND COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
-				), 0),
-				COALESCE((
-					SELECT SUM(rc.trectddd_bayar)
-					FROM public.art_t_invoiced invd
-					JOIN public.art_t_receiptdddd rc ON TRIM(rc.trectddd_nobtt) = TRIM(invd.artid_bttid)
-					WHERE TRIM(invd.artid_artihid) IN (TRIM(COALESCE(h.artih_id, '')), TRIM(h.fmt_11digit))
-				), 0),
-				COALESCE(h.artih_dibayar, 0)
-			)
-		) > 0.01
+			h.sisa_tagihan AS jumlah_tagihan
+		FROM inv_calc h
+		WHERE h.sisa_tagihan >= 1
 	`
 
 	var args []interface{}
@@ -853,20 +832,24 @@ func GetUnpaidInvoicesHandler(c *gin.Context) {
 		return
 	}
 
+	filtered := make([]UnpaidItem, 0, len(list))
 	for i := range list {
 		list[i].TanggalStr = list[i].Tanggal.Format("2006-01-02")
 		list[i].JumlahTagihan = bulatkanRupiah(list[i].JumlahTagihan)
+		if list[i].JumlahTagihan <= 0 {
+			continue
+		}
 		list[i].DPP = bulatkanRupiah(list[i].DPP)
 		list[i].PPN = bulatkanRupiah(list[i].PPN)
-		// Jika pembayaran sebelumnya parsial, hitung proporsi sisa Harga Jual; jika belum dibayar sama sekali, pakai DPP penuh
 		if list[i].JumlahTagihan < bulatkanRupiah(list[i].DPP+list[i].PPN) {
 			list[i].HargaJual = bulatkanRupiah(list[i].JumlahTagihan / 1.011)
 		} else {
 			list[i].HargaJual = list[i].DPP
 		}
+		filtered = append(filtered, list[i])
 	}
 
-	c.JSON(http.StatusOK, gin.H{"status": "success", "data": list})
+	c.JSON(http.StatusOK, gin.H{"status": "success", "data": filtered})
 }
 
 // 2. POST /api/piutang/penerimaan-pembayaran-kredit/posting
