@@ -39,6 +39,9 @@ type InvoiceListRow struct {
 	AgenNama        string     `json:"agen_nama" gorm:"column:agen_nama"`
 	TglTukarFaktur  string     `json:"tgl_tukar_faktur" gorm:"column:tgl_tukar_faktur"`
 	NamaTukarFaktur string     `json:"nama_tukar_faktur" gorm:"column:nama_tukar_faktur"`
+	TotalPacking    float64    `json:"total_packing" gorm:"column:total_packing"`
+	TotalPenerus    float64    `json:"total_penerus" gorm:"column:total_penerus"`
+	TotalAsuransi   float64    `json:"total_asuransi" gorm:"column:total_asuransi"`
 }
 
 type InvoiceBTTDetailRow struct {
@@ -172,7 +175,10 @@ func GetInvoiceListHandler(c *gin.Context) {
 			h.artih_tglacc,
 			COALESCE(TO_CHAR(tf.tgl_tukar, 'YYYY-MM-DD'), '-') AS tgl_tukar_faktur,
 			COALESCE(NULLIF(TRIM(tf.nama_tukar), ''), '-') AS nama_tukar_faktur,
-			COALESCE(a.agen_nama, 'DLI PUSAT') AS agen_nama
+			COALESCE(a.agen_nama, 'DLI PUSAT') AS agen_nama,
+			COALESCE(rinc.total_packing, 0) AS total_packing,
+			COALESCE(rinc.total_penerus, 0) AS total_penerus,
+			COALESCE(rinc.total_asuransi, 0) AS total_asuransi
 		`).
 		Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(LOWER(c.cust_id)) = TRIM(LOWER(h.artih_custid)) OR (TRIM(COALESCE(h.artih_custid, '')) = '' AND TRIM(LOWER(c.cust_name)) = TRIM(LOWER(h.artih_custname)))").
 		Joins("LEFT JOIN public.glb_m_agen a ON a.agen_id::varchar = LPAD(LEFT(h.artih_id, 3), 3, '0')").
@@ -206,7 +212,19 @@ func GetInvoiceListHandler(c *gin.Context) {
 				FROM public.art_t_invoiced d
 				LEFT JOIN public.art_t_receiptdddd r ON TRIM(r.trectddd_nobtt) = TRIM(d.artid_bttid)
 				GROUP BY d.artid_artihid
-			) rp ON TRIM(rp.artid_artihid) = TRIM(h.artih_id)`)
+			) rp ON TRIM(rp.artid_artihid) = TRIM(h.artih_id)`).
+		Joins(`LEFT JOIN (
+				SELECT
+					TRIM(d.artid_artihid::varchar) AS inv_id,
+					SUM(COALESCE(NULLIF(TRIM(e.bttt_biayapacking::varchar), '')::numeric, NULLIF(TRIM(p.pck_biaya::varchar), '')::numeric, 0)) AS total_packing,
+					SUM(COALESCE(NULLIF(TRIM(e.bttt_biayapenerus::varchar), '')::numeric, 0)) AS total_penerus,
+					SUM(COALESCE(NULLIF(TRIM(asr.totalbiaya::varchar), '')::numeric, 0)) AS total_asuransi
+				FROM public.art_t_invoiced d
+				LEFT JOIN public.mkt_t_econote e ON TRIM(e.bttt_id::varchar) = TRIM(d.artid_bttid::varchar)
+				LEFT JOIN public.pck_t_packing p ON TRIM(p.pck_id::varchar) = TRIM(e.bttt_packingid::varchar)
+				LEFT JOIN public.mkt_t_asuransi asr ON TRIM(asr.bttt_id::varchar) = TRIM(d.artid_bttid::varchar)
+				GROUP BY TRIM(d.artid_artihid::varchar)
+			) rinc ON TRIM(rinc.inv_id) = TRIM(h.artih_id)`)
 
 	if !bypassTanggal && startDate != "" && endDate != "" {
 		query = query.Where("h.artih_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")
