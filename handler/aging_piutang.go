@@ -92,6 +92,22 @@ func GetAgingPiutangHandler(c *gin.Context) {
 		)
 	)`
 
+	// Subquery agregat pelunasan faktur/kwitansi dari art_t_receiptdd
+	ddJoinSql := `LEFT JOIN (
+		SELECT
+			TRIM(UPPER(dd.trectdd_nofpum)) AS ref_no,
+			SUM(COALESCE(dd.trectdd_jumlah, 0)) AS total_bayar_dd
+		FROM public.art_t_receiptdd dd
+		INNER JOIN public.art_t_receipth rh
+			ON TRIM(rh.trecth_no) = TRIM(dd.trectdd_trectdtrecthno)
+		WHERE COALESCE(TRIM(rh.trecth_deleteyn), 'N') <> 'Y'
+		  AND TRIM(COALESCE(dd.trectdd_nofpum, '')) <> ''
+		GROUP BY TRIM(UPPER(dd.trectdd_nofpum))
+	) rp_dd ON (
+		rp_dd.ref_no = TRIM(UPPER(COALESCE(h.artih_nokw, '')))
+		OR rp_dd.ref_no = TRIM(UPPER(h.artih_id))
+	)`
+
 	query := database.Table("public.art_t_invoiceh h").
 		Select(`
 			TRIM(h.artih_custid) AS cust_id,
@@ -121,16 +137,33 @@ func GetAgingPiutangHandler(c *gin.Context) {
 				)::interval, 'YYYY-MM-DD')
 			) AS tgl_jatuh_tempo,
 			COALESCE(h.artih_total, 0) AS total_tagihan,
-			COALESCE(rp.total_terbayar, 0) AS total_bayar,
-			(COALESCE(h.artih_total, 0) - COALESCE(rp.total_terbayar, 0)) AS sisa_piutang,
+			GREATEST(
+				COALESCE(rp.total_terbayar, 0),
+				COALESCE(rp_dd.total_bayar_dd, 0),
+				COALESCE(h.artih_dibayar, 0)
+			) AS total_bayar,
+			GREATEST(
+				COALESCE(h.artih_total, 0) - GREATEST(
+					COALESCE(rp.total_terbayar, 0),
+					COALESCE(rp_dd.total_bayar_dd, 0),
+					COALESCE(h.artih_dibayar, 0)
+				),
+				0
+			) AS sisa_piutang,
 			GREATEST(CURRENT_DATE - COALESCE(tf.tgl_tukar, h.artih_tanggal)::date, 0) AS umur_hari
 		`).
 		Joins("LEFT JOIN public.mkt_m_customer c ON TRIM(c.cust_id) = TRIM(h.artih_custid)").
 		Joins("LEFT JOIN public.glb_m_agen a ON a.agen_id::varchar = LPAD(LEFT(TRIM(h.artih_id), 3), 3, '0')").
 		Joins(subquerySql, subqueryParams...).
 		Joins(tfJoinSql).
-		Where("COALESCE(h.artih_delete, 'N') = 'N'").
-		Where("(COALESCE(h.artih_total, 0) - COALESCE(rp.total_terbayar, 0)) > 0")
+		Joins(ddJoinSql).
+		Where("COALESCE(TRIM(h.artih_delete), 'N') = 'N'").
+		Where("COALESCE(TRIM(h.artih_terbayar), 'N') <> 'Y'").
+		Where(`(COALESCE(h.artih_total, 0) - GREATEST(
+			COALESCE(rp.total_terbayar, 0),
+			COALESCE(rp_dd.total_bayar_dd, 0),
+			COALESCE(h.artih_dibayar, 0)
+		)) >= 1`)
 
 	if !bypassTanggal && startDate != "" && endDate != "" {
 		query = query.Where("h.artih_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")

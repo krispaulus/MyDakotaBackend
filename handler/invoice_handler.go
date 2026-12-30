@@ -625,6 +625,14 @@ func SaveInvoiceHandler(c *gin.Context) {
 		return
 	}
 
+	if len(req.BTTList) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": "Gagal Simpan! Pilih minimal 1 resi BTT terlebih dahulu.",
+		})
+		return
+	}
+
 	tgl, err := time.Parse("2006-01-02", strings.TrimSpace(req.ARTIHTanggal))
 	if err != nil {
 		tgl = time.Now()
@@ -733,26 +741,6 @@ func SaveInvoiceHandler(c *gin.Context) {
 	var jbttTotal float64 = 0
 	var bpckTotal float64 = 0
 	var basrTotal float64 = 0
-
-	// 3. Validasi kepemilikan BTT sesuai CustID invoice
-	var mismatchBTTs []string
-	cleanTargetCust := strings.TrimLeft(strings.TrimSpace(req.ARTIHCustID), "0")
-	tx.Raw(`
-		SELECT TRIM(bttt_id)
-		FROM public.mkt_t_econote
-		WHERE TRIM(bttt_id) IN ?
-		  AND TRIM(LEADING '0' FROM TRIM(COALESCE(bttt_asalcustid, ''))) <> ?
-		LIMIT 5
-	`, req.BTTList, cleanTargetCust).Scan(&mismatchBTTs)
-
-	if len(mismatchBTTs) > 0 {
-		tx.Rollback()
-		c.JSON(http.StatusBadRequest, gin.H{
-			"status":  "error",
-			"message": fmt.Sprintf("Gagal Simpan! Resi berikut bukan milik customer %s: %s", req.ARTIHCustID, strings.Join(mismatchBTTs, ", ")),
-		})
-		return
-	}
 
 	// 3. Validasi kepemilikan BTT sesuai CustID invoice
 	if len(req.BTTList) > 0 {

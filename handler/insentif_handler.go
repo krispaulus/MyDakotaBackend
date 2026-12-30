@@ -765,9 +765,12 @@ func GenerateInsentifPIC(c *gin.Context) {
 	`, newNo)
 
 	// 6. Recalculate Total Header
+	// 6. Recalculate Total Header (lengkap sesuai insetif_pic.md §4.1 & §5.1)
 	database.Exec(`
 		UPDATE public.mkt_t_insentifpich h
-		SET ipich_totalinsentifkotor = COALESCE((SELECT SUM(COALESCE(ipicd_nilaiinsentif, 0)) FROM public.mkt_t_insetifpicd WHERE TRIM(ipicd_ipichno) = TRIM(h.ipich_no)), 0),
+		SET ipich_totalbiayakirim = COALESCE((SELECT SUM(COALESCE(ipicd_biayakirim, 0)) FROM public.mkt_t_insetifpicd WHERE TRIM(ipicd_ipichno) = TRIM(h.ipich_no)), 0),
+		    ipich_totalinsentifkotor = COALESCE((SELECT SUM(COALESCE(ipicd_nilaiinsentif, 0)) FROM public.mkt_t_insetifpicd WHERE TRIM(ipicd_ipichno) = TRIM(h.ipich_no)), 0),
+		    ipich_totalpenguranganklaim = COALESCE((SELECT SUM(COALESCE(ipicdk_nilaipotong, 0)) FROM public.mkt_t_insetifpicdklaim WHERE TRIM(ipicdk_ipichno) = TRIM(h.ipich_no)), 0),
 		    ipich_totalpenguranganinsentif = COALESCE((SELECT SUM(COALESCE(ipicdk_penguranganinsentif, 0)) FROM public.mkt_t_insetifpicdklaim WHERE TRIM(ipicdk_ipichno) = TRIM(h.ipich_no)), 0),
 		    ipich_totalinsentifbersih = GREATEST(
 				COALESCE((SELECT SUM(COALESCE(ipicd_nilaiinsentif, 0)) FROM public.mkt_t_insetifpicd WHERE TRIM(ipicd_ipichno) = TRIM(h.ipich_no)), 0) +
