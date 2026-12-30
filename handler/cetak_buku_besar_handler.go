@@ -94,6 +94,23 @@ func computeBukuBesarData(database *gorm.DB, tanggalStart, tanggalEnd, akuna, ak
 		return ""
 	}
 
+	// Helper filter cabang: satukan '1', '001', dan 'PUSAT DAKOTA' menjadi '001'
+	buildCabangFilter := func(colExpr string, args *[]interface{}) string {
+		if !useCabang {
+			return ""
+		}
+		target := cabangID
+		upperTarget := strings.ToUpper(strings.TrimSpace(cabangID))
+		if upperTarget == "1" || upperTarget == "001" || upperTarget == "PUSAT DAKOTA" {
+			target = "001"
+		}
+		*args = append(*args, target)
+		return fmt.Sprintf(
+			" AND (CASE WHEN UPPER(TRIM(%s::varchar)) IN ('1', '001', 'PUSAT DAKOTA') THEN '001' ELSE LPAD(TRIM(%s::varchar), 3, '0') END) = LPAD(TRIM(?), 3, '0')",
+			colExpr, colExpr,
+		)
+	}
+
 	// 1. Ambil daftar COA aktif
 	var coaArgs []interface{}
 	queryCoa := `
@@ -122,10 +139,7 @@ func computeBukuBesarData(database *gorm.DB, tanggalStart, tanggalEnd, akuna, ak
 			AND h.tjurh_tanggal BETWEEN ? AND ?
 		`
 		coaArgs = append(coaArgs, tanggalStart+" 00:00:00", tanggalEnd+" 23:59:59")
-		if useCabang {
-			queryCoa += " AND LPAD(TRIM(d.tjurd_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
-			coaArgs = append(coaArgs, cabangID)
-		}
+		queryCoa += buildCabangFilter("d.tjurd_agenid", &coaArgs)
 	}
 
 	queryCoa += buildAkunFilter("TRIM(ca.ca_id)", &coaArgs)
@@ -165,10 +179,7 @@ func computeBukuBesarData(database *gorm.DB, tanggalStart, tanggalEnd, akuna, ak
 		`, filD, filK)
 		saArgs = append(saArgs, fmt.Sprintf("%d", tahun))
 
-		if useCabang {
-			saQuery += " AND LPAD(TRIM(tmsca_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
-			saArgs = append(saArgs, cabangID)
-		}
+		saQuery += buildCabangFilter("tmsca_agenid", &saArgs)
 		saQuery += buildAkunFilter("TRIM(tmsca_caid)", &saArgs)
 		saQuery += " GROUP BY TRIM(tmsca_caid)"
 
@@ -203,10 +214,7 @@ func computeBukuBesarData(database *gorm.DB, tanggalStart, tanggalEnd, akuna, ak
 			  AND h.tjurh_tanggal BETWEEN ? AND ?
 		`
 		tbArgs = append(tbArgs, awalBulan, sehariSebelum)
-		if useCabang {
-			tbQuery += " AND LPAD(TRIM(d.tjurd_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
-			tbArgs = append(tbArgs, cabangID)
-		}
+		tbQuery += buildCabangFilter("d.tjurd_agenid", &tbArgs)
 		tbQuery += buildAkunFilter("TRIM(d.tjurd_acccode)", &tbArgs)
 		tbQuery += " GROUP BY TRIM(d.tjurd_acccode)"
 
@@ -245,10 +253,7 @@ func computeBukuBesarData(database *gorm.DB, tanggalStart, tanggalEnd, akuna, ak
 	`
 	detArgs = append(detArgs, tanggalStart+" 00:00:00", tanggalEnd+" 23:59:59")
 
-	if useCabang {
-		queryDetail += " AND LPAD(TRIM(d.tjurd_agenid::varchar), 3, '0') = LPAD(TRIM(?), 3, '0')"
-		detArgs = append(detArgs, cabangID)
-	}
+	queryDetail += buildCabangFilter("d.tjurd_agenid", &detArgs)
 	queryDetail += buildAkunFilter("TRIM(d.tjurd_acccode)", &detArgs)
 	queryDetail += " ORDER BY TRIM(d.tjurd_acccode) ASC, h.tjurh_tanggal ASC, h.tjurh_no ASC"
 
