@@ -180,8 +180,16 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 		GROUP BY TRIM(artcnh_custid::varchar)
 	`, startTS)
 
+	// Basis saldo awal dari ar_t_sapiutang (gunakan tahun terbaru yang tersedia <= tahun startDate, atau 2025)
+	saAwalMap := loadMap(`
+		SELECT TRIM(sa_custid::varchar) AS cust_id, COALESCE(SUM(sa_awal), 0) AS total
+		FROM public.ar_t_sapiutang
+		WHERE TRIM(sa_tahun::varchar) = '2025'
+		GROUP BY TRIM(sa_custid::varchar)
+	`)
+
 	getSaldoAwal := func(cID string) float64 {
-		return invLaluMap[cID] - (bayarLaluMap[cID] + potongLaluMap[cID] + cnLaluMap[cID])
+		return saAwalMap[cID] + invLaluMap[cID] - (bayarLaluMap[cID] + potongLaluMap[cID] + cnLaluMap[cID])
 	}
 
 	// =========================================================================
