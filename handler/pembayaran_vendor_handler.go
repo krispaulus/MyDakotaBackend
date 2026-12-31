@@ -890,7 +890,7 @@ func GetPembayaranVendorDetailHandler(c *gin.Context) {
 		return
 	}
 
-	var details []map[string]interface{}
+	details := make([]map[string]interface{}, 0)
 	if err := database.Table("public.gl_t_pembayaranvendord d").
 		Select(`
 			iv.aptivh_id,
