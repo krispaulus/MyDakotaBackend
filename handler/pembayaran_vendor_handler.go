@@ -62,6 +62,28 @@ func getPembayaranVendorDB(c *gin.Context) *gorm.DB {
 	return db.GetDB()
 }
 
+func normalizeCabangID(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if s == "" || s == "ALL" || strings.Contains(s, "PUSAT") {
+		return "001"
+	}
+
+	digits := ""
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			digits += string(r)
+		}
+	}
+
+	if digits == "" {
+		return "001"
+	}
+	if n, err := strconv.Atoi(digits); err == nil {
+		return fmt.Sprintf("%03d", n)
+	}
+	return "001"
+}
+
 // =========================================================================
 // 1. GET /api/gl/pembayaran-vendor (READ LIST PEMBAYARAN VENDOR)
 // =========================================================================
@@ -110,18 +132,12 @@ func GetPembayaranVendorListHandler(c *gin.Context) {
 
 	cbID := strings.TrimSpace(c.Query("cbid"))
 	if cbID != "" && strings.ToUpper(cbID) != "ALL" {
-		cbNum, err := strconv.Atoi(cbID)
-		if err == nil {
-			cbPad := fmt.Sprintf("%03d", cbNum)
-			query = query.Where(
-				"(CAST(h.tpayh_cbid AS VARCHAR) = ? OR LPAD(CAST(h.tpayh_cbid AS VARCHAR), 3, '0') = ? OR LEFT(TRIM(h.tpayh_no), 3) = ? OR LEFT(TRIM(d.trectd_aptivhid), 3) = ?)",
-				strconv.Itoa(cbNum), cbPad, cbPad, cbPad,
-			)
-		} else {
-			query = query.Where("CAST(h.tpayh_cbid AS VARCHAR) = ?", cbID)
-		}
+		cbPad := normalizeCabangID(cbID)
+		query = query.Where(
+			"(LPAD(REGEXP_REPLACE(COALESCE(CAST(h.tpayh_cbid AS VARCHAR), ''), '[^0-9]', '', 'g'), 3, '0') = ? OR LEFT(TRIM(h.tpayh_no), 3) = ? OR LEFT(TRIM(d.trectd_aptivhid), 3) = ?)",
+			cbPad, cbPad, cbPad,
+		)
 	}
-
 	// 🌟 Sembunyikan transaksi BATAL / VOID secara default jika show_deleted != 'Y'
 	if showDeleted != "Y" {
 		query = query.Where("COALESCE(h.tpayh_deleteyn, 'N') = 'N'")
@@ -183,10 +199,7 @@ func CreatePembayaranVendorHandler(c *gin.Context) {
 	}
 
 	// 🌟 Parsing aman Kode Cabang agar tidak menyebabkan 'numeric field overflow'
-	cbIDVal := strings.TrimSpace(req.TPayHCBID)
-	if cbIDVal == "" {
-		cbIDVal = "1"
-	}
+	cbIDVal := normalizeCabangID(req.TPayHCBID)
 
 	// Cek Closing Akhir Bulan (adopsi p-gl_t_pembayaranvendor_a.asp)
 	tglParsed, _ := time.Parse("2006-01-02", req.TPayHTanggal)
@@ -330,10 +343,7 @@ func UpdatePembayaranVendorHandler(c *gin.Context) {
 	}
 
 	// Parsing aman Kode Cabang
-	cbIDVal := strings.TrimSpace(req.TPayHCBID)
-	if cbIDVal == "" {
-		cbIDVal = "1"
-	}
+	cbIDVal := normalizeCabangID(req.TPayHCBID)
 
 	var existing struct {
 		PostingYN string `gorm:"column:tpayh_postingyn"`
@@ -425,10 +435,8 @@ func GetVendorInvoicesHandler(c *gin.Context) {
 	}
 
 	if cbID != "" && strings.ToUpper(cbID) != "ALL" {
-		if cbNum, err := strconv.Atoi(cbID); err == nil {
-			cbPad := fmt.Sprintf("%03d", cbNum)
-			query = query.Where("LEFT(TRIM(aptivh_id), 3) = ?", cbPad)
-		}
+		cbPad := normalizeCabangID(cbID)
+		query = query.Where("LEFT(TRIM(aptivh_id), 3) = ?", cbPad)
 	}
 
 	var results []map[string]interface{}
@@ -587,8 +595,7 @@ func PostingPembayaranVendorHandler(c *gin.Context) {
 	`, payNo, payNo).Scan(&pphCredit)
 
 	// 4. Generate nomor jurnal: YYMM + kdcbg (3 digit nol di depan) + "K" + 5 digit urut
-	cbNum, _ := strconv.Atoi(strings.TrimSpace(header.TPayHCBID))
-	kdcbg := fmt.Sprintf("%03d", cbNum)
+	kdcbg := normalizeCabangID(header.TPayHCBID)
 	tipeJur := "K"
 	bl := fmt.Sprintf("%02d", int(header.TPayHTanggal.Month()))
 	th := fmt.Sprintf("%02d", header.TPayHTanggal.Year()%100)
