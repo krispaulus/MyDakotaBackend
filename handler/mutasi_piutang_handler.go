@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -9,7 +10,6 @@ import (
 )
 
 type MutasiRekapRow struct {
-	CabangNama float64 `json:"-"`
 	CabangStr  string  `json:"cabang_nama"`
 	CustID     string  `json:"cust_id"`
 	CustName   string  `json:"cust_name"`
@@ -84,7 +84,10 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 		endDate = time.Now().Format("2006-01-02")
 	}
 
-	// 1. Ambil daftar Customer aktif yang relevan
+	startTS := startDate + " 00:00:00"
+	endTS := endDate + " 23:59:59"
+
+	// 1. Ambil daftar Customer aktif sesuai filter cabang/customer
 	type CustHead struct {
 		CustID     string `gorm:"column:cust_id"`
 		CustName   string `gorm:"column:cust_name"`
@@ -93,18 +96,21 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 
 	custQuery := database.Table("public.mkt_m_customer c").
 		Select(`
-			c.cust_id,
-			c.cust_name,
-			COALESCE(a.agen_nama, 'PUSAT') AS agen_nama
+			TRIM(c.cust_id::varchar) AS cust_id,
+			TRIM(c.cust_name::varchar) AS cust_name,
+			COALESCE(NULLIF(TRIM(a.agen_nama::varchar), ''), 'PUSAT') AS agen_nama
 		`).
 		Joins("LEFT JOIN public.glb_m_agen a ON TRIM(a.agen_id::varchar) = TRIM(c.cust_agenid::varchar)").
-		Where("COALESCE(c.cust_aktifyn, 'Y') = 'Y'")
+		Where("COALESCE(TRIM(c.cust_aktifyn), 'Y') = 'Y'")
 
 	if custID != "" && custID != "ALL" {
 		custQuery = custQuery.Where("TRIM(c.cust_id::varchar) = TRIM(?)", custID)
 	}
 	if cabangID != "" && cabangID != "ALL" {
-		custQuery = custQuery.Where("(TRIM(c.cust_agenid::varchar) = TRIM(?) OR TRIM(a.agen_cabangid::varchar) = TRIM(?))", cabangID, cabangID)
+		custQuery = custQuery.Where(
+			"(TRIM(c.cust_agenid::varchar) = TRIM(?) OR TRIM(COALESCE(a.agen_cabangid::varchar, '')) = TRIM(?))",
+			cabangID, cabangID,
+		)
 	}
 
 	var custList []CustHead
@@ -113,90 +119,135 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 		return
 	}
 
-	// Helper function untuk mengambil Saldo Awal secara akurat & aman
-	getSaldoAwal := func(customerID string) float64 {
-		var invLalu, bayarLalu, potongLalu, cnLalu float64
-
-		// 1. Akumulasi Invoice sebelum start_date
-		database.Table("public.art_t_invoiceh").
-			Select("COALESCE(SUM(artih_total), 0) * 1.011").
-			Where("TRIM(artih_custid::varchar) = TRIM(?) AND artih_tanggal < ? AND COALESCE(artih_delete, 'N') = 'N'", customerID, startDate+" 00:00:00").
-			Scan(&invLalu)
-
-		// 2. Akumulasi Penerimaan Kas/Bank sebelum start_date
-		database.Table("public.art_t_receipth h").
-			Joins("INNER JOIN public.art_t_receiptd d ON d.trectd_trecthno = h.trecth_no").
-			Where("TRIM(h.trecth_custid::varchar) = TRIM(?) AND h.trecth_tanggal < ? AND COALESCE(h.trecth_deleteyn, 'N') = 'N'", customerID, startDate+" 00:00:00").
-			Select("COALESCE(SUM(d.trectd_nilai), 0)").
-			Scan(&bayarLalu)
-
-		// 3. Akumulasi Potongan Pengurang sebelum start_date
-		database.Table("public.art_t_hubrectd h").
-			Joins("INNER JOIN public.art_t_receipth r ON r.trecth_no = h.thrd_trecthno").
-			Where("TRIM(h.thrd_custid::varchar) = TRIM(?) AND h.thrd_kodelk = 'K' AND r.trecth_tanggal < ? AND COALESCE(r.trecth_deleteyn, 'N') = 'N'", customerID, startDate+" 00:00:00").
-			Select("COALESCE(SUM(h.thrd_jumlah), 0)").
-			Scan(&potongLalu)
-
-		// 4. Akumulasi Credit Note sebelum start_date
-		database.Table("public.art_t_creditnoteh").
-			Where("TRIM(artcnh_custid::varchar) = TRIM(?) AND artcnh_tanggal < ? AND artcnh_postingyn = 'Y' AND COALESCE(artcnh_deleteyn, 'N') = 'N'", customerID, startDate+" 00:00:00").
-			Select("COALESCE(SUM(artcnh_total), 0)").
-			Scan(&cnLalu)
-
-		// Saldo Awal = Piutang Lalu - Total Pembayaran/Potongan Lalu
-		saldoAwal := invLalu - (bayarLalu + potongLalu + cnLalu)
-		return saldoAwal
+	// =========================================================================
+	// HELPER AGREGASI GLOBAL (MEMANGKAS N+1 QUERY)
+	// =========================================================================
+	type SumRow struct {
+		CustID string  `gorm:"column:cust_id"`
+		Total  float64 `gorm:"column:total"`
+	}
+	loadMap := func(sql string, args ...interface{}) map[string]float64 {
+		var rows []SumRow
+		database.Raw(sql, args...).Scan(&rows)
+		m := make(map[string]float64, len(rows))
+		for _, r := range rows {
+			m[strings.TrimSpace(r.CustID)] = r.Total
+		}
+		return m
 	}
 
-	// ==========================================
-	// MODE 2: REKAP
-	// ==========================================
-	if modeLaporan == "2" {
-		var rekapList []MutasiRekapRow
+	// Saldo awal dinamis (sebelum start_date) — artih_total sudah termasuk PPN 1.1%
+	invLaluMap := loadMap(`
+		SELECT TRIM(artih_custid::varchar) AS cust_id, COALESCE(SUM(artih_total), 0) AS total
+		FROM public.art_t_invoiceh
+		WHERE artih_tanggal < ? AND COALESCE(TRIM(artih_delete), 'N') = 'N'
+		GROUP BY TRIM(artih_custid::varchar)
+	`, startTS)
 
+	bayarLaluMap := loadMap(`
+		SELECT sub.cust_id, COALESCE(SUM(sub.nilai), 0) AS total
+		FROM (
+			SELECT
+				TRIM(h.trecth_custid::varchar) AS cust_id,
+				TRIM(h.trecth_no::varchar) AS rec_no,
+				COALESCE(MAX(d.trectd_nilai), 0) AS nilai
+			FROM public.art_t_receipth h
+			INNER JOIN public.art_t_receiptd d
+				ON TRIM(d.trectd_trecthno::varchar) = TRIM(h.trecth_no::varchar)
+			WHERE h.trecth_tanggal < ? AND COALESCE(TRIM(h.trecth_deleteyn), 'N') = 'N'
+			GROUP BY TRIM(h.trecth_custid::varchar), TRIM(h.trecth_no::varchar)
+		) sub
+		GROUP BY sub.cust_id
+	`, startTS)
+
+	potongLaluMap := loadMap(`
+		SELECT TRIM(h.thrd_custid::varchar) AS cust_id, COALESCE(SUM(h.thrd_jumlah), 0) AS total
+		FROM public.art_t_hubrectd h
+		INNER JOIN public.art_t_receipth r
+			ON TRIM(r.trecth_no::varchar) = TRIM(h.thrd_trecthno::varchar)
+		WHERE r.trecth_tanggal < ?
+		  AND COALESCE(TRIM(r.trecth_deleteyn), 'N') = 'N'
+		  AND (TRIM(h.thrd_kodelk) = 'K' OR (TRIM(h.thrd_kodelk) = 'L' AND TRIM(h.thrd_caid) = 'B106010300'))
+		GROUP BY TRIM(h.thrd_custid::varchar)
+	`, startTS)
+
+	cnLaluMap := loadMap(`
+		SELECT TRIM(artcnh_custid::varchar) AS cust_id, COALESCE(SUM(artcnh_total), 0) AS total
+		FROM public.art_t_creditnoteh
+		WHERE artcnh_tanggal < ?
+		  AND COALESCE(TRIM(artcnh_postingyn), 'N') = 'Y'
+		  AND COALESCE(TRIM(artcnh_deleteyn), 'N') = 'N'
+		GROUP BY TRIM(artcnh_custid::varchar)
+	`, startTS)
+
+	getSaldoAwal := func(cID string) float64 {
+		return invLaluMap[cID] - (bayarLaluMap[cID] + potongLaluMap[cID] + cnLaluMap[cID])
+	}
+
+	// =========================================================================
+	// MODE 2: REKAP PELANGGAN (SESUAI rpt_mutasiPiutangRekap.asp)
+	// =========================================================================
+	if modeLaporan == "2" {
+		invMap := loadMap(`
+			SELECT TRIM(artih_custid::varchar) AS cust_id, COALESCE(SUM(artih_total), 0) AS total
+			FROM public.art_t_invoiceh
+			WHERE artih_tanggal BETWEEN ? AND ? AND COALESCE(TRIM(artih_delete), 'N') = 'N'
+			GROUP BY TRIM(artih_custid::varchar)
+		`, startTS, endTS)
+
+		bayarMap := loadMap(`
+			SELECT sub.cust_id, COALESCE(SUM(sub.nilai), 0) AS total
+			FROM (
+				SELECT
+					TRIM(h.trecth_custid::varchar) AS cust_id,
+					TRIM(h.trecth_no::varchar) AS rec_no,
+					COALESCE(MAX(d.trectd_nilai), 0) AS nilai
+				FROM public.art_t_receipth h
+				INNER JOIN public.art_t_receiptd d
+					ON TRIM(d.trectd_trecthno::varchar) = TRIM(h.trecth_no::varchar)
+				WHERE h.trecth_tanggal BETWEEN ? AND ?
+				  AND COALESCE(TRIM(h.trecth_deleteyn), 'N') = 'N'
+				GROUP BY TRIM(h.trecth_custid::varchar), TRIM(h.trecth_no::varchar)
+			) sub
+			GROUP BY sub.cust_id
+		`, startTS, endTS)
+
+		// Pengurang ('K') + Penambah/Selisih ('L' & B106010300) pada periode yang sama
+		hubMap := loadMap(`
+			SELECT TRIM(h.thrd_custid::varchar) AS cust_id, COALESCE(SUM(h.thrd_jumlah), 0) AS total
+			FROM public.art_t_hubrectd h
+			INNER JOIN public.art_t_receipth r
+				ON TRIM(r.trecth_no::varchar) = TRIM(h.thrd_trecthno::varchar)
+			WHERE r.trecth_tanggal BETWEEN ? AND ?
+			  AND COALESCE(TRIM(r.trecth_deleteyn), 'N') = 'N'
+			  AND (TRIM(h.thrd_kodelk) = 'K' OR (TRIM(h.thrd_kodelk) = 'L' AND TRIM(h.thrd_caid) = 'B106010300'))
+			GROUP BY TRIM(h.thrd_custid::varchar)
+		`, startTS, endTS)
+
+		cnMap := loadMap(`
+			SELECT TRIM(artcnh_custid::varchar) AS cust_id, COALESCE(SUM(artcnh_total), 0) AS total
+			FROM public.art_t_creditnoteh
+			WHERE artcnh_tanggal BETWEEN ? AND ?
+			  AND COALESCE(TRIM(artcnh_postingyn), 'N') = 'Y'
+			  AND COALESCE(TRIM(artcnh_deleteyn), 'N') = 'N'
+			GROUP BY TRIM(artcnh_custid::varchar)
+		`, startTS, endTS)
+
+		rekapList := make([]MutasiRekapRow, 0)
 		for _, ch := range custList {
 			saldoAwal := getSaldoAwal(ch.CustID)
+			totalInv := invMap[ch.CustID]
+			totalBayar := bayarMap[ch.CustID] + hubMap[ch.CustID] + cnMap[ch.CustID]
+			saldoAkhir := (saldoAwal + totalInv) - totalBayar
 
-			// Hitung Total Invoice
-			var totalInv float64
-			database.Table("public.art_t_invoiceh").
-				Select("COALESCE(SUM(artih_total), 0) * 1.011").
-				Where("TRIM(artih_custid::varchar) = TRIM(?) AND artih_tanggal BETWEEN ? AND ? AND COALESCE(artih_delete, 'N') = 'N'", ch.CustID, startDate+" 00:00:00", endDate+" 23:59:59").
-				Scan(&totalInv)
-
-			// Hitung Total Pembayaran Receipt
-			var totalBayar float64
-			database.Table("public.art_t_receipth h").
-				Joins("INNER JOIN public.art_t_receiptd d ON d.trectd_trecthno = h.trecth_no").
-				Where("TRIM(h.trecth_custid::varchar) = TRIM(?) AND h.trecth_tanggal BETWEEN ? AND ? AND COALESCE(h.trecth_deleteyn, 'N') = 'N'", ch.CustID, startDate+" 00:00:00", endDate+" 23:59:59").
-				Select("COALESCE(SUM(d.trectd_nilai), 0)").
-				Scan(&totalBayar)
-
-			// Hitung Potongan Pengurang
-			var totalPengurang float64
-			database.Table("public.art_t_hubrectd").
-				Where("TRIM(thrd_custid::varchar) = TRIM(?) AND thrd_kodelk = 'K'", ch.CustID).
-				Select("COALESCE(SUM(thrd_jumlah), 0)").
-				Scan(&totalPengurang)
-
-			// Hitung Credit Note
-			var totalCN float64
-			database.Table("public.art_t_creditnoteh").
-				Where("TRIM(artcnh_custid::varchar) = TRIM(?) AND artcnh_tanggal BETWEEN ? AND ? AND artcnh_postingyn = 'Y' AND COALESCE(artcnh_deleteyn, 'N') = 'N'", ch.CustID, startDate+" 00:00:00", endDate+" 23:59:59").
-				Select("COALESCE(SUM(artcnh_total), 0)").
-				Scan(&totalCN)
-
-			totalPengurangBayar := totalBayar + totalPengurang + totalCN
-			saldoAkhir := (saldoAwal + totalInv) - totalPengurangBayar
-
-			if saldoAwal != 0 || totalInv != 0 || totalPengurangBayar != 0 {
+			if saldoAwal != 0 || totalInv != 0 || totalBayar != 0 {
 				rekapList = append(rekapList, MutasiRekapRow{
 					CabangStr:  ch.CabangNama,
 					CustID:     ch.CustID,
 					CustName:   ch.CustName,
 					SaldoAwal:  saldoAwal,
 					Transaksi:  totalInv,
-					Pembayaran: totalPengurangBayar,
+					Pembayaran: totalBayar,
 					SaldoAkhir: saldoAkhir,
 				})
 			}
@@ -210,16 +261,15 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 		return
 	}
 
-	// ==========================================
-	// MODE 3: KARTU PIUTANG
-	// ==========================================
+	// =========================================================================
+	// MODE 3: KARTU PIUTANG (DIURUTKAN KRONOLOGIS INVOICE + RECEIPT + CN)
+	// =========================================================================
 	if modeLaporan == "3" {
-		var kartuGroups []MutasiKartuGroup
+		kartuGroups := make([]MutasiKartuGroup, 0)
 
 		for _, ch := range custList {
 			saldoAwal := getSaldoAwal(ch.CustID)
-			saldoBerjalan := saldoAwal
-			var rows []MutasiKartuRow
+			rows := make([]MutasiKartuRow, 0)
 
 			// Invoice Rows
 			type InvRow struct {
@@ -229,47 +279,84 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 			}
 			var invRows []InvRow
 			database.Table("public.art_t_invoiceh").
-				Select("artih_id, artih_tanggal, artih_total").
-				Where("TRIM(artih_custid::varchar) = TRIM(?) AND artih_tanggal BETWEEN ? AND ? AND COALESCE(artih_delete, 'N') = 'N'", ch.CustID, startDate+" 00:00:00", endDate+" 23:59:59").
+				Select("TRIM(artih_id::varchar) AS artih_id, artih_tanggal, COALESCE(artih_total, 0) AS artih_total").
+				Where("TRIM(artih_custid::varchar) = TRIM(?) AND artih_tanggal BETWEEN ? AND ? AND COALESCE(TRIM(artih_delete), 'N') = 'N'", ch.CustID, startTS, endTS).
 				Order("artih_tanggal ASC, artih_id ASC").
 				Scan(&invRows)
 
 			for _, inv := range invRows {
-				nominal := inv.Total * 1.011
-				saldoBerjalan += nominal
 				rows = append(rows, MutasiKartuRow{
 					Tanggal:    inv.Tanggal.Format("2006-01-02"),
 					NoBukti:    inv.ID,
 					Keterangan: "Penjualan Kredit (Invoice)",
-					Penjualan:  nominal,
-					Saldo:      saldoBerjalan,
+					Penjualan:  inv.Total,
 				})
 			}
 
-			// Receipt / Payment Rows
+			// Receipt Rows (grouped by receipt header to avoid duplication)
 			type RectRow struct {
 				No      string    `gorm:"column:trecth_no"`
 				Tanggal time.Time `gorm:"column:trecth_tanggal"`
 				Nilai   float64   `gorm:"column:nilai"`
 			}
 			var rectRows []RectRow
-			database.Table("public.art_t_receipth h").
-				Select("h.trecth_no, h.trecth_tanggal, COALESCE(SUM(d.trectd_nilai), 0) AS nilai").
-				Joins("INNER JOIN public.art_t_receiptd d ON d.trectd_trecthno = h.trecth_no").
-				Where("TRIM(h.trecth_custid::varchar) = TRIM(?) AND h.trecth_tanggal BETWEEN ? AND ? AND COALESCE(h.trecth_deleteyn, 'N') = 'N'", ch.CustID, startDate+" 00:00:00", endDate+" 23:59:59").
-				Group("h.trecth_no, h.trecth_tanggal").
-				Order("h.trecth_tanggal ASC").
-				Scan(&rectRows)
+			database.Raw(`
+				SELECT
+					TRIM(h.trecth_no::varchar) AS trecth_no,
+					h.trecth_tanggal,
+					COALESCE(SUM(d.trectd_nilai), 0) AS nilai
+				FROM public.art_t_receipth h
+				INNER JOIN public.art_t_receiptd d
+					ON TRIM(d.trectd_trecthno::varchar) = TRIM(h.trecth_no::varchar)
+				WHERE TRIM(h.trecth_custid::varchar) = TRIM(?)
+				  AND h.trecth_tanggal BETWEEN ? AND ?
+				  AND COALESCE(TRIM(h.trecth_deleteyn), 'N') = 'N'
+				GROUP BY TRIM(h.trecth_no::varchar), h.trecth_tanggal
+				ORDER BY h.trecth_tanggal ASC, TRIM(h.trecth_no::varchar) ASC
+			`, ch.CustID, startTS, endTS).Scan(&rectRows)
 
 			for _, r := range rectRows {
-				saldoBerjalan -= r.Nilai
 				rows = append(rows, MutasiKartuRow{
 					Tanggal:    r.Tanggal.Format("2006-01-02"),
 					NoBukti:    r.No,
-					Keterangan: "Penerimaan Pembayaran Kasir",
+					Keterangan: "Penerimaan Pembayaran Kas/Bank",
 					Pembayaran: r.Nilai,
-					Saldo:      saldoBerjalan,
 				})
+			}
+
+			// Credit Note Rows
+			type CNRow struct {
+				No      string    `gorm:"column:artcnh_no"`
+				Tanggal time.Time `gorm:"column:artcnh_tanggal"`
+				Total   float64   `gorm:"column:artcnh_total"`
+			}
+			var cnRows []CNRow
+			database.Table("public.art_t_creditnoteh").
+				Select("TRIM(artcnh_no::varchar) AS artcnh_no, artcnh_tanggal, COALESCE(artcnh_total, 0) AS artcnh_total").
+				Where("TRIM(artcnh_custid::varchar) = TRIM(?) AND artcnh_tanggal BETWEEN ? AND ? AND COALESCE(TRIM(artcnh_postingyn), 'N') = 'Y' AND COALESCE(TRIM(artcnh_deleteyn), 'N') = 'N'", ch.CustID, startTS, endTS).
+				Scan(&cnRows)
+
+			for _, cn := range cnRows {
+				rows = append(rows, MutasiKartuRow{
+					Tanggal:    cn.Tanggal.Format("2006-01-02"),
+					NoBukti:    "CN - " + cn.No,
+					Keterangan: "Credit Note (Pengurang Piutang)",
+					Pembayaran: cn.Total,
+				})
+			}
+
+			// Urutkan kronologis lalu hitung saldo berjalan
+			sort.SliceStable(rows, func(i, j int) bool {
+				if rows[i].Tanggal != rows[j].Tanggal {
+					return rows[i].Tanggal < rows[j].Tanggal
+				}
+				return rows[i].NoBukti < rows[j].NoBukti
+			})
+
+			saldoBerjalan := saldoAwal
+			for i := range rows {
+				saldoBerjalan += rows[i].Penjualan - rows[i].Pembayaran
+				rows[i].Saldo = saldoBerjalan
 			}
 
 			if saldoAwal != 0 || len(rows) > 0 {
@@ -292,14 +379,14 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 		return
 	}
 
-	// ==========================================
-	// MODE 1: DETAIL (DEFAULT)
-	// ==========================================
-	var detailGroups []MutasiCustomerDetailGroup
+	// =========================================================================
+	// MODE 1: DETAIL TRANSAKSI (DEFAULT)
+	// =========================================================================
+	detailGroups := make([]MutasiCustomerDetailGroup, 0)
 
 	for _, ch := range custList {
 		saldoAwal := getSaldoAwal(ch.CustID)
-		var details []MutasiDetailItem
+		details := make([]MutasiDetailItem, 0)
 		var subInv, subTerima, subPotong, subKwitansi, subPenambah float64
 
 		// A. Rincian Invoice
@@ -310,23 +397,22 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 		}
 		var invoices []InvDetail
 		database.Table("public.art_t_invoiceh").
-			Select("artih_id, artih_tanggal, artih_total").
-			Where("TRIM(artih_custid::varchar) = TRIM(?) AND artih_tanggal BETWEEN ? AND ? AND COALESCE(artih_delete, 'N') = 'N'", ch.CustID, startDate+" 00:00:00", endDate+" 23:59:59").
+			Select("TRIM(artih_id::varchar) AS artih_id, artih_tanggal, COALESCE(artih_total, 0) AS artih_total").
+			Where("TRIM(artih_custid::varchar) = TRIM(?) AND artih_tanggal BETWEEN ? AND ? AND COALESCE(TRIM(artih_delete), 'N') = 'N'", ch.CustID, startTS, endTS).
 			Order("artih_tanggal ASC, artih_id ASC").
 			Scan(&invoices)
 
 		for _, inv := range invoices {
-			nom := inv.Total * 1.011
-			subInv += nom
+			subInv += inv.Total
 			details = append(details, MutasiDetailItem{
 				Tanggal:        inv.Tanggal.Format("2006-01-02"),
 				NoBukti:        inv.ID,
 				Tipe:           "INVOICE",
-				InvoiceNominal: nom,
+				InvoiceNominal: inv.Total,
 			})
 		}
 
-		// B. Rincian Kwitansi Pembayaran
+		// B. Rincian Kwitansi Pembayaran (art_t_receiptd + art_t_receiptdd)
 		type ReceiptDetail struct {
 			No      string    `gorm:"column:trecth_no"`
 			Tanggal time.Time `gorm:"column:trecth_tanggal"`
@@ -334,34 +420,43 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 			Terima  float64   `gorm:"column:terima"`
 		}
 		var receipts []ReceiptDetail
-		database.Table("public.art_t_receipth h").
-			Select(`
-				h.trecth_no,
+		database.Raw(`
+			SELECT
+				TRIM(h.trecth_no::varchar) AS trecth_no,
 				h.trecth_tanggal,
-				COALESCE(d.trectd_nilai, 0) AS nilai,
-				COALESCE(SUM(dd.trectdd_jumlah), 0) AS terima
-			`).
-			Joins("LEFT JOIN public.art_t_receiptd d ON d.trectd_trecthno = h.trecth_no").
-			Joins("LEFT JOIN public.art_t_receiptdd dd ON dd.trectdd_trectdtrecthno = h.trecth_no").
-			Where("TRIM(h.trecth_custid::varchar) = TRIM(?) AND h.trecth_tanggal BETWEEN ? AND ? AND COALESCE(h.trecth_deleteyn, 'N') = 'N'", ch.CustID, startDate+" 00:00:00", endDate+" 23:59:59").
-			Group("h.trecth_no, h.trecth_tanggal, d.trectd_nilai").
-			Scan(&receipts)
+				COALESCE(MAX(d.trectd_nilai), 0) AS nilai,
+				COALESCE(dd_sum.total_dd, 0) AS terima
+			FROM public.art_t_receipth h
+			LEFT JOIN public.art_t_receiptd d
+				ON TRIM(d.trectd_trecthno::varchar) = TRIM(h.trecth_no::varchar)
+			LEFT JOIN (
+				SELECT
+					TRIM(trectdd_trectdtrecthno::varchar) AS rec_no,
+					SUM(COALESCE(trectdd_jumlah, 0)) AS total_dd
+				FROM public.art_t_receiptdd
+				GROUP BY TRIM(trectdd_trectdtrecthno::varchar)
+			) dd_sum ON dd_sum.rec_no = TRIM(h.trecth_no::varchar)
+			WHERE TRIM(h.trecth_custid::varchar) = TRIM(?)
+			  AND h.trecth_tanggal BETWEEN ? AND ?
+			  AND COALESCE(TRIM(h.trecth_deleteyn), 'N') = 'N'
+			GROUP BY TRIM(h.trecth_no::varchar), h.trecth_tanggal, dd_sum.total_dd
+			ORDER BY h.trecth_tanggal ASC, TRIM(h.trecth_no::varchar) ASC
+		`, ch.CustID, startTS, endTS).Scan(&receipts)
 
 		for _, rec := range receipts {
 			var jmlPotong float64
 			database.Table("public.art_t_hubrectd").
-				Where("thrd_trecthno = ? AND thrd_kodelk = 'K'", rec.No).
+				Where("TRIM(thrd_trecthno::varchar) = TRIM(?) AND TRIM(thrd_kodelk) = 'K'", rec.No).
 				Select("COALESCE(SUM(thrd_jumlah), 0)").
 				Scan(&jmlPotong)
 
 			var jmlTambah float64
 			database.Table("public.art_t_hubrectd").
-				Where("thrd_trecthno = ? AND thrd_kodelk = 'L' AND thrd_caid = 'B106010300'", rec.No).
+				Where("TRIM(thrd_trecthno::varchar) = TRIM(?) AND TRIM(thrd_kodelk) = 'L' AND TRIM(thrd_caid) = 'B106010300'", rec.No).
 				Select("COALESCE(SUM(thrd_jumlah), 0)").
 				Scan(&jmlTambah)
 
-			terimaPpn := rec.Terima * 1.011
-			subTerima += terimaPpn
+			subTerima += rec.Terima
 			subPotong += jmlPotong
 			subKwitansi += rec.Nilai
 			subPenambah += jmlTambah
@@ -370,7 +465,7 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 				Tanggal:          rec.Tanggal.Format("2006-01-02"),
 				NoBukti:          rec.No,
 				Tipe:             "RECEIPT",
-				TotalTerbayar:    terimaPpn,
+				TotalTerbayar:    rec.Terima,
 				PengurangPiutang: jmlPotong,
 				BayarKwitansi:    rec.Nilai,
 				SelisihPenambah:  jmlTambah,
@@ -385,8 +480,8 @@ func GetMutasiPiutangHandler(c *gin.Context) {
 		}
 		var cns []CNDetail
 		database.Table("public.art_t_creditnoteh").
-			Select("artcnh_no, artcnh_tanggal, artcnh_total").
-			Where("TRIM(artcnh_custid::varchar) = TRIM(?) AND artcnh_tanggal BETWEEN ? AND ? AND artcnh_postingyn = 'Y' AND COALESCE(artcnh_deleteyn, 'N') = 'N'", ch.CustID, startDate+" 00:00:00", endDate+" 23:59:59").
+			Select("TRIM(artcnh_no::varchar) AS artcnh_no, artcnh_tanggal, COALESCE(artcnh_total, 0) AS artcnh_total").
+			Where("TRIM(artcnh_custid::varchar) = TRIM(?) AND artcnh_tanggal BETWEEN ? AND ? AND COALESCE(TRIM(artcnh_postingyn), 'N') = 'Y' AND COALESCE(TRIM(artcnh_deleteyn), 'N') = 'N'", ch.CustID, startTS, endTS).
 			Scan(&cns)
 
 		for _, cn := range cns {
@@ -441,8 +536,8 @@ func GetCustomerDropdownHandler(c *gin.Context) {
 
 	var customers []CustOption
 	database.Table("public.mkt_m_customer").
-		Select("cust_id, cust_name, COALESCE(cust_agenid, '') AS cust_agenid").
-		Where("COALESCE(cust_aktifyn, 'Y') = 'Y'").
+		Select("TRIM(cust_id::varchar) AS cust_id, TRIM(cust_name::varchar) AS cust_name, COALESCE(TRIM(cust_agenid::varchar), '') AS cust_agenid").
+		Where("COALESCE(TRIM(cust_aktifyn), 'Y') = 'Y'").
 		Order("cust_name ASC").
 		Scan(&customers)
 
