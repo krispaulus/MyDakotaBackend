@@ -99,13 +99,15 @@ func GetJurnalListHandler(c *gin.Context) {
 	tipeJurnal := strings.TrimSpace(c.Query("tipe_jurnal"))
 	noJurnal := strings.TrimSpace(c.Query("no_jurnal"))
 	showDeleted := strings.TrimSpace(c.Query("show_deleted"))
-	agenID := strings.TrimSpace(c.Query("agen_id"))
+	rawAgenID := strings.TrimSpace(c.Query("agen_id"))
+	agenID := rawAgenID
 	if agenID == "" {
 		if tokenAgen, exists := c.Get("agen_id"); exists && tokenAgen != nil {
 			agenID = strings.TrimSpace(fmt.Sprintf("%v", tokenAgen))
 		}
+	} else if strings.EqualFold(rawAgenID, "ALL") {
+		agenID = "ALL"
 	}
-
 	pageStr := c.DefaultQuery("page", "1")
 	limitStr := c.DefaultQuery("limit", "500")
 
@@ -118,7 +120,6 @@ func GetJurnalListHandler(c *gin.Context) {
 		limit = 500
 	}
 	offset := (page - 1) * limit
-
 
 	// 1. Cek status Pusat/Holding/All & kode 3 digit cabang dari public.glb_m_agen
 	upperAgen := strings.ToUpper(agenID)
@@ -385,12 +386,12 @@ func CreateJurnalHandler(c *gin.Context) {
 	}
 
 	cbID := strings.TrimSpace(req.TJurHCBID)
-		if cbID == "" && userAgenID != nil {
-			cbID = strings.TrimSpace(fmt.Sprintf("%v", userAgenID))
-		}
-		if cbID == "" {
-			cbID = "1"
-		}
+	if cbID == "" && userAgenID != nil {
+		cbID = strings.TrimSpace(fmt.Sprintf("%v", userAgenID))
+	}
+	if cbID == "" {
+		cbID = "1"
+	}
 
 	// Normalisasi cbID (mis. "SRG009") ke agen_id numerik 3 digit (mis. "006") dari glb_m_agen
 	var resolvedAgenID string

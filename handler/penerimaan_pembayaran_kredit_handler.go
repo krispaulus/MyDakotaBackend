@@ -109,9 +109,12 @@ func GetPenerimaanPembayaranKreditListHandler(c *gin.Context) {
 		query = query.Where("h.trecth_tanggal BETWEEN ? AND ?", startDate+" 00:00:00", endDate+" 23:59:59")
 	}
 
-	// Filter cabang secara dinamis berdasarkan 3 digit prefix nomor receipt (tanpa hardcode kode agen)
+	// Filter cabang secara dinamis berdasarkan 3 digit prefix nomor receipt
+	// Jika cabang atau agen_id dikirim eksplisit sebagai "ALL", jangan timpa dengan agen dari context/token
 	targetFilterCabang := cabang
-	if (targetFilterCabang == "" || strings.EqualFold(targetFilterCabang, "ALL")) && agenID != "" {
+	if strings.EqualFold(cabang, "ALL") || strings.EqualFold(agenID, "ALL") {
+		targetFilterCabang = "ALL"
+	} else if targetFilterCabang == "" && agenID != "" {
 		targetFilterCabang = agenID
 	}
 
