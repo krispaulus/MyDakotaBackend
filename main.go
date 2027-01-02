@@ -827,6 +827,7 @@ func main() {
 
 			authorized.GET("/terima-btt/data", handler.GetTerimaBTTList)
 			authorized.POST("/terima-btt/save", handler.SaveTerimaBTT)
+			authorized.PUT("/terima-btt/update", handler.UpdateTerimaBTT)
 			authorized.DELETE("/terima-btt/:id", handler.DeleteTerimaBTT)
 			authorized.GET("/terima-btt/combo-kota", handler.GetComboKota)
 

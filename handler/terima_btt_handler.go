@@ -124,26 +124,28 @@ func SaveTerimaBTT(c *gin.Context) {
 		return
 	}
 
+	cleanBTTID := strings.ToUpper(strings.TrimSpace(req.BTTID))
+
 	if req.TglKembali == "" {
 		req.TglKembali = time.Now().Format("2006-01-02")
 	}
 
 	// Normalisasi agenID jika bernilai teks pusat
-	if strings.Contains(strings.ToUpper(req.AgenID), "PUSAT") || req.AgenID == "" {
+	if strings.Contains(strings.ToUpper(req.AgenID), "PUSAT") || strings.TrimSpace(req.AgenID) == "" {
 		req.AgenID = "001"
 	}
 
 	var countBTT int64
-	database.Table("public.mkt_t_econote").Where("TRIM(bttt_id) = TRIM(?)", req.BTTID).Count(&countBTT)
+	database.Table("public.mkt_t_econote").Where("UPPER(TRIM(bttt_id)) = ?", cleanBTTID).Count(&countBTT)
 	if countBTT == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Nomor resi BTT '%s' tidak terdaftar di sistem", req.BTTID)})
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Nomor resi BTT '%s' tidak terdaftar di sistem", cleanBTTID)})
 		return
 	}
 
 	var existing int64
-	database.Table("public.mkt_t_eterimabtt").Where("TRIM(tb_bttid) = TRIM(?)", req.BTTID).Count(&existing)
+	database.Table("public.mkt_t_eterimabtt").Where("UPPER(TRIM(tb_bttid)) = ?", cleanBTTID).Count(&existing)
 	if existing > 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Resi BTT '%s' sudah dicatat penerimaan kembalinya sebelumnya", req.BTTID)})
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("Resi BTT '%s' sudah dicatat penerimaan kembalinya sebelumnya", cleanBTTID)})
 		return
 	}
 
@@ -151,7 +153,7 @@ func SaveTerimaBTT(c *gin.Context) {
 		INSERT INTO public.mkt_t_eterimabtt (tb_bttid, tb_tglkembali, tb_agenid, tb_aktifyn)
 		VALUES (?, ?, ?, 'Y')
 	`
-	if err := database.Exec(insertSQL, strings.TrimSpace(req.BTTID), req.TglKembali, req.AgenID).Error; err != nil {
+	if err := database.Exec(insertSQL, cleanBTTID, req.TglKembali, req.AgenID).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal menyimpan data BTT kembali: " + err.Error()})
 		return
 	}
@@ -168,8 +170,8 @@ func DeleteTerimaBTT(c *gin.Context) {
 		return
 	}
 
-	id := c.Param("id")
-	updateSQL := `UPDATE public.mkt_t_eterimabtt SET tb_aktifyn = 'N' WHERE TRIM(tb_bttid) = TRIM(?)`
+	id := strings.ToUpper(strings.TrimSpace(c.Param("id")))
+	updateSQL := `UPDATE public.mkt_t_eterimabtt SET tb_aktifyn = 'N' WHERE UPPER(TRIM(tb_bttid)) = ?`
 	if err := database.Exec(updateSQL, id).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal menonaktifkan BTT kembali: " + err.Error()})
 		return
@@ -205,4 +207,34 @@ func GetComboKota(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "success", "data": kotas})
+}
+
+// 5. PUT /api/terima-btt/update
+func UpdateTerimaBTT(c *gin.Context) {
+	ptID, _ := c.Get("pt_id")
+	database, ok := db.ResolveDB(fmt.Sprintf("%v", ptID))
+	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database corporate gagal dihubungkan"})
+		return
+	}
+
+	var req TerimaBTTRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	cleanBTTID := strings.ToUpper(strings.TrimSpace(req.BTTID))
+	if req.TglKembali == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Tanggal kembali wajib diisi"})
+		return
+	}
+
+	updateSQL := `UPDATE public.mkt_t_eterimabtt SET tb_tglkembali = ? WHERE UPPER(TRIM(tb_bttid)) = ?`
+	if err := database.Exec(updateSQL, req.TglKembali, cleanBTTID).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal memperbarui tanggal kembali: " + err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"status": "success", "message": "Tanggal kembali BTT berhasil diperbarui"})
 }
